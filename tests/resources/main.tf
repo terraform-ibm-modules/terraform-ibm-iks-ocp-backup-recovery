@@ -50,7 +50,7 @@ resource "ibm_is_subnet" "subnet_zone_1" {
 
 resource "time_sleep" "wait_for_subnet" {
   depends_on      = [ibm_is_subnet.subnet_zone_1]
-  create_duration = "30s"
+  create_duration = "60s"
 }
 
 ########################################################################################################################
@@ -86,7 +86,7 @@ module "ocp_base" {
   version              = "4.1.5"
   resource_group_id    = module.resource_group.resource_group_id
   region               = var.region
-  tags                 = var.resource_tags
+  resource_tags        = var.resource_tags
   cluster_name         = local.cluster_name
   force_delete_storage = true
   vpc_id               = ibm_is_vpc.vpc.id
@@ -94,5 +94,10 @@ module "ocp_base" {
   vpc_subnets          = local.cluster_vpc_subnets
   worker_pools         = local.worker_pools
   access_tags          = []
-  depends_on           = [time_sleep.wait_for_subnet]
+  addons = {
+    vpc-block-csi-driver = {
+      version = "5.2"
+    }
+  }
+  depends_on = [time_sleep.wait_for_subnet]
 }

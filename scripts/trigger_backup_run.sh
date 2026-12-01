@@ -27,6 +27,9 @@ if [ -z "${IBMCLOUD_API_KEY:-}" ]; then # pragma: allowlist secret
 fi
 
 URL=$1
+# Sanitise to "https://<host>" (scheme once, no path): this script appends its
+# own "/v2/..." paths, so a caller-supplied "/v2" suffix must not be doubled.
+URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
 # shellcheck disable=SC2034  # Accepted for signature parity with the other BRS scripts; not used here.
@@ -36,6 +39,21 @@ PROTECTION_GROUP_ID=$5
 # Extract numeric PG ID (after ::)
 # Format: clusterid/::8009179080677672:1753125047518:126734 -> 8009179080677672:1753125047518:126734
 API_PG_ID="${PROTECTION_GROUP_ID#*::}"
+
+# ---------------------------------------------------------------------------
+# Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
+# Set VERBOSE=0 once the script is known-good to reduce Terraform output noise.
+# ---------------------------------------------------------------------------
+VERBOSE="${VERBOSE:-1}"
+
+# vlog LABEL JSON — print label + pretty-printed JSON to stderr when verbose.
+vlog() {
+  [[ "${VERBOSE}" == "1" ]] || return 0
+  local label="$1"
+  local body="$2"
+  echo "[VERBOSE] ${label}:" >&2
+  echo "${body}" | jq '.' 2>/dev/null >&2 || echo "${body}" >&2
+}
 
 echo "=== trigger_backup_run.sh invoked at $(date) ===" >&2
 echo "Protection Group ID (API): ${API_PG_ID}" >&2
@@ -60,6 +78,8 @@ call_api() {
   http_code=$(echo "$response" | tail -n1)
   local body
   body=$(echo "$response" | sed '$d')
+
+  vlog "${method} ${path} → HTTP ${http_code}" "${body}"
 
   if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
     echo "API Error: HTTP $http_code from $method $path" >&2
