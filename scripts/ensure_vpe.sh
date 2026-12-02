@@ -54,17 +54,38 @@ echo "Region:         ${REGION}" >&2
 echo "Security group: ${SECURITY_GROUP_ID}" >&2
 echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 
+# retry_cmd MAX_ATTEMPTS SLEEP_SECS COMMAND...
+# Retries idempotent CLI commands on transient network/API timeouts.
+retry_cmd() {
+  local max_attempts="$1"
+  local sleep_secs="$2"
+  shift 2
+  local attempt=1
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "ERROR: Command '$1 ${2:-}' failed after ${attempt} attempts." >&2
+      return 1
+    fi
+    echo "WARN: Attempt ${attempt}/${max_attempts} failed; retrying in ${sleep_secs}s..." >&2
+    sleep "${sleep_secs}"
+    attempt=$((attempt + 1))
+  done
+}
+
 # ---------------------------------------------------------------------------
 # 0. Authenticate and Target
 # ---------------------------------------------------------------------------
 echo "Authenticating via ibmcloud CLI..." >&2
-ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
+retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
 
 # ---------------------------------------------------------------------------
 # 1. Check if VPE already exists (idempotent guard)
 # ---------------------------------------------------------------------------
 echo "Checking for existing VPE '${VPE_NAME}' in VPC '${VPC_ID}'..." >&2
-existing=$(ibmcloud is endpoint-gateways --output json | \
+existing=$(retry_cmd 3 10 ibmcloud is endpoint-gateways --output json | \
   jq -r ".[] | select(.name == \"${VPE_NAME}\" and .vpc.id == \"${VPC_ID}\") | .id")
 
 if [ -n "${existing}" ]; then
