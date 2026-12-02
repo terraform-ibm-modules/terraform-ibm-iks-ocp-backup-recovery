@@ -56,17 +56,25 @@ echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 
 # retry_cmd MAX_ATTEMPTS SLEEP_SECS COMMAND...
 # Retries idempotent CLI commands on transient network/API timeouts.
+# Retries all non-zero exits (matching error strings is brittle across CLI versions).
+# Captures stdout and emits it only on success so failed attempts never leak partial output.
 retry_cmd() {
   local max_attempts="$1"
   local sleep_secs="$2"
   shift 2
+  local cmd_label="$1${2:+ $2}"
+  if [ "${3:-}" != "" ] && [[ "${3}" != -* ]]; then
+    cmd_label="${cmd_label} $3"
+  fi
   local attempt=1
+  local out
   while true; do
-    if "$@"; then
+    if out=$("$@"); then
+      [ -z "${out}" ] || printf '%s\n' "${out}"
       return 0
     fi
     if [ "${attempt}" -ge "${max_attempts}" ]; then
-      echo "ERROR: Command '$1 ${2:-}' failed after ${attempt} attempts." >&2
+      echo "ERROR: Command '${cmd_label}' failed after ${attempt} attempts." >&2
       return 1
     fi
     echo "WARN: Attempt ${attempt}/${max_attempts} failed; retrying in ${sleep_secs}s..." >&2
