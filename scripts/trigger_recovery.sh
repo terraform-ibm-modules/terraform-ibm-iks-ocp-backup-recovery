@@ -37,6 +37,9 @@ if [ -z "${IBMCLOUD_API_KEY:-}" ]; then # pragma: allowlist secret
 fi
 
 URL=$1
+# Sanitise to "https://<host>" (scheme once, no path): this script appends its
+# own "/v2/..." paths, so a caller-supplied "/v2" suffix must not be doubled.
+URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
 INSTANCE_ID=$4
@@ -121,12 +124,13 @@ PAYLOAD
 echo "Triggering recovery..." >&2
 vlog "POST /v2/data-protect/recoveries payload" "${RECOVERY_PAYLOAD}"
 
-response=$(curl --retry 3 -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
+response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+  -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
   -H "Authorization: Bearer ${IAM_TOKEN}" \
   -H "X-IBM-Tenant-Id: ${TENANT}" \
   -H "Accept: application/json" \
   -H "Content-Type: application/json" \
-  -d "${RECOVERY_PAYLOAD}")
+  -d "${RECOVERY_PAYLOAD}") || response=$'\n000'
 
 http_code=$(echo "$response" | tail -n1)
 body=$(echo "$response" | sed '$d')

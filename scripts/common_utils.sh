@@ -67,6 +67,35 @@ vlog() {
   echo "${body}" | jq '.' 2>/dev/null >&2 || echo "${body}" >&2
 }
 
+# retry_cmd MAX_ATTEMPTS SLEEP_SECS COMMAND...
+# Retries idempotent CLI commands on transient network/API timeouts.
+# Retries all non-zero exits (matching error strings is brittle across CLI versions).
+# Captures stdout and emits it only on success so failed attempts never leak partial output.
+retry_cmd() {
+  local max_attempts="$1"
+  local sleep_secs="$2"
+  shift 2
+  local cmd_label="$1${2:+ $2}"
+  if [ "${3:-}" != "" ] && [[ "${3}" != -* ]]; then
+    cmd_label="${cmd_label} $3"
+  fi
+  local attempt=1
+  local out
+  while true; do
+    if out=$("$@"); then
+      [ -z "${out}" ] || printf '%s\n' "${out}"
+      return 0
+    fi
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "ERROR: Command '${cmd_label}' failed after ${attempt} attempts." >&2
+      return 1
+    fi
+    echo "WARN: Attempt ${attempt}/${max_attempts} failed; retrying in ${sleep_secs}s..." >&2
+    sleep "${sleep_secs}"
+    attempt=$((attempt + 1))
+  done
+}
+
 # Get IAM token from IBM Cloud.
 # Usage: get_iam_token API_KEY ENDPOINT_TYPE
 # Returns: IAM access token
@@ -93,11 +122,15 @@ get_iam_token() {
   fi
 
   local response
-  response=$(curl --retry 3 -s -X POST "https://${iam_endpoint}/identity/token" \
+  response=$(curl --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-connrefused \
+    -s -X POST "https://${iam_endpoint}/identity/token" \
     --header 'Content-Type: application/x-www-form-urlencoded' \
     --header 'Accept: application/json' \
     --data-urlencode 'grant_type=urn:ibm:params:oauth:grant-type:apikey' \
-    --data-urlencode "apikey=${api_key}")  # pragma: allowlist secret
+    --data-urlencode "apikey=${api_key}") || {  # pragma: allowlist secret
+    echo "IAM Error: curl token exchange request failed." >&2
+    exit 1
+  }
 
   if echo "$response" | jq -e 'has("errorMessage")' > /dev/null; then
     echo "IAM Error: $(echo "$response" | jq -r '.errorMessage')" >&2

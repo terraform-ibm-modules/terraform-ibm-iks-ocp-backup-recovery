@@ -54,35 +54,6 @@ echo "Region:         ${REGION}" >&2
 echo "Security group: ${SECURITY_GROUP_ID}" >&2
 echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 
-# retry_cmd MAX_ATTEMPTS SLEEP_SECS COMMAND...
-# Retries idempotent CLI commands on transient network/API timeouts.
-# Retries all non-zero exits (matching error strings is brittle across CLI versions).
-# Captures stdout and emits it only on success so failed attempts never leak partial output.
-retry_cmd() {
-  local max_attempts="$1"
-  local sleep_secs="$2"
-  shift 2
-  local cmd_label="$1${2:+ $2}"
-  if [ "${3:-}" != "" ] && [[ "${3}" != -* ]]; then
-    cmd_label="${cmd_label} $3"
-  fi
-  local attempt=1
-  local out
-  while true; do
-    if out=$("$@"); then
-      [ -z "${out}" ] || printf '%s\n' "${out}"
-      return 0
-    fi
-    if [ "${attempt}" -ge "${max_attempts}" ]; then
-      echo "ERROR: Command '${cmd_label}' failed after ${attempt} attempts." >&2
-      return 1
-    fi
-    echo "WARN: Attempt ${attempt}/${max_attempts} failed; retrying in ${sleep_secs}s..." >&2
-    sleep "${sleep_secs}"
-    attempt=$((attempt + 1))
-  done
-}
-
 # ---------------------------------------------------------------------------
 # 0. Authenticate and Target
 # ---------------------------------------------------------------------------
@@ -135,8 +106,8 @@ for subnet_id in "${SUBNETS[@]}"; do
   RIP_ID=$(echo "${rip_body}" | jq -r '.id')
   echo "✓ Reserved IP ${RIP_ID} in subnet ${subnet_id}" >&2
 
-  # Bind the reserved IP to the VPE
-  ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
+  # Bind the reserved IP to the VPE (idempotent)
+  retry_cmd 3 10 ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
 
   echo "✓ Reserved IP ${RIP_ID} bound to VPE ${VPE_ID}" >&2
   echo "${RIP_ID}"

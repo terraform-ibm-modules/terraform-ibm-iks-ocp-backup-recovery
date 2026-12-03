@@ -60,17 +60,11 @@ echo "timeout=${TIMEOUT_S}s  poll=${POLL_S}s" >&2
 # ---------------------------------------------------------------------------
 IBMCLOUD_API_ENDPOINT=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
 echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${IBMCLOUD_API_ENDPOINT})..." >&2
-login_out=$(ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q 2>&1) || {  # pragma: allowlist secret
-  echo "ERROR: ibmcloud login failed:" >&2
-  echo "${login_out}" >&2
-  exit 1
-}
-echo "${login_out}" | grep -v "^$" >&2 || true
+retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q >&2  # pragma: allowlist secret
 
 brs_url="$(brs_endpoint_service_url "${BRS_ENDPOINT}")"
 echo "Setting BRS service URL: ${brs_url}" >&2
-ibmcloud backup-recovery config set service-url "${brs_url}" 2>&1 \
-  | grep -v "^$" >&2 || true
+retry_cmd 3 5 ibmcloud backup-recovery config set service-url "${brs_url}" >&2
 
 # ---------------------------------------------------------------------------
 # Polling loop: Phase 1 waits for the source registration to reach "Finished"
@@ -89,7 +83,7 @@ while (( elapsed < TIMEOUT_S )); do
     }
   vlog "registration-get id=${REGISTRATION_ID}" "${raw}"
 
-  auth=$(echo "${raw}" | jq -r '.authenticationStatus // ""')
+  auth=$(echo "${raw}" | jq -r '.authenticationStatus // ""' 2>/dev/null || echo "")
   echo "[${elapsed}s] authStatus=${auth}" >&2
 
   if [[ "${auth}" == "Finished" ]]; then
