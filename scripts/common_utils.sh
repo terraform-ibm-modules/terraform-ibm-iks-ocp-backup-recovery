@@ -86,6 +86,9 @@ retry_cmd() {
       [ -z "${out}" ] || printf '%s\n' "${out}"
       return 0
     fi
+    # Surface stdout from failed attempts to stderr (e.g. ibmcloud CLI prints
+    # "FAILED" and the error reason to stdout) without leaking into callers' stdout.
+    [ -z "${out}" ] || printf '%s\n' "${out}" >&2
     if [ "${attempt}" -ge "${max_attempts}" ]; then
       echo "ERROR: Command '${cmd_label}' failed after ${attempt} attempts." >&2
       return 1
