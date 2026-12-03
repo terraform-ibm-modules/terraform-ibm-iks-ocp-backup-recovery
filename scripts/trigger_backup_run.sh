@@ -58,8 +58,15 @@ call_api() {
   local path=$2
   shift 2
 
+  # Only retry idempotent methods; retrying POST /runs after a server-side
+  # accept + response timeout could trigger a duplicate backup run.
+  local -a retry_args=()
+  if [[ "$method" != "POST" ]]; then
+    retry_args=(--retry 3 --retry-delay 2 --retry-connrefused)
+  fi
+
   local response
-  response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+  response=$(curl --connect-timeout 10 --max-time 60 ${retry_args[@]+"${retry_args[@]}"} \
     -s -w "\n%{http_code}" -X "$method" "${URL}${path}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \

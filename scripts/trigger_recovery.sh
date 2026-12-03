@@ -124,7 +124,9 @@ PAYLOAD
 echo "Triggering recovery..." >&2
 vlog "POST /v2/data-protect/recoveries payload" "${RECOVERY_PAYLOAD}"
 
-response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+# Do not use curl --retry on POST /recoveries: if the server accepts the request
+# and the response times out, retrying would trigger a duplicate recovery job.
+response=$(curl --connect-timeout 10 --max-time 60 \
   -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
   -H "Authorization: Bearer ${IAM_TOKEN}" \
   -H "X-IBM-Tenant-Id: ${TENANT}" \
