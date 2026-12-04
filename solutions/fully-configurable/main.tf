@@ -124,7 +124,7 @@ locals {
 
 module "brs_instance" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
-  version                   = "1.12.3"
+  version                   = "1.12.6"
   providers                 = { ibm = ibm } # always the BRS (target) account
   region                    = local.region
   resource_group_id         = var.brs_resource_group_id != null ? var.brs_resource_group_id : var.source_cluster_resource_group_id
@@ -327,7 +327,7 @@ data "ibm_is_security_group" "kube_vpeg_sg" {
 module "brs_s2s_auth" {
   count   = local.brs_vpe_active && local.is_cross_account ? 1 : 0
   source  = "terraform-ibm-modules/s2s-auth/ibm"
-  version = "2.3.1"
+  version = "2.3.15"
 
   enable_cbr = false
 
@@ -463,7 +463,7 @@ data "ibm_container_cluster_config" "target_cluster_config" {
 module "brs_target_connection" {
   count   = local.deploy_target_cluster ? 1 : 0
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "1.12.6"
   providers = {
     ibm = ibm # target (BRS) account
   }
