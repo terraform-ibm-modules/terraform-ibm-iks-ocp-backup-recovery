@@ -65,11 +65,12 @@ fi
 # Fallback: direct HTTP PATCH to Kubernetes API server if kubectl failed
 if [ -n "${CLUSTER_ENDPOINT:-}" ] && [ -n "${CLUSTER_TOKEN:-}" ]; then
   echo "kubectl patch failed; attempting direct Kubernetes API PATCH..."
-  HTTP_CODE=$(curl -sSk -o /dev/null -w "%{http_code}" -X PATCH \
+  HTTP_CODE=$(curl --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-connrefused \
+    -sSk -o /dev/null -w "%{http_code}" -X PATCH \
     -H "Authorization: Bearer ${CLUSTER_TOKEN}" \
     -H "Content-Type: application/strategic-merge-patch+json" \
     "${CLUSTER_ENDPOINT}/apis/apps/v1/namespaces/${AGENT_NS}/daemonsets/cohesity-dm" \
-    -d "${PATCH_PAYLOAD}")
+    -d "${PATCH_PAYLOAD}") || HTTP_CODE="000"
   if [[ "${HTTP_CODE}" =~ ^2 ]]; then
     echo "=== Successfully patched cohesity-dm DaemonSet via Kubernetes REST API ==="
     exit 0
