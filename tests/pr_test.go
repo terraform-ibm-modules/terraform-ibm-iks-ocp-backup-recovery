@@ -334,16 +334,16 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// The DSC helm release re-updates on every plan because the BRS
 			// registration token rotates by design and the chart version resolves
 			// dynamically. This is expected, non-destructive churn.
-			"module.protect_cluster.helm_release.data_source_connector",
+			"module.source_cluster_prep.helm_release.data_source_connector",
 			// wait_before_helm_destroy stores the kubeconfig path in input for its
 			// destroy-time provisioner. That path differs between Schematics jobs
 			// (each runs in a fresh temp dir), causing a side-effect-free in-place
 			// update (no provisioner runs on update).
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy",
+			"module.source_cluster_prep.terraform_data.wait_before_helm_destroy",
 			// wait_for_dsc_node_ready stores the kubeconfig path in input.
 			// That path differs between Schematics jobs (each runs in a fresh
 			// temp dir), causing a side-effect-free in-place update.
-			"module.protect_cluster.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
 			// source_registration is updated in-place on upgrade because the new
 			// module version registers updated image versions against the same source.
 			"module.protect_cluster.ibm_backup_recovery_source_registration.source_registration",
@@ -351,19 +351,18 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// resources. This is a metadata-only in-place update introduced by the
 			// dual-provider alias change in this PR; no resource is replaced.
 			"module.protect_cluster.ibm_resource_tag.cluster_brs_tag[0]",
-			"module.protect_cluster.ibm_container_vpc_worker_pool.data_source_connector[0]",
+			"module.source_cluster_prep.ibm_container_vpc_worker_pool.data_source_connector[0]",
 			// wait_for_dsc_stabilization create_duration changed from 5m to 10m
 			// to allow the DSC gRPC tunnel to BRS to fully establish before
 			// source_registration is called — in-place update, no replacement.
-			"module.protect_cluster.time_sleep.wait_for_dsc_stabilization",
-			// purge_stale_dsc_pvc was added in the same release cycle; it does not
-			// exist in the previous released version so the upgrade plan shows it
-			// as an in-place update rather than an add.
-			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
+			"module.source_cluster_prep.time_sleep.wait_for_dsc_stabilization",
+			// purge_stale_dsc_pvc has registration_token in triggers_replace and
+			// replaces when the token rotates.
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 			// check_existing_registration stores the kubeconfig path in input.
 			// That path differs between Schematics jobs, causing a side-effect-free
 			// in-place update. Also exempted in TestRunFullyConfigurableInSchematics.
-			"module.protect_cluster.terraform_data.check_existing_registration",
+			"module.source_cluster_prep.terraform_data.check_existing_registration",
 			// wait_for_source_discovery stores the kubeconfig path in input.
 			// Same ephemeral-path churn pattern as the other terraform_data resources.
 			"module.protect_cluster.terraform_data.wait_for_source_discovery",
@@ -373,16 +372,24 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// connection_id + cluster_endpoint, which is an in-place input update on
 			// upgrade; no provisioner runs on update.
 			"module.protect_cluster.terraform_data.brs_source_deregistration_wait",
-			// token_rotation moved into backup_recovery_instance submodule as of
-			// backup-recovery v1.12.4 and gained rotation_hours=20, shifting the
-			// computed rotation_rfc3339 on every re-plan. This is an in-place update
-			// (no replacement of the BRS instance or policy) and is expected churn
-			// from the new rotation schedule introduced in v1.12.4.
-			"module.protect_cluster.module.backup_recovery_instance.time_rotating.token_rotation[0]",
+			// token_rotation in module.brs_instance has rotation_hours=20, shifting
+			// the computed rotation_rfc3339 on every re-plan. This is expected
+			// non-destructive churn.
+			"module.brs_instance.time_rotating.token_rotation[0]",
 			// hashicorp/kubernetes 3.5.0 treats unset metadata.annotations and
 			// metadata.labels as null rather than {} (written by 3.1.0 in v4.1.0),
 			// causing a metadata-only in-place update on upgrade.
 			"module.source_cluster_prep.kubernetes_cluster_role_binding_v1.brsagent_admin[0]",
+		},
+	}
+	options.IgnoreDestroys = testhelper.Exemptions{
+		List: []string{
+			// token_rotation_trigger and purge_stale_dsc_pvc use triggers_replace
+			// on the rotating registration token, so they plan [delete create]
+			// whenever time_rotating.token_rotation[0] rotates between baseline and
+			// upgrade plans.
+			"module.brs_instance.terraform_data.token_rotation_trigger[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 		},
 	}
 

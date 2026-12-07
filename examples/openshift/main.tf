@@ -111,6 +111,24 @@ locals {
   brs_vpe_subnets = { for s in local.vpc_subnets : s.zone => s }
 }
 
+# Pre-create COS instance with a propagation wait so the ROKS API sees it
+# before base-ocp-vpc creates ibm_container_vpc_cluster (avoids E4acb race).
+resource "ibm_resource_instance" "cos" {
+  count             = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  name              = "${var.prefix}-cos"
+  service           = "cloud-object-storage"
+  plan              = "standard"
+  location          = "global"
+  resource_group_id = module.resource_group.resource_group_id
+  tags              = var.resource_tags
+}
+
+resource "time_sleep" "wait_for_cos" {
+  count           = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  depends_on      = [ibm_resource_instance.cos]
+  create_duration = "30s"
+}
+
 module "ocp_base" {
   count                               = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
   source                              = "terraform-ibm-modules/base-ocp-vpc/ibm"
@@ -127,12 +145,14 @@ module "ocp_base" {
   access_tags                         = var.access_tags
   ocp_entitlement                     = var.ocp_entitlement
   disable_outbound_traffic_protection = true
+  use_existing_cos                    = true
+  existing_cos_id                     = ibm_resource_instance.cos[0].id
   addons = {
     vpc-block-csi-driver = {
       version = "5.2"
     }
   }
-  depends_on = [time_sleep.wait_for_subnet]
+  depends_on = [time_sleep.wait_for_subnet, time_sleep.wait_for_cos]
 }
 
 # Lookup the current default OpenShift version
