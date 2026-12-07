@@ -379,6 +379,10 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// (no replacement of the BRS instance or policy) and is expected churn
 			// from the new rotation schedule introduced in v1.12.4.
 			"module.protect_cluster.module.backup_recovery_instance.time_rotating.token_rotation[0]",
+			// hashicorp/kubernetes 3.5.0 treats unset metadata.annotations and
+			// metadata.labels as null rather than {} (written by 3.1.0 in v4.1.0),
+			// causing a metadata-only in-place update on upgrade.
+			"module.source_cluster_prep.kubernetes_cluster_role_binding_v1.brsagent_admin[0]",
 		},
 	}
 
