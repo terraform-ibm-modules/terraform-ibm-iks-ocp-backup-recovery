@@ -45,6 +45,9 @@ var validRegions = []string{
 	"eu-gb",
 	"ca-tor",
 	"au-syd",
+	"ca-mon",
+	"jp-tok",
+	"eu-es",
 }
 
 type tarIncludePatterns struct {
