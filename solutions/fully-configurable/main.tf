@@ -94,7 +94,7 @@ resource "ibm_container_addons" "source_cluster_addons" {
 module "existing_brs_crn_parser" {
   count   = var.existing_brs_instance_crn != null ? 1 : 0
   source  = "terraform-ibm-modules/common-utilities/ibm//modules/crn-parser"
-  version = "1.5.0"
+  version = "1.9.0"
   crn     = var.existing_brs_instance_crn
 }
 
