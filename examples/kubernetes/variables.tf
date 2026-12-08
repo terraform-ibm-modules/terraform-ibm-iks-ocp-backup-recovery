@@ -73,6 +73,11 @@ variable "private_only" {
   type        = bool
   description = "When true, provision a private-only VPC (no public gateway on the subnet, and outbound traffic protection enabled) so worker nodes have no route to the public internet."
   default     = false
+
+  validation {
+    condition     = !var.private_only || (!var.classic_cluster && var.cluster_name_id == null)
+    error_message = "`private_only = true` is only supported when provisioning a new VPC cluster (`classic_cluster = false` and `cluster_name_id = null`)."
+  }
 }
 
 variable "kube_version" {

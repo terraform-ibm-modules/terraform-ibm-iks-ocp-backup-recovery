@@ -17,9 +17,9 @@ func TestRunIKSClassicExample(t *testing.T) {
 
 	region := validRegions[common.CryptoIntn(len(validRegions))]
 	options := setupOptions(t, "brs-iksc", iksClassicExampleDir, []string{
-		"module.backup_recover_protect_ocp.ibm_backup_recovery_source_registration.source_registration",
-		"ibm_container_vpc_cluster.cluster[0]",
-		"ibm_container_cluster.cluster[0]",
+		"module.backup_recover_protect_iks.ibm_backup_recovery_source_registration.source_registration",
+		"module.iks_base[0].ibm_container_vpc_cluster.cluster[0]",
+		"ibm_container_cluster.classic_cluster[0]",
 	})
 
 	options.TerraformVars = map[string]interface{}{

@@ -33,13 +33,18 @@ var excludeDirs = []string{".terraform", ".docs", ".github", ".git", ".idea", "c
 
 var includeFiletypes = []string{".tf", ".yaml", ".py", ".tpl", ".md", ".sh"}
 
-// Current supported regions — keep this list >= number of parallel tests (6)
+// Current supported regions — keep this list >= number of parallel tests (8)
 // to minimise same-region collisions, which slow down IKS cluster provisioning
 // and can push total wall-clock time over the GitHub Actions job limit.
 var validRegions = []string{
 	"eu-de",
 	"br-sao",
 	"jp-osa",
+	"us-east",
+	"us-south",
+	"eu-gb",
+	"ca-tor",
+	"au-syd",
 }
 
 type tarIncludePatterns struct {

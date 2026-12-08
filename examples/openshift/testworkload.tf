@@ -80,10 +80,23 @@ resource "kubernetes_stateful_set_v1" "brs_testing" {
       }
 
       spec {
+        security_context {
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+
         container {
           name    = "test-app"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c"]
+
+          security_context {
+            allow_privilege_escalation = false
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
           args = [
             <<-EOT
               echo "Generating 10GB test data...";
@@ -124,7 +137,7 @@ resource "kubernetes_stateful_set_v1" "brs_testing" {
 
       spec {
         access_modes       = ["ReadWriteOnce"]
-        storage_class_name = var.dsc_storage_class == null ? (var.classic_cluster ? "ibmc-block-silver" : "ibmc-vpc-block-metro-5iops-tier") : var.dsc_storage_class
+        storage_class_name = var.workload_storage_class == null ? (var.classic_cluster ? "ibmc-block-silver" : "ibmc-vpc-block-metro-5iops-tier") : var.workload_storage_class
 
         resources {
           requests = {
@@ -135,5 +148,5 @@ resource "kubernetes_stateful_set_v1" "brs_testing" {
     }
   }
 
-  wait_for_rollout = false
+  wait_for_rollout = true
 }
