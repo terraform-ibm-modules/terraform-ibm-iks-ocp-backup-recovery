@@ -69,6 +69,18 @@ variable "classic_cluster" {
   default     = false
 }
 
+variable "private_only" {
+  type        = bool
+  description = "When true, provision a private-only VPC (no public gateway on the subnet, and outbound traffic protection enabled) so worker nodes have no route to the public internet."
+  default     = false
+}
+
+variable "kube_version" {
+  type        = string
+  description = "Version of the Kubernetes cluster to provision (only applies to VPC clusters)."
+  default     = null
+}
+
 variable "datacenter" {
   type        = string
   description = "The classic infrastructure datacenter where the cluster is created. Only used if classic_cluster is true."

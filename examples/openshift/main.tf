@@ -22,7 +22,7 @@ resource "ibm_is_vpc" "vpc" {
 }
 
 resource "ibm_is_public_gateway" "gateway" {
-  count          = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  count          = var.cluster_name_id == null && !var.classic_cluster && !var.private_only ? 1 : 0
   name           = "${var.prefix}-gateway-1"
   vpc            = ibm_is_vpc.vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -36,7 +36,7 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   resource_group           = module.resource_group.resource_group_id
   zone                     = "${var.region}-1"
   total_ipv4_address_count = 256
-  public_gateway           = ibm_is_public_gateway.gateway[0].id
+  public_gateway           = !var.private_only ? ibm_is_public_gateway.gateway[0].id : null
 }
 
 ########################################################################################################################
@@ -126,7 +126,7 @@ module "ocp_base" {
   worker_pools                        = local.worker_pools
   access_tags                         = var.access_tags
   ocp_entitlement                     = var.ocp_entitlement
-  disable_outbound_traffic_protection = true
+  disable_outbound_traffic_protection = !var.private_only
   addons = {
     vpc-block-csi-driver = {
       version = "5.2"

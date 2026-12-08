@@ -423,10 +423,32 @@ func TestRunIKSExample(t *testing.T) {
 	assert.NotNil(t, output, "Expected some output")
 }
 
+func TestRunIKSPrivateExample(t *testing.T) {
+	t.Parallel()
+
+	options := setupOptions(t, "brs-iksp", iksExampleDir, []string{})
+	options.TerraformVars["private_only"] = true
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
 func TestRunOCPExample(t *testing.T) {
 	t.Parallel()
 
 	options := setupOptions(t, "brs-ocp", ocpExampleDir, []string{})
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
+func TestRunOCPPrivateExample(t *testing.T) {
+	t.Parallel()
+
+	options := setupOptions(t, "brs-ocpp", ocpExampleDir, []string{})
+	options.TerraformVars["private_only"] = true
 
 	output, err := options.RunTestConsistency()
 	assert.NoError(t, err, "This should not have errored")
