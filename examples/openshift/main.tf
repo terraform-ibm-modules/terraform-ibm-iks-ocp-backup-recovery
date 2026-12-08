@@ -127,6 +127,7 @@ module "ocp_base" {
   access_tags                         = var.access_tags
   ocp_entitlement                     = var.ocp_entitlement
   disable_outbound_traffic_protection = !var.private_only
+  cluster_config_endpoint_type        = var.cluster_config_endpoint_type
   addons = {
     vpc-block-csi-driver = {
       version = "5.2"
@@ -321,6 +322,8 @@ module "backup_recover_protect_ocp" {
       ]
     }
   ]
+
+  depends_on = [kubernetes_stateful_set_v1.brs_testing]
 }
 
 ##############################################################################
