@@ -110,7 +110,7 @@ locals {
     {
       subnet_prefix    = "default"
       pool_name        = "default"
-      machine_type     = "bx2.4x16"
+      machine_type     = "bxf.4x16"
       operating_system = "UBUNTU_24_64"
       workers_per_zone = 2
     }

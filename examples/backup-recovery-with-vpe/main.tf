@@ -92,7 +92,7 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
   count                               = var.cluster_name_id == null ? 1 : 0
   name                                = "${var.prefix}-cluster"
   vpc_id                              = ibm_is_vpc.vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.resource_group.resource_group_id
   worker_count                        = 2

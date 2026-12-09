@@ -161,7 +161,7 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
 
   name                                = "${var.prefix}-cluster"
   vpc_id                              = ibm_is_vpc.vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.source_resource_group.resource_group_id
   worker_count                        = 2

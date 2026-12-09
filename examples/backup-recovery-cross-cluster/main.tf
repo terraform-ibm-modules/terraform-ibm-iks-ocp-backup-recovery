@@ -162,7 +162,7 @@ resource "ibm_container_vpc_cluster" "source_cluster" {
 
   name                                = "${var.prefix}-source-cluster"
   vpc_id                              = ibm_is_vpc.source_vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.resource_group.resource_group_id
   worker_count                        = 2
@@ -206,7 +206,7 @@ resource "ibm_container_vpc_cluster" "target_cluster" {
 
   name                                = "${var.prefix}-target-cluster"
   vpc_id                              = ibm_is_vpc.target_vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.resource_group.resource_group_id
   worker_count                        = 2

@@ -315,6 +315,13 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// resource is already in IgnoreUpdates but the upgrade plan shows it as
 			// [delete create] rather than [update], so it must also be exempted here.
 			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
+			// backup-recovery v1.13.0 switches token_rotation to rotation_hours=20 and
+			// moves connectors_metadata discovery into module.brs_instance, causing
+			// one-time replace diffs on the upgrade plan from main (v1.12.3).
+			"module.brs_instance.terraform_data.token_rotation_trigger[0]",
+			"module.brs_instance.ibm_backup_recovery_connection_registration_token.registration_token[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 		},
 	}
 	options.IgnoreAdds = testhelper.Exemptions{
@@ -387,6 +394,8 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// (no replacement of the BRS instance or policy) and is expected churn
 			// from the new rotation schedule introduced in v1.12.4.
 			"module.protect_cluster.module.backup_recovery_instance.time_rotating.token_rotation[0]",
+			"module.brs_instance.time_rotating.token_rotation[0]",
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
 			// hashicorp/kubernetes 3.5.0 treats unset metadata.annotations and
 			// metadata.labels as null rather than {} (written by 3.1.0 in v4.1.0),
 			// causing a metadata-only in-place update on upgrade.
