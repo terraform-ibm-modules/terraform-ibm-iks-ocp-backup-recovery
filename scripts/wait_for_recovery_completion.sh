@@ -63,7 +63,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
 
   # Get recovery status
-  response=$(curl --retry 3 -s -w "\n%{http_code}" -X GET "${URL}/v2/data-protect/recoveries/${RECOVERY_ID}" \
+  response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+    -s -w "\n%{http_code}" -X GET "${URL}/v2/data-protect/recoveries/${RECOVERY_ID}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \
     -H "Accept: application/json") || response=$'\n000'
@@ -88,7 +89,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
 
   # Extract status from response
-  status=$(echo "$body" | jq -r '.status // empty')
+  status=$(echo "$body" | jq -r '.status // empty' 2>/dev/null || echo "")
 
   if [ -z "$status" ]; then
     echo "ERROR: Could not extract status from response" >&2

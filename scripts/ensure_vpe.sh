@@ -58,13 +58,13 @@ echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 # 0. Authenticate and Target
 # ---------------------------------------------------------------------------
 echo "Authenticating via ibmcloud CLI..." >&2
-ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
+retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
 
 # ---------------------------------------------------------------------------
 # 1. Check if VPE already exists (idempotent guard)
 # ---------------------------------------------------------------------------
 echo "Checking for existing VPE '${VPE_NAME}' in VPC '${VPC_ID}'..." >&2
-existing=$(ibmcloud is endpoint-gateways --output json | \
+existing=$(retry_cmd 3 10 ibmcloud is endpoint-gateways --output json | \
   jq -r ".[] | select(.name == \"${VPE_NAME}\" and .vpc.id == \"${VPC_ID}\") | .id")
 
 if [ -n "${existing}" ]; then
@@ -106,8 +106,8 @@ for subnet_id in "${SUBNETS[@]}"; do
   RIP_ID=$(echo "${rip_body}" | jq -r '.id')
   echo "✓ Reserved IP ${RIP_ID} in subnet ${subnet_id}" >&2
 
-  # Bind the reserved IP to the VPE
-  ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
+  # Bind the reserved IP to the VPE (idempotent)
+  retry_cmd 3 10 ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
 
   echo "✓ Reserved IP ${RIP_ID} bound to VPE ${VPE_ID}" >&2
   echo "${RIP_ID}"

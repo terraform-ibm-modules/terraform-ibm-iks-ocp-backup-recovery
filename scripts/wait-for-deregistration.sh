@@ -1,9 +1,5 @@
 #!/bin/bash
 # wait-for-deregistration.sh
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/common_utils.sh
-source "${SCRIPT_DIR}/common_utils.sh"
 #
 # Poll the BRS registrations list until this cluster's source registration is
 # gone, confirming BRS has completed the async deregistration cleanup. Runs as a
@@ -84,17 +80,11 @@ echo "timeout=${TIMEOUT_S}s  poll=${POLL_S}s" >&2
 # ---------------------------------------------------------------------------
 IBMCLOUD_API_ENDPOINT=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
 echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${IBMCLOUD_API_ENDPOINT})..." >&2
-login_out=$(ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q 2>&1) || { # pragma: allowlist secret
-  echo "ERROR: ibmcloud login failed:" >&2
-  echo "${login_out}" >&2
-  exit 1
-}
-echo "${login_out}" | grep -v "^$" >&2 || true
+retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q >&2  # pragma: allowlist secret
 
 brs_url="$(brs_endpoint_service_url "${BRS_ENDPOINT}")"
 echo "Setting BRS service URL: ${brs_url}" >&2
-ibmcloud backup-recovery config set service-url "${brs_url}" 2>&1 \
-  | grep -v "^$" >&2 || true
+retry_cmd 3 5 ibmcloud backup-recovery config set service-url "${brs_url}" >&2
 
 # Count the registrations whose serialized JSON mentions our connection ID or our
 # cluster endpoint. Matching on the serialized object rather than a specific field
