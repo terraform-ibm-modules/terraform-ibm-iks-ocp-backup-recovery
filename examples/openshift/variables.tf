@@ -152,3 +152,16 @@ variable "datamover_service_type" {
     error_message = "`datamover_service_type` must be one of 'kHostPort', 'kNodePort', 'kLoadBalancer', or 'kClusterIp'."
   }
 }
+
+
+variable "service_type" {
+  description = "The IBM Cloud service name for the Backup and Recovery instance. Use the default `backup-recovery` for production. Set to `backup-recovery-tests` to provision or connect against the test-environment service."
+  type        = string
+  default     = "backup-recovery"
+  nullable    = false
+
+  validation {
+    condition     = contains(["backup-recovery", "backup-recovery-tests"], var.service_type)
+    error_message = "`service_type` must be 'backup-recovery' or 'backup-recovery-tests'."
+  }
+}

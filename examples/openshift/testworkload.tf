@@ -24,6 +24,10 @@ resource "kubernetes_namespace_v1" "brs_testing" {
     }
   }
 
+  lifecycle {
+    ignore_changes = [metadata[0].annotations]
+  }
+
   depends_on = [time_sleep.wait_operators]
 }
 

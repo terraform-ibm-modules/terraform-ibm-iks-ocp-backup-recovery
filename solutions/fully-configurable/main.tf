@@ -124,7 +124,7 @@ locals {
 
 module "brs_instance" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
-  version                   = "1.12.3"
+  version                   = "1.13.0"
   providers                 = { ibm = ibm } # always the BRS (target) account
   region                    = local.region
   resource_group_id         = var.brs_resource_group_id != null ? var.brs_resource_group_id : var.source_cluster_resource_group_id
@@ -176,11 +176,13 @@ module "source_cluster_prep" {
   dsc_pod_cpu_requests    = var.dsc_pod_cpu_requests
   dsc_pod_memory_requests = var.dsc_pod_memory_requests
   # BRS prerequisite inputs for DSC metadata discovery and registration
-  brs_endpoint_type      = var.brs_endpoint_type
-  brs_tenant_id          = module.brs_instance.tenant_id
-  brs_instance_guid      = module.brs_instance.brs_instance_guid
-  brs_instance_crn       = module.brs_instance.brs_instance_crn
-  brs_registration_token = module.brs_instance.registration_token
+  brs_endpoint_type       = var.brs_endpoint_type
+  brs_service_type        = var.brs_service_type
+  brs_tenant_id           = module.brs_instance.tenant_id
+  brs_instance_guid       = module.brs_instance.brs_instance_guid
+  brs_instance_crn        = module.brs_instance.brs_instance_crn
+  brs_registration_token  = module.brs_instance.registration_token
+  k8s_connector_info_list = module.brs_instance.k8s_connector_info_list
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -206,6 +208,7 @@ module "protect_cluster" {
   # BRS prerequisite inputs (DA owns the BRS instance via module.brs_instance)
   ibmcloud_api_key         = var.ibmcloud_api_key
   brs_endpoint_type        = var.brs_endpoint_type
+  brs_service_type         = var.brs_service_type
   brs_tenant_id            = module.brs_instance.tenant_id
   brs_connection_id        = module.brs_instance.connection_id
   brs_registration_token   = module.brs_instance.registration_token
@@ -463,7 +466,7 @@ data "ibm_container_cluster_config" "target_cluster_config" {
 module "brs_target_connection" {
   count   = local.deploy_target_cluster ? 1 : 0
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "1.13.0"
   providers = {
     ibm = ibm # target (BRS) account
   }
@@ -475,6 +478,7 @@ module "brs_target_connection" {
   existing_brs_instance_crn = module.brs_instance.brs_instance_crn
   create_new_instance       = false
   connection_name           = var.target_brs_connection_name != null ? var.target_brs_connection_name : "${var.target_cluster_id}-target-connection"
+  service_type              = var.brs_service_type
   create_new_connection     = var.target_brs_create_new_connection
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -515,11 +519,13 @@ module "target_cluster_prep" {
   dsc_worker_pool_flavor = var.target_dsc_worker_pool_flavor
 
   # BRS prerequisite inputs for DSC metadata discovery and registration
-  brs_endpoint_type      = var.brs_endpoint_type
-  brs_tenant_id          = module.brs_instance.tenant_id
-  brs_instance_guid      = module.brs_instance.brs_instance_guid
-  brs_instance_crn       = module.brs_instance.brs_instance_crn
-  brs_registration_token = module.brs_target_connection[0].registration_token
+  brs_endpoint_type       = var.brs_endpoint_type
+  brs_service_type        = var.brs_service_type
+  brs_tenant_id           = module.brs_instance.tenant_id
+  brs_instance_guid       = module.brs_instance.brs_instance_guid
+  brs_instance_crn        = module.brs_instance.brs_instance_crn
+  brs_registration_token  = module.brs_target_connection[0].registration_token
+  k8s_connector_info_list = module.brs_instance.k8s_connector_info_list
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)
@@ -544,6 +550,7 @@ module "target_cluster_registration" {
 
   # BRS prerequisite inputs — same instance as source, target's own connection
   brs_endpoint_type        = var.brs_endpoint_type
+  brs_service_type         = var.brs_service_type
   connection_env_type      = var.target_connection_env_type != null ? var.target_connection_env_type : var.source_connection_env_type
   brs_tenant_id            = module.brs_target_connection[0].tenant_id
   brs_connection_id        = module.brs_target_connection[0].connection_id

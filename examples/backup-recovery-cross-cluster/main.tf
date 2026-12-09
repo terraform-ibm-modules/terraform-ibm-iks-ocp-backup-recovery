@@ -492,7 +492,7 @@ resource "terraform_data" "wait_for_source_workload" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "1.13.0"
   providers = {
     ibm = ibm
   }
@@ -504,6 +504,7 @@ module "brs_instance" {
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
   create_new_instance       = var.existing_brs_instance_crn == null
   connection_name           = var.source_connection_name != null ? var.source_connection_name : "${var.prefix}-source-connection"
+  service_type              = var.service_type
   create_new_connection     = var.brs_create_new_connection
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -531,7 +532,7 @@ module "brs_instance" {
 
 module "brs_target_connection" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "1.13.0"
   providers = {
     ibm = ibm
   }
@@ -543,6 +544,7 @@ module "brs_target_connection" {
   existing_brs_instance_crn = module.brs_instance.brs_instance_crn
   create_new_instance       = false
   connection_name           = var.target_connection_name != null ? var.target_connection_name : "${var.prefix}-target-connection"
+  service_type              = var.service_type
   create_new_connection     = var.brs_create_new_connection
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -578,6 +580,7 @@ module "source_backup_recovery" {
   # Use public endpoint so Terraform (CI/workstation) can reach the BRS API.
   # DSC traffic routes privately via the source VPE Gateway created below.
   brs_endpoint_type        = "public"
+  brs_service_type         = var.service_type
   brs_tenant_id            = module.brs_instance.tenant_id
   brs_connection_id        = module.brs_instance.connection_id
   brs_registration_token   = module.brs_instance.registration_token
@@ -586,6 +589,7 @@ module "source_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  k8s_connector_info_list  = module.brs_instance.k8s_connector_info_list
 
   # ---- Protection group ----
   protection_groups = [{
@@ -645,6 +649,7 @@ module "target_backup_recovery" {
 
   # ---- BRS prerequisite inputs (from module.brs_target_connection — same BRS instance, target connection) ----
   brs_endpoint_type        = "public"
+  brs_service_type         = var.service_type
   brs_tenant_id            = module.brs_target_connection.tenant_id
   brs_connection_id        = module.brs_target_connection.connection_id
   brs_registration_token   = module.brs_target_connection.registration_token
@@ -653,6 +658,7 @@ module "target_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  k8s_connector_info_list  = module.brs_instance.k8s_connector_info_list
 
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []
