@@ -33,7 +33,11 @@ locals {
   cluster_private_endpoint_url = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null)
   cluster_public_endpoint_url  = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null)
   cluster_private_available    = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint, false) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint, false)
-  cluster_endpoint             = var.cluster_endpoint != null ? var.cluster_endpoint : (var.cluster_config_endpoint_type == "private" && local.cluster_private_available ? local.cluster_private_endpoint_url : local.cluster_public_endpoint_url)
+  cluster_endpoint = var.cluster_endpoint != null ? var.cluster_endpoint : (
+    (var.cluster_config_endpoint_type == "private" || var.use_private_cluster_endpoint) && local.cluster_private_available
+    ? local.cluster_private_endpoint_url
+    : local.cluster_public_endpoint_url
+  )
 }
 
 ##############################################################################

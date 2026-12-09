@@ -100,6 +100,13 @@ variable "cluster_config_endpoint_type" {
   nullable = false
 }
 
+variable "use_private_cluster_endpoint" {
+  description = "When true, register the cluster with BRS using its private service endpoint URL (when available) even if `cluster_config_endpoint_type` is not `private`. Useful for private-only VPC clusters with outbound traffic protection enabled where Terraform runs over a public endpoint while the in-cluster DSC must reach the cluster over its private endpoint."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "kube_type" {
   description = "Specify the type of target cluster for the backup and recovery. Accepted values are `openshift` or `kubernetes`."
   type        = string

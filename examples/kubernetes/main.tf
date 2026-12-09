@@ -283,9 +283,12 @@ module "backup_recover_protect_iks" {
   cluster_id                   = local.cluster_id
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
+  use_private_cluster_endpoint = var.private_only
   kube_type                    = "kubernetes"
   ibmcloud_api_key             = var.ibmcloud_api_key
   enable_auto_protect          = false
+  # Disable automatic tag addition to prevent drift with the iks_base module
+  add_cluster_tags = false
 
   # ---- BRS prerequisite inputs (from module.brs_instance) ----
   connection_env_type      = var.classic_cluster ? "kIksClassic" : "kIksVpc"
