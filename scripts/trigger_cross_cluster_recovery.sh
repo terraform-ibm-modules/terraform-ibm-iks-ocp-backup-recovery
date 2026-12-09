@@ -37,17 +37,9 @@ export PATH="${PATH}:${BINARIES_PATH}"
 # ---------------------------------------------------------------------------
 # Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
 # Set VERBOSE=0 once the script is known-good to reduce Terraform output noise.
+# vlog is provided by common_utils.sh (sourced above).
 # ---------------------------------------------------------------------------
 VERBOSE="${VERBOSE:-1}"
-
-# vlog LABEL JSON — print label + pretty-printed JSON to stderr when verbose.
-vlog() {
-  [[ "${VERBOSE}" == "1" ]] || return 0
-  local label="$1"
-  local body="$2"
-  echo "[VERBOSE] ${label}:" >&2
-  echo "${body}" | jq '.' 2>/dev/null >&2 || echo "${body}" >&2
-}
 
 echo "=== Cross-Cluster Recovery ===" >&2
 echo "Source PG ID: ${SOURCE_PG_ID}" >&2
@@ -95,12 +87,15 @@ PAYLOAD
 
 echo "Triggering recovery to target cluster..." >&2
 
-response=$(curl --retry 3 -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
+# Do not use curl --retry on POST /recoveries: if the server accepts the request
+# and the response times out, retrying would trigger a duplicate recovery job.
+response=$(curl --connect-timeout 10 --max-time 60 \
+  -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
   -H "Authorization: Bearer ${IAM_TOKEN}" \
   -H "X-IBM-Tenant-Id: ${TENANT}" \
   -H "Accept: application/json" \
   -H "Content-Type: application/json" \
-  -d "${RECOVERY_PAYLOAD}")
+  -d "${RECOVERY_PAYLOAD}") || response=$'\n000'
 
 http_code=$(echo "$response" | tail -n1)
 body=$(echo "$response" | sed '$d')
