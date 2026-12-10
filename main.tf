@@ -75,7 +75,7 @@ locals {
   dsc_chart_version = (
     var.dsc_chart_uri != null
     ? replace(local.chart_with_version, "${local.dsc_chart}:", "")
-    : coalesce(try(local.discovered_helm_ref.tag, null), "7.5.10-release-20261105-07eeada6")
+    : coalesce(try(local.discovered_helm_ref.tag, null), "7.3.13-release-20261002-46146703")
   )
 
   dsc_chart_location = (
