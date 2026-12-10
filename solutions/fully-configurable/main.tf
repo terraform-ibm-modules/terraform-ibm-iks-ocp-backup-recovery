@@ -124,7 +124,7 @@ locals {
 
 module "brs_instance" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
-  version                   = "1.13.0"
+  version                   = "2.0.0"
   providers                 = { ibm = ibm } # always the BRS (target) account
   region                    = local.region
   resource_group_id         = var.brs_resource_group_id != null ? var.brs_resource_group_id : var.source_cluster_resource_group_id
@@ -466,7 +466,7 @@ data "ibm_container_cluster_config" "target_cluster_config" {
 module "brs_target_connection" {
   count   = local.deploy_target_cluster ? 1 : 0
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.13.0"
+  version = "2.0.0"
   providers = {
     ibm = ibm # target (BRS) account
   }

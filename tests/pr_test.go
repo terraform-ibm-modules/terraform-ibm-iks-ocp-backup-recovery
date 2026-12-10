@@ -315,6 +315,10 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// resource is already in IgnoreUpdates but the upgrade plan shows it as
 			// [delete create] rather than [update], so it must also be exempted here.
 			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
+			// backup-recovery v2.0.0 disables token rotation by default
+			// (token_rotation_hours = null), so the time_rotating resource is removed
+			// on upgrade from main.
+			"module.brs_instance.time_rotating.token_rotation[0]",
 			// backup-recovery v1.13.0 switches token_rotation to rotation_hours=20 and
 			// moves connectors_metadata discovery into module.brs_instance, causing
 			// one-time replace diffs on the upgrade plan from main (v1.12.3).

@@ -492,7 +492,7 @@ resource "terraform_data" "wait_for_source_workload" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.13.0"
+  version = "2.0.0"
   providers = {
     ibm = ibm
   }
@@ -532,7 +532,7 @@ module "brs_instance" {
 
 module "brs_target_connection" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.13.0"
+  version = "2.0.0"
   providers = {
     ibm = ibm
   }

@@ -20,7 +20,7 @@ Create the BRS instance and connection with `terraform-ibm-modules/backup-recove
 ```hcl
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.0"
 
   # See the module's README for the full list of inputs.
 }
