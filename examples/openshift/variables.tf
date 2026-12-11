@@ -69,6 +69,12 @@ variable "dsc_storage_class" {
   default     = null
 }
 
+variable "workload_storage_class" {
+  type        = string
+  description = "Storage class to use for the test workload StatefulSet PVC. By default, it uses 'ibmc-vpc-block-metro-5iops-tier' for VPC clusters and 'ibmc-block-silver' for Classic clusters."
+  default     = null
+}
+
 variable "existing_brs_instance_crn" {
   type        = string
   description = "CRN of an existing BRS instance to use. If not provided, a new instance will be created."
@@ -79,6 +85,17 @@ variable "classic_cluster" {
   type        = bool
   description = "Set to true to provision a Classic cluster, false to provision a VPC cluster."
   default     = false
+}
+
+variable "private_only" {
+  type        = bool
+  description = "When true, provision a private-only VPC (no public gateway on the subnet, and outbound traffic protection enabled) so worker nodes have no route to the public internet."
+  default     = false
+
+  validation {
+    condition     = !var.private_only || (!var.classic_cluster && var.cluster_name_id == null)
+    error_message = "`private_only = true` is only supported when provisioning a new VPC cluster (`classic_cluster = false` and `cluster_name_id = null`)."
+  }
 }
 
 variable "datacenter" {
@@ -133,5 +150,18 @@ variable "datamover_service_type" {
   validation {
     condition     = contains(["kHostPort", "kNodePort", "kLoadBalancer", "kClusterIp"], var.datamover_service_type)
     error_message = "`datamover_service_type` must be one of 'kHostPort', 'kNodePort', 'kLoadBalancer', or 'kClusterIp'."
+  }
+}
+
+
+variable "service_type" {
+  description = "The IBM Cloud service name for the Backup and Recovery instance. Use the default `backup-recovery` for production. Set to `backup-recovery-tests` to provision or connect against the test-environment service."
+  type        = string
+  default     = "backup-recovery"
+  nullable    = false
+
+  validation {
+    condition     = contains(["backup-recovery", "backup-recovery-tests"], var.service_type)
+    error_message = "`service_type` must be 'backup-recovery' or 'backup-recovery-tests'."
   }
 }

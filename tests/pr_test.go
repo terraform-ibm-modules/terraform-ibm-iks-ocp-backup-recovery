@@ -33,13 +33,21 @@ var excludeDirs = []string{".terraform", ".docs", ".github", ".git", ".idea", "c
 
 var includeFiletypes = []string{".tf", ".yaml", ".py", ".tpl", ".md", ".sh"}
 
-// Current supported regions — keep this list >= number of parallel tests (6)
+// Current supported regions — keep this list >= number of parallel tests (8)
 // to minimise same-region collisions, which slow down IKS cluster provisioning
 // and can push total wall-clock time over the GitHub Actions job limit.
 var validRegions = []string{
 	"eu-de",
 	"br-sao",
 	"jp-osa",
+	"us-east",
+	"us-south",
+	"eu-gb",
+	"ca-tor",
+	"au-syd",
+	"ca-mon",
+	"jp-tok",
+	"eu-es",
 }
 
 type tarIncludePatterns struct {
@@ -307,6 +315,17 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// resource is already in IgnoreUpdates but the upgrade plan shows it as
 			// [delete create] rather than [update], so it must also be exempted here.
 			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
+			// backup-recovery v2.0.0 disables token rotation by default
+			// (token_rotation_hours = null), so the time_rotating resource is removed
+			// on upgrade from main.
+			"module.brs_instance.time_rotating.token_rotation[0]",
+			// backup-recovery v1.13.0 switches token_rotation to rotation_hours=20 and
+			// moves connectors_metadata discovery into module.brs_instance, causing
+			// one-time replace diffs on the upgrade plan from main (v1.12.3).
+			"module.brs_instance.terraform_data.token_rotation_trigger[0]",
+			"module.brs_instance.ibm_backup_recovery_connection_registration_token.registration_token[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 		},
 	}
 	options.IgnoreAdds = testhelper.Exemptions{
@@ -379,6 +398,8 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// (no replacement of the BRS instance or policy) and is expected churn
 			// from the new rotation schedule introduced in v1.12.4.
 			"module.protect_cluster.module.backup_recovery_instance.time_rotating.token_rotation[0]",
+			"module.brs_instance.time_rotating.token_rotation[0]",
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
 			// hashicorp/kubernetes 3.5.0 treats unset metadata.annotations and
 			// metadata.labels as null rather than {} (written by 3.1.0 in v4.1.0),
 			// causing a metadata-only in-place update on upgrade.
@@ -427,10 +448,32 @@ func TestRunIKSExample(t *testing.T) {
 	assert.NotNil(t, output, "Expected some output")
 }
 
+func TestRunIKSPrivateExample(t *testing.T) {
+	t.Parallel()
+
+	options := setupOptions(t, "brs-iksp", iksExampleDir, []string{})
+	options.TerraformVars["private_only"] = true
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
 func TestRunOCPExample(t *testing.T) {
 	t.Parallel()
 
 	options := setupOptions(t, "brs-ocp", ocpExampleDir, []string{})
+
+	output, err := options.RunTestConsistency()
+	assert.NoError(t, err, "This should not have errored")
+	assert.NotNil(t, output, "Expected some output")
+}
+
+func TestRunOCPPrivateExample(t *testing.T) {
+	t.Parallel()
+
+	options := setupOptions(t, "brs-ocpp", ocpExampleDir, []string{})
+	options.TerraformVars["private_only"] = true
 
 	output, err := options.RunTestConsistency()
 	assert.NoError(t, err, "This should not have errored")

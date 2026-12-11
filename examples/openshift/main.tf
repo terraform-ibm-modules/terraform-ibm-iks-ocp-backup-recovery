@@ -22,7 +22,7 @@ resource "ibm_is_vpc" "vpc" {
 }
 
 resource "ibm_is_public_gateway" "gateway" {
-  count          = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  count          = var.cluster_name_id == null && !var.classic_cluster && !var.private_only ? 1 : 0
   name           = "${var.prefix}-gateway-1"
   vpc            = ibm_is_vpc.vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -36,7 +36,7 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   resource_group           = module.resource_group.resource_group_id
   zone                     = "${var.region}-1"
   total_ipv4_address_count = 256
-  public_gateway           = ibm_is_public_gateway.gateway[0].id
+  public_gateway           = !var.private_only ? ibm_is_public_gateway.gateway[0].id : null
 }
 
 ########################################################################################################################
@@ -87,7 +87,7 @@ locals {
     {
       subnet_prefix    = "default"
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
-      machine_type     = "bx2.4x16"
+      machine_type     = "bxf.4x16"
       operating_system = "RHCOS"
       workers_per_zone = 2 # minimum of 2 is allowed when using single zone
     }
@@ -126,7 +126,8 @@ module "ocp_base" {
   worker_pools                        = local.worker_pools
   access_tags                         = var.access_tags
   ocp_entitlement                     = var.ocp_entitlement
-  disable_outbound_traffic_protection = true
+  disable_outbound_traffic_protection = !var.private_only
+  cluster_config_endpoint_type        = var.cluster_config_endpoint_type
   addons = {
     vpc-block-csi-driver = {
       version = "5.2"
@@ -223,7 +224,7 @@ locals {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -235,6 +236,7 @@ module "brs_instance" {
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
   create_new_instance       = var.existing_brs_instance_crn == null
   connection_name           = "${var.prefix}-brs-connection-${var.classic_cluster ? "RoksClassic" : "RoksVpc"}"
+  service_type              = var.service_type
   create_new_connection     = true
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -268,6 +270,7 @@ module "backup_recover_protect_ocp" {
   cluster_id                   = local.cluster_id
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
+  use_private_cluster_endpoint = var.private_only
   kube_type                    = "openshift"
   ibmcloud_api_key             = var.ibmcloud_api_key
   # enable_auto_protect is set to false to avoid issues when running terraform pipelines; in production set to true.
@@ -286,6 +289,8 @@ module "backup_recover_protect_ocp" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_service_type         = var.service_type
 
   dsc_storage_class     = var.dsc_storage_class
   dsc_worker_pool_zones = 1
@@ -296,7 +301,33 @@ module "backup_recover_protect_ocp" {
   # ---- Backup Policy ----
   auto_protect_policy_name = "${var.prefix}-retention"
 
-  protection_groups = []
+  # Protect the test workload namespace. Referencing the namespace resource (not
+  # the literal string) ensures it exists before BRS source discovery resolves
+  # the object name to an ID. policy_name must match a policy created by
+  # module.brs_instance above.
+  protection_groups = [
+    {
+      name        = "${var.prefix}-pg"
+      description = "Backup test workloads"
+      policy_name = "${var.prefix}-retention"
+      priority    = "kHigh"
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.brs_testing.metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+        }
+      ]
+    }
+  ]
+
+  depends_on = [kubernetes_stateful_set_v1.brs_testing]
 }
 
 ##############################################################################

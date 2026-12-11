@@ -100,6 +100,13 @@ variable "cluster_config_endpoint_type" {
   nullable = false
 }
 
+variable "use_private_cluster_endpoint" {
+  description = "When true, register the cluster with BRS using its private service endpoint URL (when available) even if `cluster_config_endpoint_type` is not `private`. Useful for private-only VPC clusters with outbound traffic protection enabled where Terraform runs over a public endpoint while the in-cluster DSC must reach the cluster over its private endpoint."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "kube_type" {
   description = "Specify the type of target cluster for the backup and recovery. Accepted values are `openshift` or `kubernetes`."
   type        = string
@@ -152,9 +159,25 @@ variable "install_required_binaries" {
 ##############################################################################
 
 variable "dsc_chart_uri" {
-  description = "The full OCI registry URI for the Data Source Connector Helm chart, including the digest. If not specified, the chart URI is dynamically discovered from the Backup & Recovery Service connectors metadata."
+  description = "The full OCI registry URI for the Data Source Connector Helm chart, including the digest. If not specified, the chart URI is dynamically discovered from `brs_connector_metadata` or the Backup & Recovery Service connectors metadata."
   type        = string
   default     = null
+}
+
+variable "brs_connector_metadata" {
+  description = "Optional list of Kubernetes connector metadata entries from `data.ibm_backup_recovery_connectors_metadata` (e.g. `module.brs_instance.brs_connector_metadata`). When provided, avoids re-querying `connectors_metadata` inside this module so chart version discovery is resolved alongside the BRS instance."
+  type = list(object({
+    k8s_platform_type = string
+    helm_chart_oci_ref = optional(list(object({
+      digest        = optional(string)
+      namespace     = optional(string)
+      registry_host = optional(string)
+      repository    = optional(string)
+      tag           = optional(string)
+    })))
+    helm_install_cmd = optional(string)
+  }))
+  default = null
 }
 
 variable "dsc_name" {

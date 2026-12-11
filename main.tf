@@ -33,7 +33,11 @@ locals {
   cluster_private_endpoint_url = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null)
   cluster_public_endpoint_url  = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null)
   cluster_private_available    = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint, false) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint, false)
-  cluster_endpoint             = var.cluster_endpoint != null ? var.cluster_endpoint : (var.cluster_config_endpoint_type == "private" && local.cluster_private_available ? local.cluster_private_endpoint_url : local.cluster_public_endpoint_url)
+  cluster_endpoint = var.cluster_endpoint != null ? var.cluster_endpoint : (
+    (var.cluster_config_endpoint_type == "private" || var.use_private_cluster_endpoint) && local.cluster_private_available
+    ? local.cluster_private_endpoint_url
+    : local.cluster_public_endpoint_url
+  )
 }
 
 ##############################################################################
@@ -42,9 +46,14 @@ locals {
 
 locals {
   # Look up connector info matching cluster's connection environment type from BRS metadata
+  brs_connector_metadata = (
+    var.brs_connector_metadata != null
+    ? var.brs_connector_metadata
+    : try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, [])
+  )
   discovered_k8s_connector = try(
     [
-      for conn in data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list :
+      for conn in local.brs_connector_metadata :
       conn if conn.k8s_platform_type == var.connection_env_type
     ][0],
     null
@@ -563,11 +572,12 @@ resource "terraform_data" "purge_stale_dsc_pvc" {
 ##############################################################################
 
 data "ibm_backup_recovery_connectors_metadata" "connectors_metadata" {
-  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null ? 1 : 0
+  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null && var.brs_connector_metadata == null ? 1 : 0
   x_ibm_tenant_id = var.brs_tenant_id
   endpoint_type   = var.brs_endpoint_type
   instance_id     = var.brs_instance_guid
   region          = local.brs_instance_region
+  service_name    = var.brs_service_type
 }
 
 resource "helm_release" "data_source_connector" {
@@ -783,6 +793,14 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
     velero_openshift_plugin_image_location     = try(var.registration_images.velero_openshift_plugin, null)
   }
 
+  lifecycle {
+    # Workaround for IBM provider bug where unset connector_group_id is stored as -1
+    # in state, causing perpetual -1 -> null drift and update failures
+    # ("Entity access info must contain endpoint").
+    # Remove once https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7157 is resolved.
+    ignore_changes = [connector_group_id]
+  }
+
   depends_on = [
     helm_release.data_source_connector,
     time_sleep.wait_for_dsc_stabilization,
@@ -972,6 +990,10 @@ data "ibm_backup_recovery_protection_sources" "sources" {
   region          = local.brs_instance_region
   endpoint_type   = var.brs_endpoint_type
   service_name    = var.brs_service_type
+  # Cap hierarchy depth to the 3 levels traversed below (cluster -> namespace -> workload)
+  # and avoid IBM provider schema-depth crashes on 4-level nested Kubernetes source trees.
+  # Tracked in https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7158.
+  num_levels = 3
 
   depends_on = [
     terraform_data.wait_for_source_discovery,

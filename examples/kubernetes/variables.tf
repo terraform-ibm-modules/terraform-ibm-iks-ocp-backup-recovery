@@ -69,6 +69,23 @@ variable "classic_cluster" {
   default     = false
 }
 
+variable "private_only" {
+  type        = bool
+  description = "When true, provision a private-only VPC (no public gateway on the subnet, and outbound traffic protection enabled) so worker nodes have no route to the public internet."
+  default     = false
+
+  validation {
+    condition     = !var.private_only || (!var.classic_cluster && var.cluster_name_id == null)
+    error_message = "`private_only = true` is only supported when provisioning a new VPC cluster (`classic_cluster = false` and `cluster_name_id = null`)."
+  }
+}
+
+variable "kube_version" {
+  type        = string
+  description = "Version of the Kubernetes cluster to provision (only applies to VPC clusters)."
+  default     = null
+}
+
 variable "datacenter" {
   type        = string
   description = "The classic infrastructure datacenter where the cluster is created. Only used if classic_cluster is true."
@@ -110,5 +127,18 @@ variable "brs_endpoint_type" {
   validation {
     condition     = contains(["public", "private"], var.brs_endpoint_type)
     error_message = "`brs_endpoint_type` must be 'public' or 'private'."
+  }
+}
+
+
+variable "service_type" {
+  description = "The IBM Cloud service name for the Backup and Recovery instance. Use the default `backup-recovery` for production. Set to `backup-recovery-tests` to provision or connect against the test-environment service."
+  type        = string
+  default     = "backup-recovery"
+  nullable    = false
+
+  validation {
+    condition     = contains(["backup-recovery", "backup-recovery-tests"], var.service_type)
+    error_message = "`service_type` must be 'backup-recovery' or 'backup-recovery-tests'."
   }
 }

@@ -161,7 +161,7 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
 
   name                                = "${var.prefix}-cluster"
   vpc_id                              = ibm_is_vpc.vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.source_resource_group.resource_group_id
   worker_count                        = 2
@@ -272,7 +272,7 @@ data "ibm_container_cluster_config" "cluster_config" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.1"
   providers = {
     ibm = ibm # target account owns the BRS instance
   }
@@ -284,6 +284,7 @@ module "brs_instance" {
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
   create_new_instance       = var.existing_brs_instance_crn == null
   connection_name           = "${var.prefix}-brs-connection"
+  service_type              = var.service_type
   create_new_connection     = true
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -338,10 +339,12 @@ module "source_cluster_prep" {
 
   # Registration token and BRS instance metadata for DSC Helm deployment
   brs_endpoint_type      = "public"
+  brs_service_type       = var.service_type
   brs_tenant_id          = module.brs_instance.tenant_id
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
+  brs_connector_metadata = module.brs_instance.brs_connector_metadata
 
   depends_on = [
     ibm_container_addons.vpc_cluster_addons,
@@ -390,6 +393,8 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_service_type         = var.service_type
 
   protection_groups = [
     {

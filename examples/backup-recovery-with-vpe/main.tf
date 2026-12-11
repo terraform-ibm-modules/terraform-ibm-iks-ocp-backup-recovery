@@ -92,7 +92,7 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
   count                               = var.cluster_name_id == null ? 1 : 0
   name                                = "${var.prefix}-cluster"
   vpc_id                              = ibm_is_vpc.vpc[0].id
-  flavor                              = "bx2.4x16"
+  flavor                              = "bxf.4x16"
   force_delete_storage                = true
   resource_group_id                   = module.resource_group.resource_group_id
   worker_count                        = 2
@@ -200,7 +200,7 @@ resource "time_sleep" "wait_operators" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -212,6 +212,7 @@ module "brs_instance" {
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
   create_new_instance       = var.existing_brs_instance_crn == null
   connection_name           = "${var.prefix}-brs-connection"
+  service_type              = var.service_type
   create_new_connection     = true
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -267,6 +268,8 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_service_type         = var.service_type
 
   protection_groups = [
     {

@@ -5,7 +5,7 @@ locals {
   brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : var.region
 
   default_version = data.ibm_container_cluster_versions.cluster_versions.default_kube_version
-  cluster_id      = var.cluster_name_id != null ? (var.classic_cluster ? data.ibm_container_cluster.classic_cluster_data[0].id : data.ibm_container_vpc_cluster.vpc_cluster_data[0].id) : (var.classic_cluster ? ibm_container_cluster.classic_cluster[0].id : ibm_container_vpc_cluster.vpc_cluster[0].id)
+  cluster_id      = var.cluster_name_id != null ? (var.classic_cluster ? data.ibm_container_cluster.classic_cluster_data[0].id : data.ibm_container_vpc_cluster.vpc_cluster_data[0].id) : (var.classic_cluster ? ibm_container_cluster.classic_cluster[0].id : module.iks_base[0].cluster_id)
 
   # VPC ID and subnet list for the BRS VPE Gateway.
   # Only relevant for VPC clusters (classic clusters cannot use VPE).
@@ -48,7 +48,7 @@ resource "ibm_is_vpc" "vpc" {
 }
 
 resource "ibm_is_public_gateway" "gateway" {
-  count          = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  count          = var.cluster_name_id == null && !var.classic_cluster && !var.private_only ? 1 : 0
   name           = "${var.prefix}-gateway-1"
   vpc            = ibm_is_vpc.vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -62,7 +62,13 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   resource_group           = module.resource_group.resource_group_id
   zone                     = "${var.region}-1"
   total_ipv4_address_count = 256
-  public_gateway           = ibm_is_public_gateway.gateway[0].id
+  public_gateway           = !var.private_only ? ibm_is_public_gateway.gateway[0].id : null
+}
+
+resource "time_sleep" "wait_for_subnet" {
+  count           = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "30s"
 }
 
 ########################################################################################################################
@@ -89,39 +95,50 @@ resource "ibm_network_vlan" "private_vlan" {
 # Lookup the current default kube version for classic cluster
 data "ibm_container_cluster_versions" "cluster_versions" {}
 
-resource "ibm_container_vpc_cluster" "vpc_cluster" {
-  count                = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
-  name                 = "${var.prefix}-cluster"
-  vpc_id               = ibm_is_vpc.vpc[0].id
-  flavor               = "bx2.4x16"
-  force_delete_storage = true
-  resource_group_id    = module.resource_group.resource_group_id
-  worker_count         = 2
-  zones {
-    subnet_id = ibm_is_subnet.subnet_zone_1[0].id
-    name      = "${var.region}-1"
-  }
-  disable_outbound_traffic_protection = true
-  tags                                = var.resource_tags
-  lifecycle {
-    ignore_changes = [tags]
-  }
+locals {
+  cluster_vpc_subnets = var.cluster_name_id == null && !var.classic_cluster ? {
+    default = [
+      {
+        id         = ibm_is_subnet.subnet_zone_1[0].id
+        cidr_block = ibm_is_subnet.subnet_zone_1[0].ipv4_cidr_block
+        zone       = ibm_is_subnet.subnet_zone_1[0].zone
+      }
+    ]
+  } : {}
+
+  worker_pools = [
+    {
+      subnet_prefix    = "default"
+      pool_name        = "default"
+      machine_type     = "bxf.4x16"
+      operating_system = "UBUNTU_24_64"
+      workers_per_zone = 2
+    }
+  ]
 }
 
-resource "ibm_container_addons" "vpc_cluster_addons" {
-  count      = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
-  cluster    = ibm_container_vpc_cluster.vpc_cluster[0].name
-  depends_on = [ibm_container_vpc_cluster.vpc_cluster]
-  addons {
-    name    = "vpc-block-csi-driver"
-    version = "5.2"
+module "iks_base" {
+  count                               = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  source                              = "terraform-ibm-modules/base-iks-vpc/ibm"
+  version                             = "1.3.11"
+  resource_group_id                   = module.resource_group.resource_group_id
+  region                              = var.region
+  resource_tags                       = var.resource_tags
+  cluster_name                        = "${var.prefix}-cluster"
+  kube_version                        = var.kube_version
+  vpc_id                              = ibm_is_vpc.vpc[0].id
+  vpc_subnets                         = local.cluster_vpc_subnets
+  worker_pools                        = local.worker_pools
+  access_tags                         = var.access_tags
+  force_delete_storage                = true
+  disable_outbound_traffic_protection = !var.private_only
+  cluster_config_endpoint_type        = var.cluster_config_endpoint_type
+  addons = {
+    vpc-block-csi-driver = {
+      version = "5.2"
+    }
   }
-  lifecycle {
-    # The IBM IKS API returns additional system-managed addons (e.g. kube-audit-webhook,
-    # vpc-file-csi-driver) that are not declared here. Ignoring these fields prevents
-    # the consistency check from detecting a perpetual update diff after first apply.
-    ignore_changes = [addons]
-  }
+  depends_on = [time_sleep.wait_for_subnet]
 }
 
 resource "ibm_container_cluster" "classic_cluster" {
@@ -203,7 +220,7 @@ data "ibm_container_cluster_config" "cluster_config" {
 resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,
-    ibm_container_addons.vpc_cluster_addons,
+    module.iks_base,
     ibm_container_addons.existing_cluster_addons_upgrade,
   ]
   create_duration = "60s"
@@ -216,7 +233,7 @@ resource "time_sleep" "wait_operators" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -228,6 +245,7 @@ module "brs_instance" {
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
   create_new_instance       = var.existing_brs_instance_crn == null
   connection_name           = "${var.prefix}-brs-connection-${var.classic_cluster ? "IksClassic" : "IksVpc"}"
+  service_type              = var.service_type
   create_new_connection     = true
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
@@ -265,9 +283,12 @@ module "backup_recover_protect_iks" {
   cluster_id                   = local.cluster_id
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
+  use_private_cluster_endpoint = var.private_only
   kube_type                    = "kubernetes"
   ibmcloud_api_key             = var.ibmcloud_api_key
   enable_auto_protect          = false
+  # Disable automatic tag addition to prevent drift with the iks_base module
+  add_cluster_tags = false
 
   # ---- BRS prerequisite inputs (from module.brs_instance) ----
   connection_env_type      = var.classic_cluster ? "kIksClassic" : "kIksVpc"
@@ -280,6 +301,8 @@ module "backup_recover_protect_iks" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_service_type         = var.service_type
 
   dsc_storage_class     = var.dsc_storage_class
   dsc_worker_pool_zones = 1
@@ -444,7 +467,7 @@ data "ibm_is_security_group" "kube_vpeg_sg" {
   name  = "kube-vpegw-${local.vpc_id}"
 
   depends_on = [
-    ibm_container_vpc_cluster.vpc_cluster,
+    module.iks_base,
     data.ibm_container_vpc_cluster.vpc_cluster_data,
   ]
 }
