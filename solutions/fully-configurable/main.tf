@@ -176,13 +176,13 @@ module "source_cluster_prep" {
   dsc_pod_cpu_requests    = var.dsc_pod_cpu_requests
   dsc_pod_memory_requests = var.dsc_pod_memory_requests
   # BRS prerequisite inputs for DSC metadata discovery and registration
-  brs_endpoint_type       = var.brs_endpoint_type
-  brs_service_type        = var.brs_service_type
-  brs_tenant_id           = module.brs_instance.tenant_id
-  brs_instance_guid       = module.brs_instance.brs_instance_guid
-  brs_instance_crn        = module.brs_instance.brs_instance_crn
-  brs_registration_token  = module.brs_instance.registration_token
-  k8s_connector_info_list = module.brs_instance.k8s_connector_info_list
+  brs_endpoint_type      = var.brs_endpoint_type
+  brs_service_type       = var.brs_service_type
+  brs_tenant_id          = module.brs_instance.tenant_id
+  brs_instance_guid      = module.brs_instance.brs_instance_guid
+  brs_instance_crn       = module.brs_instance.brs_instance_crn
+  brs_registration_token = module.brs_instance.registration_token
+  brs_connector_metadata = module.brs_instance.k8s_connector_info_list
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -519,13 +519,13 @@ module "target_cluster_prep" {
   dsc_worker_pool_flavor = var.target_dsc_worker_pool_flavor
 
   # BRS prerequisite inputs for DSC metadata discovery and registration
-  brs_endpoint_type       = var.brs_endpoint_type
-  brs_service_type        = var.brs_service_type
-  brs_tenant_id           = module.brs_instance.tenant_id
-  brs_instance_guid       = module.brs_instance.brs_instance_guid
-  brs_instance_crn        = module.brs_instance.brs_instance_crn
-  brs_registration_token  = module.brs_target_connection[0].registration_token
-  k8s_connector_info_list = module.brs_instance.k8s_connector_info_list
+  brs_endpoint_type      = var.brs_endpoint_type
+  brs_service_type       = var.brs_service_type
+  brs_tenant_id          = module.brs_instance.tenant_id
+  brs_instance_guid      = module.brs_instance.brs_instance_guid
+  brs_instance_crn       = module.brs_instance.brs_instance_crn
+  brs_registration_token = module.brs_target_connection[0].registration_token
+  brs_connector_metadata = module.brs_instance.k8s_connector_info_list
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)

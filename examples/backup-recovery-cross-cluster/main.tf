@@ -589,7 +589,7 @@ module "source_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  k8s_connector_info_list  = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
 
   # ---- Protection group ----
   protection_groups = [{
@@ -658,7 +658,7 @@ module "target_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  k8s_connector_info_list  = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
 
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []

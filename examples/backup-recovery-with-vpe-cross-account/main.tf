@@ -338,13 +338,13 @@ module "source_cluster_prep" {
   enable_auto_protect          = false
 
   # Registration token and BRS instance metadata for DSC Helm deployment
-  brs_endpoint_type       = "public"
-  brs_service_type        = var.service_type
-  brs_tenant_id           = module.brs_instance.tenant_id
-  brs_instance_guid       = module.brs_instance.brs_instance_guid
-  brs_instance_crn        = module.brs_instance.brs_instance_crn
-  brs_registration_token  = module.brs_instance.registration_token
-  k8s_connector_info_list = module.brs_instance.k8s_connector_info_list
+  brs_endpoint_type      = "public"
+  brs_service_type       = var.service_type
+  brs_tenant_id          = module.brs_instance.tenant_id
+  brs_instance_guid      = module.brs_instance.brs_instance_guid
+  brs_instance_crn       = module.brs_instance.brs_instance_crn
+  brs_registration_token = module.brs_instance.registration_token
+  brs_connector_metadata = module.brs_instance.k8s_connector_info_list
 
   depends_on = [
     ibm_container_addons.vpc_cluster_addons,
@@ -393,7 +393,7 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  k8s_connector_info_list  = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
   brs_service_type         = var.service_type
 
   protection_groups = [

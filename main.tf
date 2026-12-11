@@ -46,14 +46,14 @@ locals {
 
 locals {
   # Look up connector info matching cluster's connection environment type from BRS metadata
-  k8s_connector_info_list = (
-    var.k8s_connector_info_list != null
-    ? var.k8s_connector_info_list
+  brs_connector_metadata = (
+    var.brs_connector_metadata != null
+    ? var.brs_connector_metadata
     : try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, [])
   )
   discovered_k8s_connector = try(
     [
-      for conn in local.k8s_connector_info_list :
+      for conn in local.brs_connector_metadata :
       conn if conn.k8s_platform_type == var.connection_env_type
     ][0],
     null
@@ -572,7 +572,7 @@ resource "terraform_data" "purge_stale_dsc_pvc" {
 ##############################################################################
 
 data "ibm_backup_recovery_connectors_metadata" "connectors_metadata" {
-  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null && var.k8s_connector_info_list == null ? 1 : 0
+  count           = local.stage_dsc_helm_deployment && var.dsc_chart_uri == null && var.brs_connector_metadata == null ? 1 : 0
   x_ibm_tenant_id = var.brs_tenant_id
   endpoint_type   = var.brs_endpoint_type
   instance_id     = var.brs_instance_guid

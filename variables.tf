@@ -159,12 +159,12 @@ variable "install_required_binaries" {
 ##############################################################################
 
 variable "dsc_chart_uri" {
-  description = "The full OCI registry URI for the Data Source Connector Helm chart, including the digest. If not specified, the chart URI is dynamically discovered from `k8s_connector_info_list` or the Backup & Recovery Service connectors metadata."
+  description = "The full OCI registry URI for the Data Source Connector Helm chart, including the digest. If not specified, the chart URI is dynamically discovered from `brs_connector_metadata` or the Backup & Recovery Service connectors metadata."
   type        = string
   default     = null
 }
 
-variable "k8s_connector_info_list" {
+variable "brs_connector_metadata" {
   description = "Optional list of Kubernetes connector metadata entries from `data.ibm_backup_recovery_connectors_metadata` (e.g. `module.brs_instance.k8s_connector_info_list`). When provided, avoids re-querying `connectors_metadata` inside this module so chart version discovery is resolved alongside the BRS instance."
   type        = any
   default     = null
