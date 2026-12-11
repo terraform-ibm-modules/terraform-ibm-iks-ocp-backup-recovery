@@ -200,7 +200,7 @@ resource "time_sleep" "wait_operators" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "2.0.0"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -268,7 +268,7 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   protection_groups = [

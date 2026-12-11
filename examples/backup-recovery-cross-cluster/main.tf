@@ -492,7 +492,7 @@ resource "terraform_data" "wait_for_source_workload" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "2.0.0"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -532,7 +532,7 @@ module "brs_instance" {
 
 module "brs_target_connection" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "2.0.0"
+  version = "2.0.1"
   providers = {
     ibm = ibm
   }
@@ -589,7 +589,7 @@ module "source_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
 
   # ---- Protection group ----
   protection_groups = [{
@@ -658,7 +658,7 @@ module "target_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
 
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []

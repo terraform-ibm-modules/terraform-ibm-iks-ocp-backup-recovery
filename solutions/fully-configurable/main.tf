@@ -124,7 +124,7 @@ locals {
 
 module "brs_instance" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
-  version                   = "2.0.0"
+  version                   = "2.0.1"
   providers                 = { ibm = ibm } # always the BRS (target) account
   region                    = local.region
   resource_group_id         = var.brs_resource_group_id != null ? var.brs_resource_group_id : var.source_cluster_resource_group_id
@@ -182,7 +182,7 @@ module "source_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
-  brs_connector_metadata = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata = module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -466,7 +466,7 @@ data "ibm_container_cluster_config" "target_cluster_config" {
 module "brs_target_connection" {
   count   = local.deploy_target_cluster ? 1 : 0
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "2.0.0"
+  version = "2.0.1"
   providers = {
     ibm = ibm # target (BRS) account
   }
@@ -525,7 +525,7 @@ module "target_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_target_connection[0].registration_token
-  brs_connector_metadata = module.brs_instance.k8s_connector_info_list
+  brs_connector_metadata = module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)
