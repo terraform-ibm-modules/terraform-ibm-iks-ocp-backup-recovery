@@ -166,8 +166,18 @@ variable "dsc_chart_uri" {
 
 variable "brs_connector_metadata" {
   description = "Optional list of Kubernetes connector metadata entries from `data.ibm_backup_recovery_connectors_metadata` (e.g. `module.brs_instance.brs_connector_metadata`). When provided, avoids re-querying `connectors_metadata` inside this module so chart version discovery is resolved alongside the BRS instance."
-  type        = any
-  default     = null
+  type = list(object({
+    k8s_platform_type = string
+    helm_chart_oci_ref = optional(list(object({
+      digest        = optional(string)
+      namespace     = optional(string)
+      registry_host = optional(string)
+      repository    = optional(string)
+      tag           = optional(string)
+    })))
+    helm_install_cmd = optional(string)
+  }))
+  default = null
 }
 
 variable "dsc_name" {

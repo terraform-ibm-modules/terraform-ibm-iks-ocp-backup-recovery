@@ -36,8 +36,16 @@ module "brs_instance" {
 | `brs_instance_public_url` | `module.brs_instance.brs_instance.extensions["endpoints.public"]` |
 | `brs_instance_private_url` | `module.brs_instance.brs_instance.extensions["endpoints.private"]` |
 | `resolved_policy_ids` | `module.brs_instance.resolved_policy_ids` |
+| `brs_connector_metadata` | `module.brs_instance.brs_connector_metadata` |
 
 Set `brs_endpoint_type` to `"public"` or `"private"` to choose which URL is used.
+
+### Upgrade impact of `terraform-ibm-modules/backup-recovery/ibm` v2.0.1
+
+Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes to be aware of:
+
+- **Registration token rotation is disabled by default (`v2.0.0` breaking change):** `token_rotation_hours` now defaults to `null`. On the first apply after upgrading from `1.x`, Terraform will destroy `time_rotating.token_rotation` and `terraform_data.token_rotation_trigger`, and replace `ibm_backup_recovery_connection_registration_token.registration_token` once (which causes a one-time in-place update of `helm_release.data_source_connector` and a no-op replace of `terraform_data.purge_stale_dsc_pvc` while the live DSC pod remains intact). To retain the previous automatic rotation behavior, explicitly set `token_rotation_hours` to a value between `1` and `23` on `module.brs_instance`.
+- **Plan-time DSC chart discovery via `brs_connector_metadata` (`v2.0.1`):** Pass `brs_connector_metadata = module.brs_instance.brs_connector_metadata` into this module so DSC Helm chart version discovery resolves alongside the BRS instance at plan time (avoiding a duplicate `connectors_metadata` lookup inside this module). If upgrading from `v1.13.0` or `v2.0.0`, note that the output was renamed from `k8s_connector_info_list` to `brs_connector_metadata` in `v2.0.1`.
 
 ## Root module variables
 
@@ -65,7 +73,9 @@ Set `brs_endpoint_type` to `"public"` or `"private"` to choose which URL is used
 | `datamover_tolerations` | Custom tolerations to patch onto the `cohesity-dm` Data Mover DaemonSet. Defaults to `[{ operator = "Exists" }]` to tolerate all taints across worker nodes. Set to `[]` to disable patching. |
 | `datamover_service_type` | Service type used for datamover communication during source registration (`kHostPort` (default), `kNodePort`, `kLoadBalancer`, `kClusterIp`). |
 | `datamover_hostport_number` | Host port the datamover DaemonSet listens on when `datamover_service_type = "kHostPort"` (default `33769`). |
-| `dsc_chart_uri` | Now optional (`default = null`). When null, the chart URI is dynamically discovered from the Backup & Recovery Service connectors metadata API, with static plan-time resolution fallback. Explicit URI overrides remain supported. |
+| `dsc_chart_uri` | Now optional (`default = null`). When null, the chart URI is dynamically discovered from `brs_connector_metadata` or the Backup & Recovery Service connectors metadata API, with static plan-time resolution fallback. Explicit URI overrides remain supported. |
+| `brs_connector_metadata` | Optional (`default = null`) strongly-typed list of Kubernetes connector metadata entries from `module.brs_instance.brs_connector_metadata`. When provided, skips querying `connectors_metadata` inside this module so chart version discovery resolves at plan time alongside the BRS instance. |
+| `use_private_cluster_endpoint` | Optional (`default = false`). When `true`, registers the cluster with BRS using its private service endpoint URL even if `cluster_config_endpoint_type` is not `private` (for private-only VPC clusters with outbound traffic protection enabled). |
 | `registration_images` | Now an optional input (`default = null`) that defaults to the BRS server-side defaults, while allowing custom overrides. |
 
 ## Deployable Architecture variables

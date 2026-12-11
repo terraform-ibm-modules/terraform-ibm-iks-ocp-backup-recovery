@@ -794,6 +794,10 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
   }
 
   lifecycle {
+    # Workaround for IBM provider bug where unset connector_group_id is stored as -1
+    # in state, causing perpetual -1 -> null drift and update failures
+    # ("Entity access info must contain endpoint").
+    # Remove once https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7157 is resolved.
     ignore_changes = [connector_group_id]
   }
 
@@ -986,7 +990,10 @@ data "ibm_backup_recovery_protection_sources" "sources" {
   region          = local.brs_instance_region
   endpoint_type   = var.brs_endpoint_type
   service_name    = var.brs_service_type
-  num_levels      = 3
+  # Cap hierarchy depth to the 3 levels traversed below (cluster -> namespace -> workload)
+  # and avoid IBM provider schema-depth crashes on 4-level nested Kubernetes source trees.
+  # Tracked in https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7158.
+  num_levels = 3
 
   depends_on = [
     terraform_data.wait_for_source_discovery,
