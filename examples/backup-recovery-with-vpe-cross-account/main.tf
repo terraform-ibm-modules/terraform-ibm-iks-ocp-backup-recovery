@@ -272,7 +272,7 @@ data "ibm_container_cluster_config" "cluster_config" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.2"
   providers = {
     ibm = ibm # target account owns the BRS instance
   }
@@ -413,7 +413,7 @@ module "backup_recovery" {
 
 module "brs_s2s_auth" {
   source  = "terraform-ibm-modules/s2s-auth/ibm"
-  version = "2.3.1"
+  version = "2.3.16"
 
   enable_cbr = false
 

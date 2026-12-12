@@ -200,7 +200,7 @@ resource "time_sleep" "wait_operators" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "1.12.3"
+  version = "2.0.2"
   providers = {
     ibm = ibm
   }
