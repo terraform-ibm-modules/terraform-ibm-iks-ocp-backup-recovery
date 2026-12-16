@@ -596,3 +596,70 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 		})
 	}
 }
+
+// TestRunFullyConfigurableNonCSIBackup exercises protection groups configured
+// for non-CSI / non-snapshot backups with volume_backup_failure = true and
+// enable_indexing = false (COV-12).
+func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-ncsi-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ncsi",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-ncsi-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-non-csi-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"description":           "Non-CSI / non-snapshot backup with fail-on-volume-error and indexing disabled",
+					"leverage_csi_snapshot": false,
+					"non_snapshot_backup":   true,
+					"volume_backup_failure": true,
+					"enable_indexing":       false,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{
+							"name": "default",
+						},
+					},
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

@@ -623,3 +623,46 @@ run "datamover_clusterip_service_type" {
     error_message = "Expected datamover_service_type to be kClusterIp."
   }
 }
+
+# 13. Non-CSI / non-snapshot backups, volume failure, and indexing disabled flags (COV-12)
+run "protection_group_non_csi_and_volume_failure_flags" {
+  command = plan
+
+  variables {
+    execution_stage            = "custom"
+    enable_cluster_infra_prep  = false
+    enable_dsc_helm_deployment = false
+    enable_brs_registration    = false
+    enable_protection_groups   = true
+    enable_backup_and_recovery = false
+    add_cluster_tags           = false
+
+    protection_groups = [
+      {
+        name                  = "non-csi-pg"
+        policy_name           = "Basic"
+        description           = "Non-CSI / non-snapshot backup with fail-on-volume-error and indexing disabled"
+        leverage_csi_snapshot = false
+        non_snapshot_backup   = true
+        volume_backup_failure = true
+        enable_indexing       = false
+        objects = [
+          {
+            id   = 1001
+            name = "app-ns"
+          }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["non-csi-pg"].kubernetes_params[0].leverage_csi_snapshot == false &&
+      ibm_backup_recovery_protection_group.protection_group["non-csi-pg"].kubernetes_params[0].non_snapshot_backup == true &&
+      ibm_backup_recovery_protection_group.protection_group["non-csi-pg"].kubernetes_params[0].volume_backup_failure == true &&
+      ibm_backup_recovery_protection_group.protection_group["non-csi-pg"].kubernetes_params[0].enable_indexing == false
+    )
+    error_message = "Expected non-CSI, non-snapshot, volume_backup_failure, and enable_indexing=false flags to map cleanly."
+  }
+}
