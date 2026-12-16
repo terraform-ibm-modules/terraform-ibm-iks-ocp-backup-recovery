@@ -27,3 +27,9 @@ variable "resource_group" {
   description = "The name of an existing resource group to provision resources in. If not specified, a new resource group is created with the `prefix` variable."
   default     = null
 }
+
+variable "multi_zone" {
+  type        = bool
+  description = "When true, provision subnets and public gateways across 3 zones (1 worker per zone) for multi-zone HA DSC tests."
+  default     = false
+}

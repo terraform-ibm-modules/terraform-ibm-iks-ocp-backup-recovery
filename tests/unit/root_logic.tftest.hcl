@@ -508,3 +508,53 @@ run "protection_group_quiesce_hooks_mapping" {
     error_message = "Expected second quiesce group to use kQuiesceIndependently."
   }
 }
+
+# 10. Multi-zone HA DSC: 3 replicas across 3 zones with custom worker flavor and pod sizing (COV-08)
+run "ha_multizone_dsc_3_replicas_3_zones_custom_resources" {
+  command = plan
+
+  variables {
+    execution_stage         = "cluster_prep"
+    dsc_replicas            = 3
+    dsc_worker_pool_zones   = 3
+    dsc_worker_pool_flavor  = "bxf.8x32"
+    dsc_pod_cpu_requests    = "4"
+    dsc_pod_cpu_limits      = "8"
+    dsc_pod_memory_requests = "10Gi"
+    dsc_pod_memory_limits   = "16Gi"
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 3
+    error_message = "Expected 3 VPC DSC worker pools for 3-zone HA."
+  }
+
+  assert {
+    condition = (
+      ibm_container_vpc_worker_pool.data_source_connector[0].worker_count == 1 &&
+      ibm_container_vpc_worker_pool.data_source_connector[1].worker_count == 1 &&
+      ibm_container_vpc_worker_pool.data_source_connector[2].worker_count == 1
+    )
+    error_message = "Expected 1 worker per zone across all 3 DSC worker pools for dsc_replicas = 3."
+  }
+
+  assert {
+    condition = (
+      ibm_container_vpc_worker_pool.data_source_connector[0].flavor == "bxf.8x32" &&
+      ibm_container_vpc_worker_pool.data_source_connector[1].flavor == "bxf.8x32" &&
+      ibm_container_vpc_worker_pool.data_source_connector[2].flavor == "bxf.8x32"
+    )
+    error_message = "Expected custom flavor bxf.8x32 on all 3 DSC worker pools."
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.data_source_connector[0].values[0]).replicaCount == 3 &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).resources.requests.cpu == "4" &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).resources.limits.cpu == "8" &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).resources.requests.memory == "10Gi" &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).resources.limits.memory == "16Gi"
+    )
+    error_message = "Expected DSC Helm values to encode replicaCount=3 and custom CPU/memory requests and limits."
+  }
+}

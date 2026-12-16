@@ -42,6 +42,24 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   public_gateway           = ibm_is_public_gateway.gateway.id
 }
 
+resource "ibm_is_public_gateway" "gateway_extra" {
+  count          = var.multi_zone ? 2 : 0
+  name           = "${var.prefix}-gateway-${count.index + 2}"
+  vpc            = ibm_is_vpc.vpc.id
+  resource_group = module.resource_group.resource_group_id
+  zone           = "${var.region}-${count.index + 2}"
+}
+
+resource "ibm_is_subnet" "subnet_extra" {
+  count                    = var.multi_zone ? 2 : 0
+  name                     = "${var.prefix}-subnet-${count.index + 2}"
+  vpc                      = ibm_is_vpc.vpc.id
+  resource_group           = module.resource_group.resource_group_id
+  zone                     = "${var.region}-${count.index + 2}"
+  total_ipv4_address_count = 256
+  public_gateway           = ibm_is_public_gateway.gateway_extra[count.index].id
+}
+
 ########################################################################################################################
 # Wait for IAM to propagate subnet visibility before creating the cluster.
 # Without this, the container service sometimes rejects the token as not
@@ -49,23 +67,32 @@ resource "ibm_is_subnet" "subnet_zone_1" {
 ########################################################################################################################
 
 resource "time_sleep" "wait_for_subnet" {
-  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  depends_on      = [ibm_is_subnet.subnet_zone_1, ibm_is_subnet.subnet_extra]
   create_duration = "60s"
 }
 
 ########################################################################################################################
-# OCP VPC cluster (single zone)
+# OCP VPC cluster (single-zone by default, 3-zone when var.multi_zone = true)
 ########################################################################################################################
 
 locals {
   cluster_vpc_subnets = {
-    default = [
-      {
-        id         = ibm_is_subnet.subnet_zone_1.id
-        cidr_block = ibm_is_subnet.subnet_zone_1.ipv4_cidr_block
-        zone       = ibm_is_subnet.subnet_zone_1.zone
-      }
-    ]
+    default = concat(
+      [
+        {
+          id         = ibm_is_subnet.subnet_zone_1.id
+          cidr_block = ibm_is_subnet.subnet_zone_1.ipv4_cidr_block
+          zone       = ibm_is_subnet.subnet_zone_1.zone
+        }
+      ],
+      [
+        for s in ibm_is_subnet.subnet_extra : {
+          id         = s.id
+          cidr_block = s.ipv4_cidr_block
+          zone       = s.zone
+        }
+      ]
+    )
   }
 
   worker_pools = [
@@ -73,7 +100,7 @@ locals {
       subnet_prefix    = "default"
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
       machine_type     = "bxf.4x16"
-      workers_per_zone = 2 # minimum of 2 is allowed when using single zone
+      workers_per_zone = var.multi_zone ? 1 : 2 # minimum of 2 for single-zone, 1 per zone for 3-zone
       operating_system = "RHCOS"
     }
   ]

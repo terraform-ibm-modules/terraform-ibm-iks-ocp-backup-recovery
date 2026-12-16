@@ -365,3 +365,59 @@ func TestRunFullyConfigurableQuiesceHooks(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableMultiZoneHADSC exercises a 3-zone HA Data Source
+// Connector deployment (dsc_replicas = 3, dsc_worker_pool_zones = 3) with
+// custom pod CPU/memory sizing on a 3-zone ROKS VPC cluster (COV-08).
+func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-ha-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"multi_zone": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ha",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "dsc_replicas":
+			vars[i].Value = "3"
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-ha-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "dsc_worker_pool_zones", Value: "3", DataType: "number"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_requests", Value: "2", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_limits", Value: "4", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_requests", Value: "5Gi", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_limits", Value: "8Gi", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
