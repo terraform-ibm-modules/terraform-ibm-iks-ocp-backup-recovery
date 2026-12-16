@@ -896,3 +896,187 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableAdvancedPolicies exercises advanced DA var.policies
+// features: WORM DataLock (Administrative mode with short retention for clean
+// teardown), week_schedule, extended_retention, blackout_window, run_timeouts,
+// and mixing create_new_policy = true with create_new_policy = false (COV-18).
+func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-pol-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-pol",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	advPolicyName := fmt.Sprintf("%s-adv-policy", prefix)
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-pol-conn", prefix)
+		case "policies":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":              advPolicyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit": "Weeks",
+						"week_schedule": map[string]interface{}{
+							"day_of_week": []string{"Monday", "Thursday"},
+						},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+						"data_lock_config": map[string]interface{}{
+							"mode":     "Administrative",
+							"unit":     "Days",
+							"duration": 1,
+						},
+					},
+					"extended_retention": []map[string]interface{}{
+						{
+							"schedule": map[string]interface{}{
+								"unit":      "Weeks",
+								"frequency": 1,
+							},
+							"retention": map[string]interface{}{
+								"duration": 7,
+								"unit":     "Days",
+							},
+							"run_type": "Regular",
+						},
+					},
+					"blackout_window": []map[string]interface{}{
+						{
+							"day": "Sunday",
+							"start_time": map[string]interface{}{
+								"hour":      2,
+								"minute":    0,
+								"time_zone": "UTC",
+							},
+							"end_time": map[string]interface{}{
+								"hour":      4,
+								"minute":    0,
+								"time_zone": "UTC",
+							},
+						},
+					},
+					"run_timeouts": []map[string]interface{}{
+						{
+							"timeout_mins": 120,
+							"backup_type":  "kRegular",
+						},
+					},
+				},
+				{
+					"name":              "Basic",
+					"create_new_policy": false,
+				},
+			}
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-adv-pol-pg", prefix),
+					"policy_name":      advPolicyName,
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": "default"},
+					},
+				},
+			}
+		}
+	}
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableNewBRSInstance exercises provisioning a brand-new
+// BRS instance via the DA (create_new_brs_instance = true, without
+// existing_brs_instance_crn) and registering a cluster against it (COV-18).
+func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-brs-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-newbrs",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	baseVars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	vars := make([]testschematic.TestSchematicTerraformVar, 0, len(baseVars)+3)
+	for _, v := range baseVars {
+		if v.Name == "existing_brs_instance_crn" {
+			continue
+		}
+		if v.Name == "source_brs_connection_name" {
+			v.Value = fmt.Sprintf("%s-newbrs-conn", prefix)
+		}
+		vars = append(vars, v)
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "create_new_brs_instance",
+			DataType: "bool",
+			Value:    "true",
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "brs_instance_name",
+			DataType: "string",
+			Value:    fmt.Sprintf("%s-brs", prefix),
+		},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "resource_tags",
+			DataType: "list(string)",
+			Value:    []string{"test:cov-18"},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

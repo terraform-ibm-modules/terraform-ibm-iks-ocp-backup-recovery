@@ -579,3 +579,113 @@ run "heterogeneous_iks_to_roks_cross_cluster_recovery" {
     error_message = "Expected target ROKS prep and registration modules to be created for IKS->ROKS recovery."
   }
 }
+
+run "advanced_protection_policies_worm_extended_blackout_timeouts" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "adv-worm-policy"
+        create_new_policy = true
+        schedule = {
+          unit          = "Weeks"
+          week_schedule = { day_of_week = ["Monday", "Thursday"] }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Administrative"
+            unit     = "Days"
+            duration = 1
+          }
+        }
+        extended_retention = [
+          {
+            schedule = {
+              unit      = "Weeks"
+              frequency = 1
+            }
+            retention = {
+              duration = 14
+              unit     = "Days"
+            }
+            run_type = "Regular"
+          }
+        ]
+        blackout_window = [
+          {
+            day        = "Sunday"
+            start_time = { hour = 2, minute = 0, time_zone = "UTC" }
+            end_time   = { hour = 4, minute = 0, time_zone = "UTC" }
+          }
+        ]
+        run_timeouts = [
+          {
+            timeout_mins = 120
+            backup_type  = "kRegular"
+          }
+        ]
+      },
+      {
+        name              = "monthly-compliance-policy"
+        create_new_policy = true
+        schedule = {
+          unit           = "Months"
+          month_schedule = { day_of_month = 1 }
+        }
+        retention = {
+          duration = 30
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Compliance"
+            unit     = "Days"
+            duration = 7
+          }
+        }
+      },
+      {
+        name              = "Basic"
+        create_new_policy = false
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(var.policies) == 3
+    error_message = "Expected all 3 advanced and existing policy definitions to pass validation."
+  }
+
+  assert {
+    condition     = var.policies[0].retention.data_lock_config.mode == "Administrative" && length(var.policies[0].extended_retention) == 1 && length(var.policies[0].blackout_window) == 1 && length(var.policies[0].run_timeouts) == 1
+    error_message = "Expected WORM DataLock, extended_retention, blackout_window, and run_timeouts to be accepted."
+  }
+
+  assert {
+    condition     = var.policies[1].retention.data_lock_config.mode == "Compliance" && var.policies[2].create_new_policy == false
+    error_message = "Expected Compliance WORM policy and existing Basic policy lookup to be accepted."
+  }
+}
+
+run "create_new_brs_instance_without_existing_crn" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    create_new_brs_instance   = true
+    brs_instance_name         = "mock-new-brs-instance"
+    region                    = "us-south"
+    resource_tags             = ["env:test", "cov:18"]
+  }
+
+  assert {
+    condition     = length(module.existing_brs_crn_parser) == 0
+    error_message = "Expected existing_brs_crn_parser to be skipped when provisioning a new BRS instance."
+  }
+
+  assert {
+    condition     = local.region == "us-south"
+    error_message = "Expected local.region to fall back to var.region when existing_brs_instance_crn is null."
+  }
+}
