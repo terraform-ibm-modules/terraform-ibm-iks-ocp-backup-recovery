@@ -527,3 +527,72 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableDatamoverServiceTypes exercises alternative datamover
+// service types (kLoadBalancer, kClusterIp) and custom kHostPort numbers (COV-11).
+func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		shortTag    string
+		serviceType string
+		hostPort    int
+	}{
+		{name: "kHostPort_custom_port", shortTag: "dmhp", serviceType: "kHostPort", hostPort: 33770},
+		{name: "kLoadBalancer", shortTag: "dmlb", serviceType: "kLoadBalancer"},
+		{name: "kClusterIp", shortTag: "dmci", serviceType: "kClusterIp"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+			require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+			prefix := fmt.Sprintf("ocp-%s-%s", tc.shortTag, strings.ToLower(random.UniqueID()))
+			existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+			defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+			options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+				Testing:               t,
+				Prefix:                fmt.Sprintf("fc-%s", tc.shortTag),
+				TarIncludePatterns:    tarIncludePatterns,
+				TemplateFolder:        fullyConfigurableTerraformDir,
+				Tags:                  []string{"test-schematic"},
+				DeleteWorkspaceOnFail: false,
+			})
+
+			vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+			for i, v := range vars {
+				if v.Name == "source_brs_connection_name" {
+					vars[i].Value = fmt.Sprintf("%s-%s-conn", prefix, tc.shortTag)
+				}
+			}
+			vars = append(vars,
+				testschematic.TestSchematicTerraformVar{Name: "datamover_service_type", Value: tc.serviceType, DataType: "string"},
+			)
+			if tc.hostPort > 0 {
+				vars = append(vars,
+					testschematic.TestSchematicTerraformVar{Name: "datamover_hostport_number", Value: fmt.Sprintf("%d", tc.hostPort), DataType: "number"},
+				)
+			}
+			options.TerraformVars = vars
+			options.IgnoreUpdates = testhelper.Exemptions{
+				List: []string{
+					"module.source_cluster_prep.helm_release.data_source_connector[0]",
+					"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+					"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+					"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+					"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+					"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+					"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+				},
+			}
+
+			require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+		})
+	}
+}

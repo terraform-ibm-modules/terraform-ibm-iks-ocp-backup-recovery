@@ -596,3 +596,30 @@ run "custom_datamover_tolerations_json_encoding" {
     error_message = "Expected custom datamover_tolerations to be JSON-encoded into patch_datamover_tolerations input."
   }
 }
+
+# 12. Datamover service types: kLoadBalancer and kClusterIp (COV-11)
+run "datamover_loadbalancer_service_type" {
+  command = plan
+
+  variables {
+    datamover_service_type = "kLoadBalancer"
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].datamover_service_type == "kLoadBalancer"
+    error_message = "Expected datamover_service_type to be kLoadBalancer."
+  }
+}
+
+run "datamover_clusterip_service_type" {
+  command = plan
+
+  variables {
+    datamover_service_type = "kClusterIp"
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].datamover_service_type == "kClusterIp"
+    error_message = "Expected datamover_service_type to be kClusterIp."
+  }
+}
