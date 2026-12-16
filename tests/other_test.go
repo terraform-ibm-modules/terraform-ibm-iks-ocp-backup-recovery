@@ -421,3 +421,49 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableSharedWorkerPoolDSC exercises deploying the Data
+// Source Connector onto existing cluster worker nodes without creating a
+// dedicated DSC worker pool (source_create_dsc_worker_pool = false, COV-09).
+func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-shr-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-shr",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-shr-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "source_create_dsc_worker_pool", Value: "false", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

@@ -269,7 +269,7 @@ run "classic_worker_pool_flavor_and_storage_classes" {
   }
 }
 
-# 5. Shared worker pool mode (create_dsc_worker_pool = false) skips pool creation
+# 5. Shared worker pool mode (create_dsc_worker_pool = false) skips pool creation and clears nodeSelector/tolerations (COV-09)
 run "shared_worker_pool_skips_dsc_pool" {
   command = plan
 
@@ -286,6 +286,14 @@ run "shared_worker_pool_skips_dsc_pool" {
   assert {
     condition     = length(terraform_data.wait_for_dsc_node_ready) == 0
     error_message = "wait_for_dsc_node_ready should be skipped when create_dsc_worker_pool is false."
+  }
+
+  assert {
+    condition = (
+      length(yamldecode(helm_release.data_source_connector[0].values[0]).nodeSelector) == 0 &&
+      length(yamldecode(helm_release.data_source_connector[0].values[0]).tolerations) == 0
+    )
+    error_message = "Expected empty nodeSelector and tolerations in Helm values when create_dsc_worker_pool is false."
   }
 }
 
