@@ -525,3 +525,57 @@ run "full_recovery_with_multiple_pgs_selects_explicit_pg_name" {
     error_message = "Expected recovery_type output to be same-cluster."
   }
 }
+
+run "heterogeneous_roks_to_iks_cross_cluster_recovery" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    source_kube_type                 = "openshift"
+    source_connection_env_type       = "kRoksVpc"
+    target_kube_type                 = "kubernetes"
+    target_connection_env_type       = "kIksVpc"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-iks-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = output.recovery_type == "cross-cluster"
+    error_message = "Expected recovery_type output to be cross-cluster."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target IKS prep and registration modules to be created for ROKS->IKS recovery."
+  }
+}
+
+run "heterogeneous_iks_to_roks_cross_cluster_recovery" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    source_kube_type                 = "kubernetes"
+    source_connection_env_type       = "kIksVpc"
+    target_kube_type                 = "openshift"
+    target_connection_env_type       = "kRoksVpc"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-roks-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = output.recovery_type == "cross-cluster"
+    error_message = "Expected recovery_type output to be cross-cluster."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target ROKS prep and registration modules to be created for IKS->ROKS recovery."
+  }
+}

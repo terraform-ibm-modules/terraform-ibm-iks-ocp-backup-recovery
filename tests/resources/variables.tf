@@ -39,3 +39,9 @@ variable "create_tainted_worker_pool" {
   description = "When true, creates an additional tainted worker pool (workload=dedicated:NoSchedule) to test datamover tolerations."
   default     = false
 }
+
+variable "use_iks" {
+  type        = bool
+  description = "When true, provision an IKS VPC cluster instead of a ROKS VPC cluster (used for heterogeneous ROKS<->IKS tests)."
+  default     = false
+}

@@ -101,14 +101,17 @@ locals {
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
       machine_type     = "bxf.4x16"
       workers_per_zone = var.multi_zone ? 1 : 2 # minimum of 2 for single-zone, 1 per zone for 3-zone
-      operating_system = "RHCOS"
+      operating_system = var.use_iks ? "UBUNTU_24_64" : "RHCOS"
     }
   ]
 
   cluster_name = "${var.prefix}-cluster"
+  cluster_id   = var.use_iks ? module.iks_base[0].cluster_id : module.ocp_base[0].cluster_id
+  cluster_crn  = var.use_iks ? module.iks_base[0].cluster_crn : module.ocp_base[0].cluster_crn
 }
 
 module "ocp_base" {
+  count                = var.use_iks ? 0 : 1
   source               = "terraform-ibm-modules/base-ocp-vpc/ibm"
   version              = "4.1.5"
   resource_group_id    = module.resource_group.resource_group_id
@@ -129,9 +132,30 @@ module "ocp_base" {
   depends_on = [time_sleep.wait_for_subnet]
 }
 
+module "iks_base" {
+  count                = var.use_iks ? 1 : 0
+  source               = "terraform-ibm-modules/base-iks-vpc/ibm"
+  version              = "1.3.11"
+  resource_group_id    = module.resource_group.resource_group_id
+  region               = var.region
+  resource_tags        = var.resource_tags
+  cluster_name         = local.cluster_name
+  force_delete_storage = true
+  vpc_id               = ibm_is_vpc.vpc.id
+  vpc_subnets          = local.cluster_vpc_subnets
+  worker_pools         = local.worker_pools
+  access_tags          = []
+  addons = {
+    vpc-block-csi-driver = {
+      version = "5.2"
+    }
+  }
+  depends_on = [time_sleep.wait_for_subnet]
+}
+
 resource "ibm_container_vpc_worker_pool" "tainted_pool" {
   count             = var.create_tainted_worker_pool ? 1 : 0
-  cluster           = module.ocp_base.cluster_id
+  cluster           = local.cluster_id
   worker_pool_name  = "tainted-dedicated"
   flavor            = "bxf.4x16"
   vpc_id            = ibm_is_vpc.vpc.id
