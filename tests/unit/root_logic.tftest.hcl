@@ -566,3 +566,33 @@ run "ha_multizone_dsc_3_replicas_3_zones_custom_resources" {
     error_message = "Expected DSC Helm values to encode replicaCount=3 and custom CPU/memory requests and limits."
   }
 }
+
+# 11. Custom datamover_tolerations for tainted worker nodes (COV-10)
+run "custom_datamover_tolerations_json_encoding" {
+  command = plan
+
+  variables {
+    datamover_tolerations = [
+      {
+        key      = "workload"
+        operator = "Equal"
+        value    = "dedicated"
+        effect   = "NoSchedule"
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(terraform_data.patch_datamover_tolerations) == 1
+    error_message = "Expected patch_datamover_tolerations resource when datamover_tolerations is non-empty."
+  }
+
+  assert {
+    condition = (
+      jsondecode(terraform_data.patch_datamover_tolerations[0].input.tolerations_json)[0].key == "workload" &&
+      jsondecode(terraform_data.patch_datamover_tolerations[0].input.tolerations_json)[0].value == "dedicated" &&
+      jsondecode(terraform_data.patch_datamover_tolerations[0].input.tolerations_json)[0].effect == "NoSchedule"
+    )
+    error_message = "Expected custom datamover_tolerations to be JSON-encoded into patch_datamover_tolerations input."
+  }
+}

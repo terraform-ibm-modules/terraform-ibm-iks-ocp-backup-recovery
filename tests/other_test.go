@@ -467,3 +467,63 @@ func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableTaintedNodesDatamover exercises deploying BRS onto a
+// cluster with a tainted worker pool (workload=dedicated:NoSchedule) and custom
+// datamover_tolerations so cohesity-dm schedules onto the tainted node (COV-10).
+func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-tnt-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"create_tainted_worker_pool": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-tnt",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-tnt-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{
+			Name:     "datamover_tolerations",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"key":      "workload",
+					"operator": "Equal",
+					"value":    "dedicated",
+					"effect":   "NoSchedule",
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

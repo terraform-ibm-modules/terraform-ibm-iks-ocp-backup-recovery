@@ -33,3 +33,9 @@ variable "multi_zone" {
   description = "When true, provision subnets and public gateways across 3 zones (1 worker per zone) for multi-zone HA DSC tests."
   default     = false
 }
+
+variable "create_tainted_worker_pool" {
+  type        = bool
+  description = "When true, creates an additional tainted worker pool (workload=dedicated:NoSchedule) to test datamover tolerations."
+  default     = false
+}

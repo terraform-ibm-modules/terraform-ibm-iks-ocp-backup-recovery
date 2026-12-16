@@ -128,3 +128,32 @@ module "ocp_base" {
   }
   depends_on = [time_sleep.wait_for_subnet]
 }
+
+resource "ibm_container_vpc_worker_pool" "tainted_pool" {
+  count             = var.create_tainted_worker_pool ? 1 : 0
+  cluster           = module.ocp_base.cluster_id
+  worker_pool_name  = "tainted-dedicated"
+  flavor            = "bxf.4x16"
+  vpc_id            = ibm_is_vpc.vpc.id
+  worker_count      = 1
+  resource_group_id = module.resource_group.resource_group_id
+
+  zones {
+    name      = ibm_is_subnet.subnet_zone_1.zone
+    subnet_id = ibm_is_subnet.subnet_zone_1.id
+  }
+
+  labels = {
+    "workload" = "dedicated"
+  }
+
+  taints {
+    key    = "workload"
+    value  = "dedicated"
+    effect = "NoSchedule"
+  }
+
+  lifecycle {
+    ignore_changes = [zones]
+  }
+}

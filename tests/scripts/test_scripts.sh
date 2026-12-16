@@ -282,6 +282,83 @@ fi
 rm -rf "$MOCK_DIR" "$DEL_MARKER"
 
 ###############################################################################
+# 6. scripts/patch-datamover-tolerations.sh (COV-10)
+###############################################################################
+echo "=== Testing scripts/patch-datamover-tolerations.sh ==="
+
+# 6a. Empty tolerations -> skips without invoking kubectl
+MOCK_DIR=$(make_mock_env)
+PATCH_MARKER=$(mktemp)
+rm -f "$PATCH_MARKER"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+touch "$PATCH_MARKER"
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" TOLERATIONS_JSON="[]" \
+  "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
+assert_eq "patch-datamover-tolerations empty array exits 0" "0" "$rc"
+if [[ ! -f "$PATCH_MARKER" ]]; then
+  pass "patch-datamover-tolerations empty array skips kubectl"
+else
+  fail "patch-datamover-tolerations invoked kubectl on empty tolerations"
+fi
+
+# 6b. Custom tolerations -> patches cohesity-dm DaemonSet with strategic JSON
+PATCH_OUT=$(mktemp)
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get ds"*) echo "brs-backup-agent-test123" ;;
+  *"patch ds cohesity-dm"*)
+    prev=""
+    for arg in "\$@"; do
+      if [[ "\$prev" == "-p" ]]; then
+        printf '%s' "\$arg" > "$PATCH_OUT"
+      fi
+      prev="\$arg"
+    done
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" \
+  TOLERATIONS_JSON='[{"key":"workload","operator":"Equal","value":"gpu","effect":"NoSchedule"}]' \
+  "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
+assert_eq "patch-datamover-tolerations kubectl patch exits 0" "0" "$rc"
+assert_eq "patch-datamover-tolerations payload key" "workload" \
+  "$(jq -r '.spec.template.spec.tolerations[0].key' "$PATCH_OUT")"
+assert_eq "patch-datamover-tolerations payload effect" "NoSchedule" \
+  "$(jq -r '.spec.template.spec.tolerations[0].effect' "$PATCH_OUT")"
+
+# 6c. kubectl patch failure falls back to direct Kubernetes REST API PATCH
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"get ds"*) echo "brs-backup-agent-test123" ;;
+  *"patch ds"*) exit 1 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+printf '200'
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+export CLUSTER_TOKEN="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" \
+  CLUSTER_ENDPOINT="https://mock-k8s.example.com:30000" \
+  TOLERATIONS_JSON='[{"operator":"Exists"}]' \
+  "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
+unset CLUSTER_TOKEN
+assert_eq "patch-datamover-tolerations REST fallback exits 0 on HTTP 200" "0" "$rc"
+rm -rf "$MOCK_DIR" "$PATCH_MARKER" "$PATCH_OUT"
+
+###############################################################################
 # Summary
 ###############################################################################
 echo ""
