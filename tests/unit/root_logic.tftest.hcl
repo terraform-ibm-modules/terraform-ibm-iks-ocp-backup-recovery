@@ -108,6 +108,32 @@ mock_provider "ibm" {
       ]
     }
   }
+
+  mock_resource "ibm_backup_recovery_protection_group" {
+    defaults = {
+      id = "mocktenant/::12345:67890:111"
+    }
+  }
+
+  mock_data "ibm_backup_recovery_protection_group_runs" {
+    defaults = {
+      runs = [
+        {
+          id     = "run-001"
+          status = "Succeeded"
+          local_backup_info = [
+            {
+              snapshot_info = [
+                {
+                  snapshot_id = "snap-latest-001"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
 }
 
 mock_provider "kubernetes" {}
@@ -664,5 +690,87 @@ run "protection_group_non_csi_and_volume_failure_flags" {
       ibm_backup_recovery_protection_group.protection_group["non-csi-pg"].kubernetes_params[0].enable_indexing == false
     )
     error_message = "Expected non-CSI, non-snapshot, volume_backup_failure, and enable_indexing=false flags to map cleanly."
+  }
+}
+
+# 14. Granular recovery actions: RecoverPVs, RecoverApps, and explicit snapshot_id (COV-14)
+run "granular_recovery_actions_and_explicit_snapshot_id" {
+  command = plan
+
+  variables {
+    execution_stage            = "custom"
+    enable_cluster_infra_prep  = false
+    enable_dsc_helm_deployment = false
+    enable_brs_registration    = false
+    enable_protection_groups   = true
+    enable_backup_and_recovery = true
+    add_cluster_tags           = false
+    deployment_mode            = "full_backup_recovery"
+    recovery_mode              = "same-cluster"
+
+    protection_groups = [
+      {
+        name        = "app-pg"
+        policy_name = "Basic"
+        objects = [
+          {
+            id   = 1001
+            name = "app-ns"
+          }
+        ]
+      }
+    ]
+
+    recoveries = [
+      {
+        name                 = "restore-pv-only"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverPVs"
+          objects = [
+            {
+              snapshot_id           = "snap-explicit-pvc-001"
+              protection_group_name = "app-pg"
+            }
+          ]
+        }
+      },
+      {
+        name                 = "restore-apps"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverApps"
+          objects = [
+            {
+              snapshot_id           = "snap-explicit-app-002"
+              protection_group_name = "app-pg"
+              point_in_time_usecs   = 1765800000000000
+            }
+          ]
+        }
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery.recover_snapshot) == 2
+    error_message = "Expected 2 granular recovery resources to be planned."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery.recover_snapshot["restore-pv-only"].kubernetes_params[0].recovery_action == "RecoverPVs" &&
+      ibm_backup_recovery.recover_snapshot["restore-pv-only"].kubernetes_params[0].objects[0].snapshot_id == "snap-explicit-pvc-001"
+    )
+    error_message = "Expected RecoverPVs action with explicit snapshot_id snap-explicit-pvc-001."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery.recover_snapshot["restore-apps"].kubernetes_params[0].recovery_action == "RecoverApps" &&
+      ibm_backup_recovery.recover_snapshot["restore-apps"].kubernetes_params[0].objects[0].snapshot_id == "snap-explicit-app-002" &&
+      ibm_backup_recovery.recover_snapshot["restore-apps"].kubernetes_params[0].objects[0].point_in_time_usecs == 1765800000000000
+    )
+    error_message = "Expected RecoverApps action with explicit snapshot_id and point_in_time_usecs."
   }
 }

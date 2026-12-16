@@ -663,3 +663,72 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableMultiPGRecoverySelection exercises explicit
+// recovery_protection_group_name selection when multiple protection groups are
+// defined in full_backup_recovery mode (COV-14).
+func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-mpg-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-mpg",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	secondaryPGName := fmt.Sprintf("%s-pg-secondary", prefix)
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-mpg-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_protection_group_name", Value: secondaryPGName, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-sec-", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-pg-primary", prefix),
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects":          []map[string]interface{}{{"name": "default"}},
+				},
+				{
+					"name":             secondaryPGName,
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects":          []map[string]interface{}{{"name": "default"}},
+				},
+			},
+		},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

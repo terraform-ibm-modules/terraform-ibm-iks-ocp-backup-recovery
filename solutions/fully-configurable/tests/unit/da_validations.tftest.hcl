@@ -500,3 +500,28 @@ run "connected_component_mode_deploys_target_without_recovery" {
     error_message = "Post-recovery refresh must not be created in connected_component mode."
   }
 }
+
+run "full_recovery_with_multiple_pgs_selects_explicit_pg_name" {
+  command = plan
+
+  variables {
+    deployment_mode                = "full_backup_recovery"
+    recovery_type                  = "same-cluster"
+    enable_auto_protect            = false
+    recovery_protection_group_name = "pg-secondary"
+    protection_groups = [
+      { name = "pg-primary", policy_name = "Basic" },
+      { name = "pg-secondary", policy_name = "Basic" },
+    ]
+  }
+
+  assert {
+    condition     = output.recovery_protection_group_name == "pg-secondary"
+    error_message = "Expected recovery_protection_group_name output to select pg-secondary."
+  }
+
+  assert {
+    condition     = output.recovery_type == "same-cluster"
+    error_message = "Expected recovery_type output to be same-cluster."
+  }
+}
