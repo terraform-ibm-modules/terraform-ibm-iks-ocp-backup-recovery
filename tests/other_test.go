@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gruntwork-io/terratest/modules/random"
@@ -179,4 +180,96 @@ func TestRunCrossAccountVPEExample(t *testing.T) {
 	output, err := options.RunTestConsistency()
 	assert.NoError(t, err, "This should not have errored")
 	assert.NotNil(t, output, "Expected some output")
+}
+
+// TestRunFullyConfigurableConnectedComponent exercises the DA in
+// deployment_mode = "connected_component", registering both source and target
+// clusters with a shared BRS instance without triggering backup or recovery (COV-05).
+func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	uid := strings.ToLower(random.UniqueID())
+	srcPrefix := fmt.Sprintf("ocp-cc-s-%s", uid)
+	tgtPrefix := fmt.Sprintf("ocp-cc-t-%s", uid)
+
+	// Provision source and target clusters concurrently to reduce wall-clock time.
+	var srcOpts, tgtOpts *terraform.Options
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcOpts = setupTerraform(t, srcPrefix, "./resources")
+	}()
+	go func() {
+		defer wg.Done()
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources")
+	}()
+	wg.Wait()
+
+	defer func() {
+		var cleanWg sync.WaitGroup
+		if srcOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, srcOpts, srcPrefix)
+			}()
+		}
+		if tgtOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				cleanupTerraform(t, tgtOpts, tgtPrefix)
+			}()
+		}
+		cleanWg.Wait()
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-cc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, srcPrefix, options, srcOpts)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-cc-src-conn", srcPrefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "connected_component", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "region"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-cc-tgt-conn", tgtPrefix), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }

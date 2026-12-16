@@ -116,6 +116,63 @@ mock_provider "ibm" {
 
 mock_provider "ibm" {
   alias = "target_cluster"
+
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-target-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-east:a/0123456789abcdef0123456789abcdef:mock-target-cluster-id::"
+      public_service_endpoint_url  = "https://c200.us-east.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c200.private.us-east.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-east-1"
+              subnets = [
+                { id = "0757-mock-target-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r014-mock-target-vpc"
+      zones = [
+        { name = "us-east-1", subnet_id = "0757-mock-target-subnet-1" }
+      ]
+    }
+  }
+
+  mock_data "ibm_is_subnet" {
+    defaults = {
+      id   = "0757-mock-target-subnet-1"
+      name = "mock-target-subnet-1"
+      zone = "us-east-1"
+      vpc  = "r014-mock-target-vpc"
+    }
+  }
+
+  mock_data "ibm_is_security_group" {
+    defaults = {
+      id = "r014-mock-target-sg"
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path  = "/tmp/mock-target-kubeconfig.yml"
+      host              = "https://c200.private.us-east.containers.cloud.ibm.com:30000"
+      admin_certificate = "mock-target-cert"
+      admin_key         = "mock-target-key"
+      ca_certificate    = "mock-target-ca"
+    }
+  }
 }
 
 mock_provider "kubernetes" {}
@@ -410,4 +467,36 @@ run "invalid_target_kube_type_fails" {
   }
 
   expect_failures = [var.target_kube_type]
+}
+
+run "connected_component_mode_deploys_target_without_recovery" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = length(module.brs_target_connection) == 1
+    error_message = "Expected target BRS connection in connected_component mode."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target cluster prep and registration modules in connected_component mode."
+  }
+
+  assert {
+    condition     = length(terraform_data.wait_for_backup) == 0 && length(terraform_data.recovery_trigger) == 0
+    error_message = "Backup polling and recovery trigger must not be created in connected_component mode."
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_source_refresh.post_recovery_refresh) == 0
+    error_message = "Post-recovery refresh must not be created in connected_component mode."
+  }
 }
