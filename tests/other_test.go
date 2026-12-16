@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1163,4 +1165,220 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 	}
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunFullyConfigurableCrossRegionAndToggles exercises cross-region BRS +
+// multi-region source/target cluster wiring (source_cluster_region != BRS region
+// != target_cluster_region), manage_vpc_block_csi_addon = false,
+// create_source_cluster_brs_vpe_gateway = false, and
+// create_target_cluster_brs_vpe_gateway = true (COV-20).
+func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-xreg-%s", strings.ToLower(random.UniqueID()))
+	srcPrefix := fmt.Sprintf("%s-src", prefix)
+	tgtPrefix := fmt.Sprintf("%s-tgt", prefix)
+
+	// Pick two distinct regions for source and target clusters (both distinct from
+	// the au-syd BRS instance when possible).
+	srcRegion := "us-south"
+	tgtRegion := "eu-de"
+
+	var srcOpts, tgtOpts *terraform.Options
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcOpts = setupTerraform(t, srcPrefix, "./resources", map[string]interface{}{
+			"region": srcRegion,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+			"region": tgtRegion,
+		})
+	}()
+	wg.Wait()
+	defer cleanupTerraform(t, srcOpts, srcPrefix)
+	defer cleanupTerraform(t, tgtOpts, tgtPrefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-xreg",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, srcOpts)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-xreg-src-conn", prefix)
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "connected_component", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "source_cluster_region", Value: srcRegion, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: tgtRegion, DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-xreg-tgt-conn", prefix), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "manage_vpc_block_csi_addon", Value: "false", DataType: "bool"},
+		testschematic.TestSchematicTerraformVar{Name: "create_source_cluster_brs_vpe_gateway", Value: "false", DataType: "bool"},
+		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// fetchClusterKubeconfig downloads an admin kubeconfig for clusterID into a
+// temporary directory and returns the path to the generated kubeconfig file.
+func fetchClusterKubeconfig(t *testing.T, clusterID string) string {
+	t.Helper()
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "kubeconfig.yml")
+	cmd := exec.Command("ibmcloud", "ks", "cluster", "config", "--cluster", clusterID, "--admin", "--output", "yaml") // #nosec G204
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "Failed to fetch kubeconfig for cluster %s: %s", clusterID, string(out))
+	require.NoError(t, os.WriteFile(outPath, out, 0o600), "Failed to write kubeconfig")
+	return outPath
+}
+
+// TestRunDoubleRegistrationGuardE2E pre-creates a conflicting
+// brs-backup-agent-test namespace on the cluster and verifies that the DA
+// fails fast during apply via check-existing-registration.sh (COV-21).
+func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-grd-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	const conflictNS = "brs-backup-agent-test"
+	createCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", conflictNS) // #nosec G204
+	out, err := createCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to create conflict namespace %s: %s", conflictNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found").Run() // #nosec G204
+	}()
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-grd",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: true,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-grd-conn", prefix)
+		}
+	}
+	options.TerraformVars = vars
+
+	err = options.RunSchematicTest()
+	require.Error(t, err, "Expected apply to fail fast when a conflicting brs-backup-agent-* namespace exists")
+}
+
+// TestRunStaleDSCPVCRecoveryE2E creates an orphaned DSC PVC (with 0 pods) in
+// ibm-brs-data-source-connector and verifies that purge-stale-dsc-pvc.sh purges
+// the stale PVC so DSC Helm installation succeeds cleanly (COV-21).
+func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-pvc-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	const dscNS = "ibm-brs-data-source-connector"
+	orphanManifest := `apiVersion: v1
+kind: Namespace
+metadata:
+  name: ibm-brs-data-source-connector
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-dsc-0
+  namespace: ibm-brs-data-source-connector
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+`
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(orphanManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed orphaned DSC PVC in %s: %s", dscNS, string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-pvc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		if v.Name == "source_brs_connection_name" {
+			vars[i].Value = fmt.Sprintf("%s-pvc-conn", prefix)
+		}
+	}
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "Expected stale DSC PVC to be purged and DSC to install cleanly")
 }

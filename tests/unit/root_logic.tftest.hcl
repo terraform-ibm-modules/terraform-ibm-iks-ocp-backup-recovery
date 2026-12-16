@@ -888,3 +888,29 @@ run "advanced_pg_filters_and_cluster_tags" {
     error_message = "Expected cancel_pg_runs destroy hook to be attached for adv-filter-pg."
   }
 }
+
+# 17. Double-registration guard, stale PVC purge, and dsc_immutable_values (COV-21)
+run "dsc_immutable_values_and_guard_resources" {
+  command = plan
+
+  variables {
+    execution_stage   = "cluster_prep"
+    dsc_name          = "dsc-guard"
+    dsc_namespace     = "ibm-brs-dsc-guard"
+    dsc_storage_class = "ibmc-vpc-block-metro-10iops-tier"
+  }
+
+  assert {
+    condition     = length(terraform_data.check_existing_registration) == 1 && length(terraform_data.purge_stale_dsc_pvc) == 1 && length(terraform_data.dsc_immutable_values) == 1
+    error_message = "Expected check_existing_registration, purge_stale_dsc_pvc, and dsc_immutable_values to be created in cluster_prep."
+  }
+
+  assert {
+    condition = (
+      terraform_data.dsc_immutable_values[0].input.storage_class == "ibmc-vpc-block-metro-10iops-tier" &&
+      terraform_data.dsc_immutable_values[0].input.dsc_name == "dsc-guard" &&
+      terraform_data.dsc_immutable_values[0].input.namespace == "ibm-brs-dsc-guard"
+    )
+    error_message = "Expected dsc_immutable_values to freeze storage_class, dsc_name, and namespace."
+  }
+}

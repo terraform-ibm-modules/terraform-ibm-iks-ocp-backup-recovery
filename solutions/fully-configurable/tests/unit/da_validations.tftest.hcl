@@ -689,3 +689,41 @@ run "create_new_brs_instance_without_existing_crn" {
     error_message = "Expected local.region to fall back to var.region when existing_brs_instance_crn is null."
   }
 }
+
+run "cross_region_brs_multi_region_clusters_and_toggles" {
+  command = plan
+
+  variables {
+    deployment_mode                       = "connected_component"
+    existing_brs_instance_crn             = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+    region                                = "us-south"
+    source_cluster_region                 = "eu-de"
+    target_cluster_region                 = "us-east"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    target_brs_connection_name            = "mock-target-xreg-conn"
+    manage_vpc_block_csi_addon            = false
+    create_source_cluster_brs_vpe_gateway = false
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = local.region == "us-south" && local.source_cluster_region_resolved == "eu-de" && local.target_cluster_region_resolved == "us-east"
+    error_message = "Expected BRS, source cluster, and target cluster regions to resolve independently."
+  }
+
+  assert {
+    condition     = length(data.ibm_container_addons.source_cluster_addons) == 0 && length(ibm_container_addons.source_cluster_addons) == 0
+    error_message = "Expected VPC Block CSI addon management to be skipped when manage_vpc_block_csi_addon = false."
+  }
+
+  assert {
+    condition     = length(terraform_data.brs_vpe) == 0
+    error_message = "Expected source VPE gateway to be skipped when create_source_cluster_brs_vpe_gateway = false."
+  }
+
+  assert {
+    condition     = length(terraform_data.target_brs_vpe) == 1 && terraform_data.target_brs_vpe[0].triggers_replace.region == "us-east"
+    error_message = "Expected target VPE gateway to be created targeting target_cluster_region (us-east)."
+  }
+}
