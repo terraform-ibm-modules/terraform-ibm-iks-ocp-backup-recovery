@@ -79,6 +79,28 @@ mock_provider "ibm" {
     }
   }
 
+  mock_data "ibm_container_cluster" {
+    defaults = {
+      id                           = "mock-classic-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-classic-cluster-id::"
+      public_service_endpoint_url  = "https://c101.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c101.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name         = "dal10"
+              private_vlan = "1111111"
+              public_vlan  = "2222222"
+            }
+          ]
+        }
+      ]
+    }
+  }
+
   mock_data "ibm_container_vpc_worker_pool" {
     defaults = {
       vpc_id = "r006-mock-vpc"
@@ -725,5 +747,45 @@ run "cross_region_brs_multi_region_clusters_and_toggles" {
   assert {
     condition     = length(terraform_data.target_brs_vpe) == 1 && terraform_data.target_brs_vpe[0].triggers_replace.region == "us-east"
     error_message = "Expected target VPE gateway to be created targeting target_cluster_region (us-east)."
+  }
+}
+
+run "classic_to_vpc_cross_cluster_storage_class_mapping" {
+  command = plan
+
+  variables {
+    deployment_mode                       = "full_backup_recovery"
+    recovery_type                         = "cross-cluster"
+    source_cluster_id                     = "mock-classic-cluster-id"
+    source_kube_type                      = "kubernetes"
+    source_connection_env_type            = "kIksClassic"
+    target_kube_type                      = "kubernetes"
+    target_connection_env_type            = "kIksVpc"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    target_brs_connection_name            = "mock-vpc-target-conn"
+    target_cluster_region                 = "us-east"
+    create_source_cluster_brs_vpe_gateway = true
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = local.is_classic == true && local.is_vpc == false && local.target_is_vpc == true
+    error_message = "Expected Classic source and VPC target environment detection."
+  }
+
+  assert {
+    condition     = length(data.ibm_container_cluster.classic_cluster) == 1 && length(data.ibm_container_vpc_cluster.vpc_cluster) == 0 && length(ibm_container_addons.source_cluster_addons) == 0
+    error_message = "Expected classic_cluster lookup and skipped VPC Block CSI addon management for Classic source."
+  }
+
+  assert {
+    condition     = length(terraform_data.brs_vpe) == 0 && length(terraform_data.target_brs_vpe) == 1
+    error_message = "Expected source VPE to be skipped on Classic source while target VPE is created on VPC target."
+  }
+
+  assert {
+    condition     = var.recovery_storage_class_mapping["ibmc-block-silver"] == "ibmc-vpc-block-metro-5iops-tier" && length(terraform_data.recovery_trigger) == 1 && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "ibmc-vpc-block-metro-5iops-tier")
+    error_message = "Expected Classic->VPC recovery_storage_class_mapping to encode ibmc-block-silver -> ibmc-vpc-block-metro-5iops-tier into recovery_trigger."
   }
 }

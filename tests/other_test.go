@@ -1382,3 +1382,103 @@ spec:
 
 	require.NoError(t, options.RunSchematicTest(), "Expected stale DSC PVC to be purged and DSC to install cleanly")
 }
+
+// TestRunFullyConfigurableClassicToVPCStorageClassMapping exercises Classic-to-VPC
+// cross-cluster migration with recovery_storage_class_mapping (ibmc-block-* ->
+// ibmc-vpc-block-metro-*) via the DA (COV-07).
+//
+// Requires TF_VAR_classic_source_cluster_id, TF_VAR_iaas_classic_username, and
+// TF_VAR_iaas_classic_api_key; skips cleanly when Classic credentials/cluster
+// are not configured in the environment.
+func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
+	t.Parallel()
+
+	classicClusterID := os.Getenv("TF_VAR_classic_source_cluster_id")
+	classicUser := os.Getenv("TF_VAR_iaas_classic_username")
+	classicKey := os.Getenv("TF_VAR_iaas_classic_api_key")
+	if classicClusterID == "" || classicUser == "" || classicKey == "" {
+		t.Skip("Skipping Classic->VPC migration test: TF_VAR_classic_source_cluster_id, TF_VAR_iaas_classic_username, and TF_VAR_iaas_classic_api_key must be set")
+	}
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("cls-vpc-%s", strings.ToLower(random.UniqueID()))
+	tgtPrefix := fmt.Sprintf("%s-tgt", prefix)
+
+	// Provision a VPC IKS target cluster to receive the migrated workloads.
+	tgtOpts := setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+		"use_iks": true,
+	})
+	defer cleanupTerraform(t, tgtOpts, tgtPrefix)
+
+	tgtRegion := terraform.OutputContext(t, context.Background(), tgtOpts, "region")
+	tgtClusterID := terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id")
+	tgtRGID := terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id")
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-clsvpc",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	options.TerraformVars = []testschematic.TestSchematicTerraformVar{
+		{Name: "ibmcloud_api_key", Value: options.RequiredEnvironmentVars["TF_VAR_ibmcloud_api_key"], DataType: "string", Secure: true},
+		{Name: "iaas_classic_username", Value: classicUser, DataType: "string", Secure: true},
+		{Name: "iaas_classic_api_key", Value: classicKey, DataType: "string", Secure: true},
+		{Name: "source_cluster_id", Value: classicClusterID, DataType: "string"},
+		{Name: "source_cluster_resource_group_id", Value: tgtRGID, DataType: "string"},
+		{Name: "source_kube_type", Value: "kubernetes", DataType: "string"},
+		{Name: "source_connection_env_type", Value: "kIksClassic", DataType: "string"},
+		{Name: "source_brs_connection_name", Value: fmt.Sprintf("%s-cls-src-conn", prefix), DataType: "string"},
+		{Name: "source_brs_create_new_connection", Value: "true", DataType: "bool"},
+		{Name: "target_cluster_id", Value: tgtClusterID, DataType: "string"},
+		{Name: "target_cluster_resource_group_id", Value: tgtRGID, DataType: "string"},
+		{Name: "target_cluster_region", Value: tgtRegion, DataType: "string"},
+		{Name: "target_kube_type", Value: "kubernetes", DataType: "string"},
+		{Name: "target_connection_env_type", Value: "kIksVpc", DataType: "string"},
+		{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-vpc-tgt-conn", prefix), DataType: "string"},
+		{Name: "existing_brs_instance_crn", Value: existing_brs_instance_crn, DataType: "string"},
+		{Name: "region", Value: tgtRegion, DataType: "string"},
+		{Name: "brs_endpoint_type", Value: "public", DataType: "string"},
+		{Name: "source_cluster_config_endpoint_type", Value: "private", DataType: "string"},
+		{Name: "dsc_replicas", Value: "1", DataType: "number"},
+		{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		{Name: "recovery_type", Value: "cross-cluster", DataType: "string"},
+		{Name: "recovery_namespace_prefix", Value: "migrated-", DataType: "string"},
+		{Name: "enable_auto_protect", Value: "true", DataType: "bool"},
+		{Name: "auto_protect_policy_name", Value: "Basic", DataType: "string"},
+		{Name: "create_source_cluster_brs_vpe_gateway", Value: "false", DataType: "bool"},
+		{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
+		{
+			Name:     "recovery_storage_class_mapping",
+			DataType: "map(string)",
+			Value: map[string]string{
+				"ibmc-block-silver": "ibmc-vpc-block-metro-5iops-tier",
+				"ibmc-block-gold":   "ibmc-vpc-block-metro-10iops-tier",
+			},
+		},
+	}
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
