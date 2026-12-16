@@ -774,3 +774,46 @@ run "granular_recovery_actions_and_explicit_snapshot_id" {
     error_message = "Expected RecoverApps action with explicit snapshot_id and point_in_time_usecs."
   }
 }
+
+# 15. Private/custom registry image overrides & pinned dsc_chart_uri (COV-17)
+run "custom_registration_images_and_dsc_chart_uri" {
+  command = plan
+
+  variables {
+    dsc_chart_uri = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1" # pragma: allowlist secret
+    registration_images = {
+      data_mover                  = "icr.io/ext/brs/cohesity-datamover:7.3.13"
+      cohesity_dataprotect_plugin = "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13"
+      velero                      = "icr.io/ext/brs/oadp-velero:1.6.0"
+      velero_aws_plugin           = "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0"
+      velero_openshift_plugin     = "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0"
+      init_container              = "icr.io/ext/brs/busybox@sha256:8ca2610657effa4cd12610a65db1c9e526dd7451b91ccabc34d8bab6a119911c" # pragma: allowlist secret
+    }
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_connectors_metadata.connectors_metadata) == 0
+    error_message = "connectors_metadata data source must be skipped when dsc_chart_uri is provided."
+  }
+
+  assert {
+    condition = (
+      helm_release.data_source_connector[0].repository == "oci://icr.io/brs-charts" &&
+      helm_release.data_source_connector[0].chart == "brs-ds-connector-chart" &&
+      helm_release.data_source_connector[0].version == "7.3.13-release-20261002-46146703"
+    )
+    error_message = "Expected dsc_chart_uri to parse repository, chart, and version cleanly."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].data_mover_image_location == "icr.io/ext/brs/cohesity-datamover:7.3.13" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].cohesity_dataprotect_plugin_image_location == "icr.io/ext/brs/cohesity-dataprotect-plugin:7.3.13" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_image_location == "icr.io/ext/brs/oadp-velero:1.6.0" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_aws_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].velero_openshift_plugin_image_location == "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0" &&
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].init_container_image_location == "icr.io/ext/brs/busybox@sha256:8ca2610657effa4cd12610a65db1c9e526dd7451b91ccabc34d8bab6a119911c" # pragma: allowlist secret
+    )
+    error_message = "Expected all 6 registration_images overrides to map onto source_registration.kubernetes_params."
+  }
+}
