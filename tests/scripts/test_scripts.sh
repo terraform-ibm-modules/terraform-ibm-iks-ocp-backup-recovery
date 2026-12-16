@@ -359,6 +359,117 @@ assert_eq "patch-datamover-tolerations REST fallback exits 0 on HTTP 200" "0" "$
 rm -rf "$MOCK_DIR" "$PATCH_MARKER" "$PATCH_OUT"
 
 ###############################################################################
+# 7. cancel_pg_runs.sh (mock ibmcloud + no-op sleep)
+###############################################################################
+echo "--- 7. cancel_pg_runs.sh ---"
+MOCK_DIR=$(mktemp -d)
+cat > "$MOCK_DIR/sleep" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$MOCK_DIR/sleep"
+
+# 7a. Missing arguments exits non-zero
+rc=0
+"${REPO_ROOT}/scripts/cancel_pg_runs.sh" "us-south" >/dev/null 2>&1 || rc=$?
+assert_eq "cancel_pg_runs missing args exits 1" "1" "$rc"
+
+# 7b. Active backup + archival run -> pauses PG with --kubernetes-params, cancels
+#     both localTaskId and non-Canceling archivalTaskId in one call, then exits 0
+CANCEL_STATE=$(mktemp)
+CANCEL_PAYLOAD=$(mktemp)
+PAUSE_ARGS=$(mktemp)
+echo "0" > "$CANCEL_STATE"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  login*|"backup-recovery config set"*) exit 0 ;;
+  *"protection-group get"*)
+    echo '{"name":"test-pg","policyId":"pol-1","environment":"kKubernetes","kubernetesParams":{"objects":[{"id":1}]}}'
+    exit 0 ;;
+  *"protection-group update"*)
+    printf '%s\n' "\$*" > "$PAUSE_ARGS"
+    exit 0 ;;
+  *"protection-group-run list"*)
+    n=\$(cat "$CANCEL_STATE")
+    n=\$((n + 1))
+    echo "\$n" > "$CANCEL_STATE"
+    # First two calls (backup + archival in check_and_cancel) return an active run;
+    # subsequent calls (has_active_work) return empty runs (terminal).
+    if [[ "\$n" -le 2 ]]; then
+      if [[ "\$*" == *"--local-backup-run-status"* ]]; then
+        echo '{"runs":[{"id":"run-42","status":"Running","localBackupInfo":{"localTaskId":"local-1"}}]}'
+      else
+        echo '{"runs":[{"id":"run-42","archivalInfo":{"archivalTargetResults":[{"archivalTaskId":"arch-1","status":"Running"},{"archivalTaskId":"arch-2","status":"Canceling"}]}}]}'
+      fi
+    else
+      echo '{"runs":[]}'
+    fi
+    exit 0 ;;
+  *"protection-group-run perform-action"*)
+    prev=""
+    for arg in "\$@"; do
+      if [[ "\$prev" == "--cancel-params" ]]; then
+        printf '%s' "\$arg" > "$CANCEL_PAYLOAD"
+      fi
+      prev="\$arg"
+    done
+    exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/cancel_pg_runs.sh" \
+  "us-south" "tenant1/" "cluster1/::123:456:789" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com/v2" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "cancel_pg_runs active run cancel flow exits 0" "0" "$rc"
+if [[ "$(cat "$PAUSE_ARGS")" == *"--kubernetes-params"* ]]; then
+  pass "cancel_pg_runs pause passes --kubernetes-params"
+else
+  fail "cancel_pg_runs pause missing --kubernetes-params: $(cat "$PAUSE_ARGS")"
+fi
+assert_eq "cancel_pg_runs cancel payload runId" "run-42" "$(jq -r '.[0].runId' "$CANCEL_PAYLOAD")"
+assert_eq "cancel_pg_runs cancel payload localTaskId" "local-1" "$(jq -r '.[0].localTaskId' "$CANCEL_PAYLOAD")"
+assert_eq "cancel_pg_runs cancel skips already-Canceling archival task" "1" "$(jq -r '.[0].archivalTaskId | length' "$CANCEL_PAYLOAD")"
+assert_eq "cancel_pg_runs cancel includes active archivalTaskId" "arch-1" "$(jq -r '.[0].archivalTaskId[0]' "$CANCEL_PAYLOAD")"
+
+# 7c. No active runs -> pauses PG, settles, and exits 0 without perform-action
+CANCEL_CALLED=$(mktemp)
+rm -f "$CANCEL_CALLED"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  login*|"backup-recovery config set"*|"backup-recovery protection-group update"*) exit 0 ;;
+  *"protection-group get"*)
+    echo '{"name":"idle-pg","policyId":"pol-1","environment":"kKubernetes","kubernetesParams":{"objects":[]}}'
+    exit 0 ;;
+  *"protection-group-run list"*)
+    echo '{"runs":[]}'
+    exit 0 ;;
+  *"protection-group-run perform-action"*)
+    touch "$CANCEL_CALLED"
+    exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/cancel_pg_runs.sh" \
+  "us-south" "tenant1/" "cluster1/::123:456:789" \
+  "inst.us-south.backup-recovery.cloud.ibm.com" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "cancel_pg_runs no active runs exits 0" "0" "$rc"
+if [[ ! -f "$CANCEL_CALLED" ]]; then
+  pass "cancel_pg_runs skips perform-action when no active runs"
+else
+  fail "cancel_pg_runs unexpectedly invoked perform-action with no active runs"
+fi
+rm -rf "$MOCK_DIR" "$CANCEL_STATE" "$CANCEL_PAYLOAD" "$PAUSE_ARGS" "$CANCEL_CALLED"
+
+###############################################################################
 # Summary
 ###############################################################################
 echo ""

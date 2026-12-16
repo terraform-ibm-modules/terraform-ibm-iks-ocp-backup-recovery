@@ -815,3 +815,76 @@ run "custom_registration_images_and_dsc_chart_uri" {
     error_message = "Expected all 5 registration_images overrides to map onto source_registration.kubernetes_params."
   }
 }
+
+# 16. Advanced PG filters (selected_resources, label_ids, exclude_object_ids, advanced_configs) & add_cluster_tags = true (COV-19)
+run "advanced_pg_filters_and_cluster_tags" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    add_cluster_tags    = true
+    protection_groups = [
+      {
+        name               = "adv-filter-pg"
+        policy_name        = "Basic"
+        priority           = "kHigh"
+        abort_in_blackouts = true
+        pause_in_blackouts = false
+        exclude_object_ids = [999]
+        label_ids          = [101]
+        exclude_label_ids  = [202]
+        include_params = {
+          label_combination_method = "OR"
+          label_vector = [
+            { key = "app", value = "payments" }
+          ]
+          selected_resources = [
+            {
+              api_group         = "apiextensions.k8s.io"
+              version           = "v1"
+              kind              = "CustomResourceDefinition"
+              name              = "customresourcedefinitions"
+              is_cluster_scoped = true
+            }
+          ]
+        }
+        exclude_params = {
+          label_combination_method = "AND"
+          label_vector = [
+            { key = "backup", value = "skip" }
+          ]
+        }
+        advanced_configs = [
+          { key = "k8s_velero_timeout_mins", value = "90" }
+        ]
+        objects = [
+          { name = "default" }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(ibm_resource_tag.cluster_brs_tag) == 1 && ibm_resource_tag.cluster_brs_tag[0].tag_type == "user"
+    error_message = "Expected ibm_resource_tag.cluster_brs_tag to be created when add_cluster_tags = true."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].priority == "kHigh" &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].abort_in_blackouts == true &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].kubernetes_params[0].exclude_object_ids == tolist([999]) &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].kubernetes_params[0].include_params[0].label_combination_method == "OR" &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].kubernetes_params[0].include_params[0].selected_resources[0].kind == "CustomResourceDefinition" &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].kubernetes_params[0].include_params[0].selected_resources[0].is_cluster_scoped == true &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].advanced_configs[0].key == "k8s_velero_timeout_mins" &&
+      ibm_backup_recovery_protection_group.protection_group["adv-filter-pg"].advanced_configs[0].value == "90"
+    )
+    error_message = "Expected advanced PG filters (selected_resources, exclude_object_ids, advanced_configs, priority) to map onto protection_group."
+  }
+
+  assert {
+    condition     = contains(keys(terraform_data.cancel_pg_runs), "adv-filter-pg")
+    error_message = "Expected cancel_pg_runs destroy hook to be attached for adv-filter-pg."
+  }
+}

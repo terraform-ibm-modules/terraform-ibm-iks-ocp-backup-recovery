@@ -1080,3 +1080,87 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableAdvancedPGFiltersAndTags exercises add_cluster_tags = true
+// (verifying zero tag drift on idempotency check), cluster-scoped selected_resources,
+// label include/exclude filters, advanced_configs, and cancel_pg_runs.sh on destroy (COV-19).
+func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-flt-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-flt",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-flt-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":               fmt.Sprintf("%s-adv-flt-pg", prefix),
+					"policy_name":        fmt.Sprintf("%s-test-policy", prefix),
+					"priority":           "kHigh",
+					"abort_in_blackouts": true,
+					"delete_snapshots":   true,
+					"include_params": map[string]interface{}{
+						"label_combination_method": "OR",
+						"selected_resources": []map[string]interface{}{
+							{
+								"api_group":         "rbac.authorization.k8s.io",
+								"version":           "v1",
+								"kind":              "ClusterRole",
+								"name":              "clusterroles",
+								"is_cluster_scoped": true,
+							},
+						},
+					},
+					"exclude_params": map[string]interface{}{
+						"label_combination_method": "AND",
+						"label_vector": []map[string]interface{}{
+							{"key": "backup", "value": "skip"},
+						},
+					},
+					"advanced_configs": []map[string]interface{}{
+						{"key": "k8s_velero_timeout_mins", "value": "90"},
+					},
+					"objects": []map[string]interface{}{
+						{"name": "default"},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars, testschematic.TestSchematicTerraformVar{
+		Name:     "add_cluster_tags",
+		DataType: "bool",
+		Value:    "true",
+	})
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
