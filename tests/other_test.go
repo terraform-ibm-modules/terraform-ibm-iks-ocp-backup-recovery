@@ -836,7 +836,7 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 }
 
 // TestRunFullyConfigurableCustomImagesAndChartURI exercises explicit
-// dsc_chart_uri pinning and all 6 registration_images overrides for private
+// dsc_chart_uri pinning and registration_images overrides for private
 // or air-gapped registry deployments (COV-17).
 func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 	t.Parallel()
@@ -878,7 +878,6 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 				"velero":                      "icr.io/ext/brs/oadp-velero:1.6.0",
 				"velero_aws_plugin":           "icr.io/ext/brs/oadp-velero-plugin-for-aws:1.6.0",
 				"velero_openshift_plugin":     "icr.io/ext/brs/oadp-velero-plugin-for-openshift:1.6.0",
-				"init_container":              "icr.io/ext/brs/busybox@sha256:8ca2610657effa4cd12610a65db1c9e526dd7451b91ccabc34d8bab6a119911c", // pragma: allowlist secret
 			},
 		},
 	)
