@@ -80,7 +80,32 @@ mock_provider "ibm" {
 
   mock_data "ibm_backup_recovery_protection_sources" {
     defaults = {
-      protection_sources = []
+      protection_sources = [
+        {
+          nodes = [
+            {
+              protection_source = [
+                {
+                  id   = 1000
+                  name = "mock-vpc-cluster-id"
+                }
+              ]
+              nodes = [
+                {
+                  protection_source = [
+                    {
+                      id        = 1001
+                      parent_id = 1000
+                      name      = "app-ns"
+                    }
+                  ]
+                  nodes = []
+                }
+              ]
+            }
+          ]
+        }
+      ]
     }
   }
 }
@@ -356,5 +381,130 @@ run "brs_outputs_and_tags_derivation" {
   assert {
     condition     = contains(output.brs_tags, "brs-region:us-south") && contains(output.brs_tags, "brs-guid:11111111-2222-3333-4444-555555555555")
     error_message = "Expected brs-region and brs-guid tags in brs_tags output."
+  }
+}
+
+# 9. Application-consistent backups: quiesce_groups (pre/post snapshot hooks, COV-06)
+# Also exercises execution_stage = "custom" with only enable_protection_groups = true.
+run "protection_group_quiesce_hooks_mapping" {
+  command = plan
+
+  variables {
+    execution_stage            = "custom"
+    enable_cluster_infra_prep  = false
+    enable_dsc_helm_deployment = false
+    enable_brs_registration    = false
+    enable_protection_groups   = true
+    enable_backup_and_recovery = false
+    add_cluster_tags           = false
+
+    protection_groups = [
+      {
+        name        = "quiesce-pg"
+        policy_name = "Basic"
+        description = "App-consistent backup with pre/post snapshot quiescing hooks"
+
+        leverage_csi_snapshot = true
+        objects = [
+          {
+            id                          = 1001
+            name                        = "app-ns"
+            fail_backup_on_hook_failure = true
+            quiesce_groups = [
+              {
+                quiesce_mode = "kQuiesceTogether"
+                quiesce_rules = [
+                  {
+                    pod_selector_labels = [
+                      { key = "app", value = "app-primary" }
+                    ]
+                    pre_snapshot_hooks = [
+                      {
+                        commands      = ["sh", "-c", "sync && echo pre-snapshot"]
+                        container     = "test-app"
+                        fail_on_error = true
+                        timeout       = 60
+                      }
+                    ]
+                    post_snapshot_hooks = [
+                      {
+                        commands      = ["sh", "-c", "echo post-snapshot"]
+                        container     = "test-app"
+                        fail_on_error = false
+                        timeout       = 30
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                quiesce_mode = "kQuiesceIndependently"
+                quiesce_rules = [
+                  {
+                    pod_selector_labels = [
+                      { key = "tier", value = "cache" }
+                    ]
+                    pre_snapshot_hooks = [
+                      {
+                        commands      = ["sh", "-c", "echo flush-cache"]
+                        fail_on_error = false
+                        timeout       = 30
+                      }
+                    ]
+                    post_snapshot_hooks = [
+                      {
+                        commands      = ["sh", "-c", "echo resume-cache"]
+                        fail_on_error = false
+                        timeout       = 30
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_group.protection_group) == 1
+    error_message = "Expected 1 protection group to be planned."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].fail_backup_on_hook_failure == true
+    error_message = "Expected fail_backup_on_hook_failure to be true."
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups) == 2
+    error_message = "Expected 2 quiesce_groups blocks."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups[0].quiesce_mode == "kQuiesceTogether"
+    error_message = "Expected first quiesce group to use kQuiesceTogether."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups[0].quiesce_rules[0].pre_snapshot_hooks[0].container == "test-app"
+    error_message = "Expected pre_snapshot_hooks container to be test-app."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups[0].quiesce_rules[0].pre_snapshot_hooks[0].fail_on_error == true
+    error_message = "Expected pre_snapshot_hooks fail_on_error to be true."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups[0].quiesce_rules[0].post_snapshot_hooks[0].timeout == 30
+    error_message = "Expected post_snapshot_hooks timeout to be 30."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_protection_group.protection_group["quiesce-pg"].kubernetes_params[0].objects[0].quiesce_groups[1].quiesce_mode == "kQuiesceIndependently"
+    error_message = "Expected second quiesce group to use kQuiesceIndependently."
   }
 }

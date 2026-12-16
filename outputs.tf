@@ -48,6 +48,7 @@ output "auto_protect_pg_id" {
 output "protection_sources" {
   description = "List of protection sources."
   value       = try(data.ibm_backup_recovery_protection_sources.sources[0], null)
+  sensitive   = true
 }
 
 output "recovery_ids" {
