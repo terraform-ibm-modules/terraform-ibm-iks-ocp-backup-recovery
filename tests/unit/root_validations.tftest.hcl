@@ -1,0 +1,331 @@
+# Unit tests for root module input variable validations and preconditions.
+# Run with: terraform test -test-directory=tests/unit
+
+mock_provider "ibm" {
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-vpc-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r006-mock-vpc"
+      zones = [
+        { name = "us-south-1", subnet_id = "0717-mock-subnet-1" },
+        { name = "us-south-2", subnet_id = "0727-mock-subnet-2" },
+        { name = "us-south-3", subnet_id = "0737-mock-subnet-3" },
+      ]
+    }
+  }
+
+  mock_data "ibm_container_cluster" {
+    defaults = {
+      id                           = "mock-classic-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-classic-cluster-id::"
+      public_service_endpoint_url  = "https://c101.us-south.containers.cloud.ibm.com:30001"
+      private_service_endpoint_url = "https://c101.private.us-south.containers.cloud.ibm.com:30001"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            { zone = "dal10", private_vlan = "111111", public_vlan = "222222" },
+            { zone = "dal12", private_vlan = "333333", public_vlan = "444444" },
+            { zone = "dal13", private_vlan = "555555", public_vlan = "666666" },
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path = "/tmp/mock-kubeconfig.yml"
+    }
+  }
+
+  mock_data "ibm_backup_recovery_connectors_metadata" {
+    defaults = {
+      k8s_connector_info_list = [
+        {
+          k8s_platform_type = "kRoksVpc"
+          helm_chart_oci_ref = [
+            {
+              tag = "7.3.13-mock"
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_backup_recovery_protection_sources" {
+    defaults = {
+      protection_sources = []
+    }
+  }
+}
+
+mock_provider "kubernetes" {}
+mock_provider "helm" {}
+mock_provider "time" {}
+
+variables {
+  cluster_id                = "mock-vpc-cluster-id"
+  cluster_resource_group_id = "mock-resource-group-id"
+  ibmcloud_api_key          = "mock-api-key" # pragma: allowlist secret
+  kube_type                 = "openshift"
+  connection_env_type       = "kRoksVpc"
+  brs_tenant_id             = "mocktenant/"
+  brs_connection_id         = "12345"
+  brs_registration_token    = "test"
+  brs_instance_guid         = "11111111-2222-3333-4444-555555555555"
+  brs_instance_crn          = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  brs_instance_public_url   = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+  brs_instance_private_url  = "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+  resolved_policy_ids = {
+    "Basic" = "policy-basic-id"
+  }
+  enable_auto_protect = false
+}
+
+run "invalid_execution_stage_fails" {
+  command = plan
+
+  variables {
+    execution_stage = "invalid_stage"
+  }
+
+  expect_failures = [var.execution_stage]
+}
+
+run "invalid_cluster_crn_fails" {
+  command = plan
+
+  variables {
+    cluster_crn = "not-a-valid-crn"
+  }
+
+  expect_failures = [var.cluster_crn]
+}
+
+run "invalid_brs_instance_crn_fails" {
+  command = plan
+
+  variables {
+    brs_instance_crn = "invalid-brs-crn"
+  }
+
+  expect_failures = [var.brs_instance_crn]
+}
+
+run "invalid_cluster_config_endpoint_type_fails" {
+  command = plan
+
+  variables {
+    cluster_config_endpoint_type = "public"
+  }
+
+  expect_failures = [var.cluster_config_endpoint_type]
+}
+
+run "invalid_kube_type_fails" {
+  command = plan
+
+  variables {
+    kube_type = "eks"
+  }
+
+  expect_failures = [var.kube_type]
+}
+
+run "invalid_connection_env_type_fails" {
+  command = plan
+
+  variables {
+    connection_env_type = "kEksVpc"
+  }
+
+  expect_failures = [var.connection_env_type]
+}
+
+run "mismatched_kube_type_and_connection_env_type_fails_precondition" {
+  command = plan
+
+  variables {
+    kube_type           = "kubernetes"
+    connection_env_type = "kRoksVpc"
+  }
+
+  expect_failures = [helm_release.data_source_connector]
+}
+
+run "invalid_wait_till_fails" {
+  command = plan
+
+  variables {
+    wait_till = "AlmostReady"
+  }
+
+  expect_failures = [var.wait_till]
+}
+
+run "invalid_dsc_replicas_zero_fails" {
+  command = plan
+
+  variables {
+    dsc_replicas = 0
+  }
+
+  expect_failures = [var.dsc_replicas]
+}
+
+run "invalid_dsc_worker_pool_zones_too_high_fails" {
+  command = plan
+
+  variables {
+    dsc_worker_pool_zones = 4
+  }
+
+  expect_failures = [var.dsc_worker_pool_zones]
+}
+
+run "invalid_brs_endpoint_type_fails" {
+  command = plan
+
+  variables {
+    brs_endpoint_type = "vpe"
+  }
+
+  expect_failures = [var.brs_endpoint_type]
+}
+
+run "invalid_brs_service_type_fails" {
+  command = plan
+
+  variables {
+    brs_service_type = "backup-recovery-dev"
+  }
+
+  expect_failures = [var.brs_service_type]
+}
+
+run "invalid_deployment_mode_fails" {
+  command = plan
+
+  variables {
+    deployment_mode = "recovery_only"
+  }
+
+  expect_failures = [var.deployment_mode]
+}
+
+run "connected_component_without_target_cluster_fails" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  expect_failures = [
+    var.target_cluster_id,
+    var.target_cluster_resource_group_id,
+  ]
+}
+
+run "cross_cluster_recovery_without_target_cluster_fails" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_mode                    = "cross-cluster"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  expect_failures = [
+    var.target_cluster_id,
+    var.target_cluster_resource_group_id,
+  ]
+}
+
+run "invalid_datamover_service_type_fails" {
+  command = plan
+
+  variables {
+    datamover_service_type = "kIngress"
+  }
+
+  expect_failures = [var.datamover_service_type]
+}
+
+run "invalid_datamover_hostport_out_of_range_fails" {
+  command = plan
+
+  variables {
+    datamover_hostport_number = 70000
+  }
+
+  expect_failures = [var.datamover_hostport_number]
+}
+
+run "invalid_datamover_hostport_non_integer_fails" {
+  command = plan
+
+  variables {
+    datamover_hostport_number = 33769.5
+  }
+
+  expect_failures = [var.datamover_hostport_number]
+}
+
+run "invalid_poll_timeout_and_interval_fail" {
+  command = plan
+
+  variables {
+    backup_run_poll_timeout_minutes  = 0
+    backup_run_poll_interval_seconds = 2
+  }
+
+  expect_failures = [
+    var.backup_run_poll_timeout_minutes,
+    var.backup_run_poll_interval_seconds,
+  ]
+}
+
+run "invalid_recovery_mode_fails" {
+  command = plan
+
+  variables {
+    recovery_mode = "multi-region"
+  }
+
+  expect_failures = [var.recovery_mode]
+}
+
+run "invalid_recovery_snapshot_environment_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "bad-recovery"
+        snapshot_environment = "kInvalidEnv"
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}

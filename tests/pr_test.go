@@ -3,9 +3,11 @@ package test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -492,10 +494,74 @@ func TestRunOCPPrivateExample(t *testing.T) {
 	assert.NotNil(t, output, "Expected some output")
 }
 
+// verifyVPEDNSFromDSCPod asserts that the BRS private hostname resolves to one
+// of the VPE Gateway reserved IPs from inside the DSC pod (dsc-0), confirming
+// that DSC->BRS traffic routes over the IBM private backbone.
+func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOutputKey string) error {
+	brsPrivateHost := terraform.OutputContext(t, context.Background(), opts.TerraformOptions, "brs_private_hostname")
+	if brsPrivateHost == "" {
+		return fmt.Errorf("brs_private_hostname output is empty")
+	}
+
+	vpeIPsJSON := terraform.OutputJSONContext(t, context.Background(), opts.TerraformOptions, vpeIPsOutputKey)
+	var vpeIPsMap map[string][]string
+	if err := json.Unmarshal([]byte(vpeIPsJSON), &vpeIPsMap); err != nil {
+		return fmt.Errorf("failed to parse %s output JSON: %w", vpeIPsOutputKey, err)
+	}
+
+	expectedIPs := map[string]bool{}
+	for _, ips := range vpeIPsMap {
+		for _, ip := range ips {
+			if ip != "" {
+				expectedIPs[ip] = true
+			}
+		}
+	}
+	if len(expectedIPs) == 0 {
+		return fmt.Errorf("expected at least one reserved IP in %s output, got: %s", vpeIPsOutputKey, vpeIPsJSON)
+	}
+
+	// Locate the admin kubeconfig written by data.ibm_container_cluster_config.
+	kubeconfigs, err := filepath.Glob(filepath.Join(opts.TerraformOptions.TerraformDir, "kubeconfig", "*", "config.yml"))
+	if err != nil || len(kubeconfigs) == 0 {
+		t.Logf("Skipping in-pod VPE DNS exec check: no kubeconfig found under %s/kubeconfig", opts.TerraformOptions.TerraformDir)
+		return nil
+	}
+	kubeconfigPath := kubeconfigs[0]
+
+	// Retry up to 60s to allow VPC private DNS propagation after VPEG creation.
+	var lastOut string
+	for attempt := 1; attempt <= 6; attempt++ {
+		cmd := exec.CommandContext(
+			context.Background(),
+			"kubectl", "--kubeconfig", kubeconfigPath,
+			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
+			"getent", "hosts", brsPrivateHost,
+		) // #nosec G204 -- arguments are test-controlled Terraform outputs and static constants
+		outBytes, execErr := cmd.CombinedOutput()
+		lastOut = strings.TrimSpace(string(outBytes))
+		if execErr == nil {
+			fields := strings.Fields(lastOut)
+			if len(fields) > 0 && expectedIPs[fields[0]] {
+				t.Logf("Verified VPE DNS routing: %s resolved to VPEG IP %s", brsPrivateHost, fields[0])
+				return nil
+			}
+		}
+		t.Logf("Attempt %d/6: waiting for %s to resolve to VPEG IP (got: %q)", attempt, brsPrivateHost, lastOut)
+		time.Sleep(10 * time.Second)
+	}
+
+	return fmt.Errorf("expected %s to resolve to one of %v from dsc-0, last getent output: %q", brsPrivateHost, expectedIPs, lastOut)
+}
+
 func TestRunVPEExample(t *testing.T) {
 	t.Parallel()
 
 	options := setupOptions(t, "brs-vpe", vpeExampleDir, []string{})
+
+	options.PostApplyHook = func(o *testhelper.TestOptions) error {
+		return verifyVPEDNSFromDSCPod(t, o, "brs_vpe_ips")
+	}
 
 	// parallelism=1 on destroy prevents VPC removal from racing worker-node cleanup.
 	options.PreDestroyHook = func(o *testhelper.TestOptions) error {

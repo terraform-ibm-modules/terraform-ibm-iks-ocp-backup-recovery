@@ -1,0 +1,360 @@
+# Unit tests for root module resource gating, execution stages, worker pool math,
+# chart URI parsing, datamover settings, and outputs.
+# Run with: terraform test -test-directory=tests/unit
+
+mock_provider "ibm" {
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-vpc-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r006-mock-vpc"
+      zones = [
+        { name = "us-south-1", subnet_id = "0717-mock-subnet-1" },
+        { name = "us-south-2", subnet_id = "0727-mock-subnet-2" },
+        { name = "us-south-3", subnet_id = "0737-mock-subnet-3" },
+      ]
+    }
+  }
+
+  mock_data "ibm_container_cluster" {
+    defaults = {
+      id                           = "mock-classic-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-classic-cluster-id::"
+      public_service_endpoint_url  = "https://c101.us-south.containers.cloud.ibm.com:30001"
+      private_service_endpoint_url = "https://c101.private.us-south.containers.cloud.ibm.com:30001"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            { zone = "dal10", private_vlan = "111111", public_vlan = "222222" },
+            { zone = "dal12", private_vlan = "333333", public_vlan = "444444" },
+            { zone = "dal13", private_vlan = "555555", public_vlan = "666666" },
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path = "/tmp/mock-kubeconfig.yml"
+    }
+  }
+
+  mock_data "ibm_backup_recovery_connectors_metadata" {
+    defaults = {
+      k8s_connector_info_list = [
+        {
+          k8s_platform_type = "kRoksVpc"
+          helm_chart_oci_ref = [
+            {
+              tag = "7.3.13-mock"
+            }
+          ]
+        },
+        {
+          k8s_platform_type = "kIksVpc"
+          helm_chart_oci_ref = [
+            {
+              tag = "7.3.13-iks-mock"
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_backup_recovery_protection_sources" {
+    defaults = {
+      protection_sources = []
+    }
+  }
+}
+
+mock_provider "kubernetes" {}
+mock_provider "helm" {}
+mock_provider "time" {}
+
+variables {
+  cluster_id                = "mock-vpc-cluster-id"
+  cluster_resource_group_id = "mock-resource-group-id"
+  ibmcloud_api_key          = "mock-api-key" # pragma: allowlist secret
+  kube_type                 = "openshift"
+  connection_env_type       = "kRoksVpc"
+  brs_tenant_id             = "mocktenant/"
+  brs_connection_id         = "12345"
+  brs_registration_token    = "test"
+  brs_instance_guid         = "11111111-2222-3333-4444-555555555555"
+  brs_instance_crn          = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  brs_instance_public_url   = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+  brs_instance_private_url  = "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+  resolved_policy_ids = {
+    "Basic" = "policy-basic-id"
+  }
+  enable_auto_protect = false
+}
+
+# 1. Execution stage: cluster_prep only creates infra + DSC Helm, skips BRS registration
+run "execution_stage_cluster_prep_gates_resources" {
+  command = plan
+
+  variables {
+    execution_stage = "cluster_prep"
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 1
+    error_message = "Expected 1 VPC DSC worker pool in cluster_prep stage."
+  }
+
+  assert {
+    condition     = length(helm_release.data_source_connector) == 1
+    error_message = "Expected DSC helm_release in cluster_prep stage."
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_source_registration.source_registration) == 0
+    error_message = "Source registration must not be created in cluster_prep stage."
+  }
+
+  assert {
+    condition     = length(ibm_resource_tag.cluster_brs_tag) == 0
+    error_message = "Cluster BRS tag must not be created in cluster_prep stage."
+  }
+}
+
+# 2. Execution stage: brs_management skips cluster infra + Helm, creates BRS registration
+run "execution_stage_brs_management_gates_resources" {
+  command = plan
+
+  variables {
+    execution_stage  = "brs_management"
+    cluster_endpoint = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    cluster_crn      = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+    brsagent_token   = "test"
+    add_cluster_tags = false
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 0
+    error_message = "DSC worker pool must not be created in brs_management stage."
+  }
+
+  assert {
+    condition     = length(helm_release.data_source_connector) == 0
+    error_message = "DSC helm_release must not be created in brs_management stage."
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_source_registration.source_registration) == 1
+    error_message = "Source registration must be created in brs_management stage."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected explicit cluster_endpoint override to be used in brs_management stage."
+  }
+}
+
+# 3. VPC multi-zone worker pool remainder math: 7 replicas across 3 zones -> [3, 2, 2]
+run "vpc_worker_pool_zone_distribution_math" {
+  command = plan
+
+  variables {
+    execution_stage       = "cluster_prep"
+    dsc_replicas          = 7
+    dsc_worker_pool_zones = 3
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 3
+    error_message = "Expected 3 VPC DSC worker pools for 3 zones."
+  }
+
+  assert {
+    condition     = ibm_container_vpc_worker_pool.data_source_connector[0].worker_count == 3
+    error_message = "Zone 1 pool should get base+1 (3) workers."
+  }
+
+  assert {
+    condition     = ibm_container_vpc_worker_pool.data_source_connector[1].worker_count == 2
+    error_message = "Zone 2 pool should get base (2) workers."
+  }
+
+  assert {
+    condition     = ibm_container_vpc_worker_pool.data_source_connector[2].worker_count == 2
+    error_message = "Zone 3 pool should get base (2) workers."
+  }
+
+  assert {
+    condition     = ibm_container_vpc_worker_pool.data_source_connector[0].flavor == "bxf.4x16"
+    error_message = "Expected default VPC flavor bxf.4x16."
+  }
+}
+
+# 4. Classic cluster flavor auto-switch (bxf.4x16 -> b3c.4x16) and zone-pinned StorageClasses
+run "classic_worker_pool_flavor_and_storage_classes" {
+  command = plan
+
+  variables {
+    execution_stage       = "cluster_prep"
+    kube_type             = "kubernetes"
+    connection_env_type   = "kIksClassic"
+    dsc_replicas          = 5
+    dsc_worker_pool_zones = 2
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 0
+    error_message = "VPC worker pool must not be created for Classic cluster."
+  }
+
+  assert {
+    condition     = length(ibm_container_worker_pool.data_source_connector) == 2
+    error_message = "Expected 2 Classic worker pools for 2 zones."
+  }
+
+  assert {
+    condition     = ibm_container_worker_pool.data_source_connector[0].machine_type == "b3c.4x16"
+    error_message = "Expected default Classic flavor b3c.4x16."
+  }
+
+  assert {
+    condition     = ibm_container_worker_pool.data_source_connector[0].size_per_zone == 3 && ibm_container_worker_pool.data_source_connector[1].size_per_zone == 2
+    error_message = "Expected Classic pools [3, 2] for 5 replicas across 2 zones."
+  }
+
+  assert {
+    condition     = length(kubernetes_manifest.dsc_block_sc) == 2
+    error_message = "Expected 2 zone-pinned StorageClasses for 2 Classic zones."
+  }
+}
+
+# 5. Shared worker pool mode (create_dsc_worker_pool = false) skips pool creation
+run "shared_worker_pool_skips_dsc_pool" {
+  command = plan
+
+  variables {
+    execution_stage        = "cluster_prep"
+    create_dsc_worker_pool = false
+  }
+
+  assert {
+    condition     = length(ibm_container_vpc_worker_pool.data_source_connector) == 0
+    error_message = "No DSC worker pool should be created when create_dsc_worker_pool is false."
+  }
+
+  assert {
+    condition     = length(terraform_data.wait_for_dsc_node_ready) == 0
+    error_message = "wait_for_dsc_node_ready should be skipped when create_dsc_worker_pool is false."
+  }
+}
+
+# 6. Explicit dsc_chart_uri parses chart, version, and repository and skips connectors_metadata lookup
+run "explicit_dsc_chart_uri_parsing" {
+  command = plan
+
+  variables {
+    execution_stage = "cluster_prep"
+    dsc_chart_uri   = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.4.0-custom@sha256:abcdef123456"
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_connectors_metadata.connectors_metadata) == 0
+    error_message = "connectors_metadata data source should be skipped when dsc_chart_uri is provided."
+  }
+
+  assert {
+    condition     = helm_release.data_source_connector[0].chart == "brs-ds-connector-chart"
+    error_message = "Expected parsed chart name brs-ds-connector-chart."
+  }
+
+  assert {
+    condition     = helm_release.data_source_connector[0].version == "7.4.0-custom"
+    error_message = "Expected parsed chart version 7.4.0-custom."
+  }
+
+  assert {
+    condition     = helm_release.data_source_connector[0].repository == "oci://icr.io/brs-charts"
+    error_message = "Expected parsed repository oci://icr.io/brs-charts."
+  }
+}
+
+# 7. Datamover service type: kNodePort clears datamover_hostport_number; kHostPort preserves custom port
+run "datamover_nodeport_clears_hostport_and_empty_tolerations_skips_patch" {
+  command = plan
+
+  variables {
+    datamover_service_type    = "kNodePort"
+    datamover_hostport_number = 33770
+    datamover_tolerations     = []
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].datamover_service_type == "kNodePort"
+    error_message = "Expected datamover_service_type to be kNodePort."
+  }
+
+  assert {
+    condition     = length(terraform_data.patch_datamover_tolerations) == 0
+    error_message = "patch_datamover_tolerations should be skipped when datamover_tolerations is empty."
+  }
+}
+
+run "datamover_hostport_preserves_custom_port_and_private_endpoint" {
+  command = plan
+
+  variables {
+    datamover_service_type       = "kHostPort"
+    datamover_hostport_number    = 33775
+    use_private_cluster_endpoint = true
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].datamover_hostport_number == 33775
+    error_message = "Expected custom datamover_hostport_number 33775 for kHostPort."
+  }
+
+  assert {
+    condition     = ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected private cluster endpoint when use_private_cluster_endpoint is true."
+  }
+
+  assert {
+    condition     = length(terraform_data.patch_datamover_tolerations) == 1
+    error_message = "patch_datamover_tolerations should be enabled by default."
+  }
+}
+
+# 8. BRS URL and tags output derivation
+run "brs_outputs_and_tags_derivation" {
+  command = plan
+
+  variables {
+    brs_endpoint_type = "public"
+  }
+
+  assert {
+    condition     = output.brs_instance_url == "https://11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+    error_message = "Expected public BRS URL output."
+  }
+
+  assert {
+    condition     = contains(output.brs_tags, "brs-region:us-south") && contains(output.brs_tags, "brs-guid:11111111-2222-3333-4444-555555555555")
+    error_message = "Expected brs-region and brs-guid tags in brs_tags output."
+  }
+}

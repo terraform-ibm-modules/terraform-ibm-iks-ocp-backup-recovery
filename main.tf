@@ -49,7 +49,13 @@ locals {
   brs_connector_metadata = (
     var.brs_connector_metadata != null
     ? var.brs_connector_metadata
-    : try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, [])
+    : [
+      for conn in try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, []) : {
+        k8s_platform_type  = conn.k8s_platform_type
+        helm_chart_oci_ref = conn.helm_chart_oci_ref
+        helm_install_cmd   = conn.helm_install_cmd
+      }
+    ]
   )
   discovered_k8s_connector = try(
     [

@@ -1,0 +1,413 @@
+# Unit tests for solutions/fully-configurable DA input variable validations.
+# Run with: (cd solutions/fully-configurable && terraform test -test-directory=tests/unit)
+
+mock_provider "ibm" {
+  mock_data "ibm_iam_auth_token" {
+    defaults = {
+      # Header.Payload.Sig where Payload decodes to {"account":{"bss":"0123456789abcdef"}}
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6IjAwMDAwMDAwIn19.sig"
+    }
+  }
+
+  mock_data "ibm_resource_instance" {
+    defaults = {
+      id   = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+      crn  = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+      guid = "11111111-2222-3333-4444-555555555555"
+      extensions = {
+        "tenant-id"         = "mocktenant"
+        "endpoints.public"  = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+        "endpoints.private" = "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+        "cluster-endpoint"  = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+      }
+    }
+  }
+
+  mock_data "ibm_backup_recovery_connectors_metadata" {
+    defaults = {
+      k8s_connector_info_list = [
+        {
+          k8s_platform_type = "kRoksVpc"
+          helm_chart_oci_ref = [
+            { tag = "7.3.13-mock" }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_backup_recovery_protection_policies" {
+    defaults = {
+      policies = [
+        {
+          id   = "mock-basic-policy-id"
+          name = "Basic"
+        }
+      ]
+    }
+  }
+}
+
+mock_provider "ibm" {
+  alias = "source_cluster"
+  mock_data "ibm_iam_auth_token" {
+    defaults = {
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6IjAwMDAwMDAwIn19.sig"
+    }
+  }
+
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-south-1"
+              subnets = [
+                { id = "0717-mock-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r006-mock-vpc"
+      zones = [
+        { name = "us-south-1", subnet_id = "0717-mock-subnet-1" }
+      ]
+    }
+  }
+
+  mock_data "ibm_is_subnet" {
+    defaults = {
+      id   = "0717-mock-subnet-1"
+      name = "mock-subnet-1"
+      zone = "us-south-1"
+      vpc  = "r006-mock-vpc"
+    }
+  }
+
+  mock_data "ibm_is_security_group" {
+    defaults = {
+      id = "r006-mock-sg"
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path  = "/tmp/mock-kubeconfig.yml"
+      host              = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      admin_certificate = "mock-cert"
+      admin_key         = "mock-key"
+      ca_certificate    = "mock-ca"
+    }
+  }
+}
+
+mock_provider "ibm" {
+  alias = "target_cluster"
+}
+
+mock_provider "kubernetes" {}
+mock_provider "kubernetes" {
+  alias = "target"
+}
+mock_provider "helm" {}
+mock_provider "helm" {
+  alias = "target"
+}
+mock_provider "time" {}
+
+variables {
+  ibmcloud_api_key                 = "mock-api-key" # pragma: allowlist secret
+  source_cluster_id                = "mock-cluster-id"
+  source_cluster_resource_group_id = "mock-resource-group-id"
+  source_brs_connection_name       = "mock-conn"
+  source_connection_env_type       = "kRoksVpc"
+  source_kube_type                 = "openshift"
+  existing_brs_instance_crn        = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  region                           = "us-south"
+}
+
+run "invalid_provider_visibility_fails" {
+  command = plan
+
+  variables {
+    provider_visibility = "internal"
+  }
+
+  expect_failures = [var.provider_visibility]
+}
+
+run "invalid_deployment_mode_fails" {
+  command = plan
+
+  variables {
+    deployment_mode = "invalid_mode"
+  }
+
+  expect_failures = [var.deployment_mode]
+}
+
+run "missing_brs_instance_name_and_region_without_existing_crn_fails" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    brs_instance_name         = null
+    region                    = null
+  }
+
+  expect_failures = [
+    var.brs_instance_name,
+    var.region,
+  ]
+}
+
+run "policy_create_new_without_schedule_and_retention_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "incomplete-policy"
+        create_new_policy = true
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_retention_unit_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-unit-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 5
+          unit     = "Hours"
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_minute_frequency_below_7_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "too-frequent-policy"
+        create_new_policy = true
+        schedule = {
+          unit            = "Minutes"
+          minute_schedule = { frequency = 5 }
+        }
+        retention = {
+          duration = 2
+          unit     = "Days"
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_data_lock_mode_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-worm-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Strict"
+            unit     = "Days"
+            duration = 7
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_blackout_weekday_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-blackout-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        blackout_window = [
+          {
+            day        = "Mon"
+            start_time = { hour = 1, minute = 0 }
+            end_time   = { hour = 2, minute = 0 }
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_run_timeout_backup_type_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-timeout-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        run_timeouts = [
+          {
+            timeout_mins = 60
+            backup_type  = "kInvalidType"
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_mismatched_tiering_cloud_platform_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-tiering-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        primary_backup_target_details = {
+          target_id = 123
+          tier_settings = [
+            {
+              cloud_platform = "AWS"
+              azure_tiering = {
+                tiers = [
+                  { tier_type = "kAzureTierCool", move_after = 30, move_after_unit = "Days" }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "full_recovery_with_multiple_pgs_requires_recovery_pg_name" {
+  command = plan
+
+  variables {
+    deployment_mode                = "full_backup_recovery"
+    recovery_protection_group_name = null
+    protection_groups = [
+      { name = "pg-1", policy_name = "Basic" },
+      { name = "pg-2", policy_name = "Basic" },
+    ]
+  }
+
+  expect_failures = [var.recovery_protection_group_name]
+}
+
+run "cross_cluster_recovery_requires_target_cluster_inputs" {
+  command = plan
+
+  variables {
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  expect_failures = [
+    var.target_cluster_id,
+    var.target_cluster_resource_group_id,
+  ]
+}
+
+run "invalid_recovery_wait_and_poll_bounds_fail" {
+  command = plan
+
+  variables {
+    recovery_wait_timeout_minutes  = 180
+    recovery_poll_interval_seconds = 5
+  }
+
+  expect_failures = [
+    var.recovery_wait_timeout_minutes,
+    var.recovery_poll_interval_seconds,
+  ]
+}
+
+run "invalid_target_kube_type_fails" {
+  command = plan
+
+  variables {
+    target_kube_type = "rancher"
+  }
+
+  expect_failures = [var.target_kube_type]
+}
