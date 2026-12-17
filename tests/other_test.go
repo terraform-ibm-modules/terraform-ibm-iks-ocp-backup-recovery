@@ -2329,3 +2329,182 @@ spec:
 	require.NoError(t, err, "Failed to read /data/version.txt from restored pod: %s", string(restoredData))
 	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected point-in-time restore from snapshot #1 to contain v1-initial-state, not v2-mutated-state")
 }
+
+// TestRunFullyConfigurableKMSEncryptedPVCs provisions a Key Protect root key
+// and server-protect->kms IAM authorization, creates a KMS-encrypted VPC Block
+// CSI StorageClass + stateful workload on ROKS, runs full backup and same-cluster
+// recovery via the DA, and verifies the restored PVC binds using the KMS
+// StorageClass and preserves encrypted volume data (COV-26).
+func TestRunFullyConfigurableKMSEncryptedPVCs(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-kms-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"enable_kms_encryption": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kmsKeyCRN := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kms_key_crn")
+	require.NotEmpty(t, kmsKeyCRN, "Expected non-empty kms_key_crn output when enable_kms_encryption = true")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	scName := fmt.Sprintf("%s-kms-block", prefix)
+	sourceNS := fmt.Sprintf("%s-kms-ns", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	const markerValue = "cov-26-kms-intact"
+
+	kmsManifest := fmt.Sprintf(`apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: %[1]s
+provisioner: vpc.block.csi.ibm.io
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  profile: 5iops-tier
+  encrypted: "true"
+  encryptionKey: "%[2]s"
+  csi.storage.k8s.io/fstype: ext4
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[3]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kms-secret-data
+  namespace: %[3]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: %[1]s
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kms-app
+  namespace: %[3]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kms-app
+  template:
+    metadata:
+      labels:
+        app: kms-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "echo '%[4]s' > /data/secret.txt && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: kms-secret-data
+`, scName, kmsKeyCRN, sourceNS, markerValue)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(kmsManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed KMS-encrypted workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", scName, "--ignore-not-found").Run()  // #nosec G204
+	}()
+
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Source kms-app deployment did not become ready: %s", string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-kms",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-kms-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-kms-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored KMS PVC kms-secret-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
+		}
+		pvcSC, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcSC)) != scName {
+			return fmt.Errorf("expected restored PVC storageClassName %q in %s, got %q (err=%v)", scName, restoredNS, string(pvcSC), err)
+		}
+		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored kms-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
+		}
+		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/kms-app", "--", "cat", "/data/secret.txt").CombinedOutput() // #nosec G204
+		if err != nil || !strings.Contains(string(dataOut), markerValue) {
+			return fmt.Errorf("expected restored KMS marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		}
+		return nil
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}

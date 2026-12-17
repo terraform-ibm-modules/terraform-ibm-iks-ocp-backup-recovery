@@ -789,3 +789,24 @@ run "classic_to_vpc_cross_cluster_storage_class_mapping" {
     error_message = "Expected Classic->VPC recovery_storage_class_mapping to encode ibmc-block-silver -> ibmc-vpc-block-metro-5iops-tier into recovery_trigger."
   }
 }
+
+run "kms_encrypted_storage_class_mapping" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-kms-target-conn"
+    target_cluster_region            = "us-east"
+    recovery_storage_class_mapping = {
+      "kms-block-src" = "kms-block-tgt"
+    }
+  }
+
+  assert {
+    condition     = length(terraform_data.recovery_trigger) == 1 && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "kms-block-src") && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "kms-block-tgt")
+    error_message = "Expected custom KMS StorageClass mapping (kms-block-src -> kms-block-tgt) to be encoded into recovery_trigger."
+  }
+}

@@ -45,3 +45,9 @@ variable "use_iks" {
   description = "When true, provision an IKS VPC cluster instead of a ROKS VPC cluster (used for heterogeneous ROKS<->IKS tests)."
   default     = false
 }
+
+variable "enable_kms_encryption" {
+  type        = bool
+  description = "When true, provision a Key Protect instance, root key, and server-protect->kms IAM authorization policy for KMS-encrypted VPC Block PVC tests (COV-26)."
+  default     = false
+}

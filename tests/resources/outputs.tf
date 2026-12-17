@@ -21,3 +21,8 @@ output "cluster_resource_group_id" {
   value       = module.resource_group.resource_group_id
   description = "Resource group ID of the workload cluster."
 }
+
+output "kms_key_crn" {
+  value       = var.enable_kms_encryption ? ibm_kms_key.pvc_root_key[0].crn : null
+  description = "CRN of the Key Protect root key for KMS-encrypted VPC Block PVC tests (null when enable_kms_encryption is false)."
+}

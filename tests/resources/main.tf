@@ -181,3 +181,29 @@ resource "ibm_container_vpc_worker_pool" "tainted_pool" {
     ignore_changes = [zones]
   }
 }
+
+resource "ibm_resource_instance" "kms" {
+  count             = var.enable_kms_encryption ? 1 : 0
+  name              = "${var.prefix}-kms"
+  service           = "kms"
+  plan              = "tiered-pricing"
+  location          = var.region
+  resource_group_id = module.resource_group.resource_group_id
+  tags              = var.resource_tags
+}
+
+resource "ibm_kms_key" "pvc_root_key" {
+  count        = var.enable_kms_encryption ? 1 : 0
+  instance_id  = ibm_resource_instance.kms[0].guid
+  key_name     = "${var.prefix}-pvc-root-key"
+  standard_key = false
+  force_delete = true
+}
+
+resource "ibm_iam_authorization_policy" "block_storage_kms" {
+  count                       = var.enable_kms_encryption ? 1 : 0
+  source_service_name         = "server-protect"
+  target_service_name         = "kms"
+  target_resource_instance_id = ibm_resource_instance.kms[0].guid
+  roles                       = ["Reader"]
+}
