@@ -1018,3 +1018,42 @@ run "rwx_file_storage_protection_group_and_recovery_mapping" {
     error_message = "Expected RWX File Storage protection group to enable CSI snapshots and map the rwx-shared-ns object."
   }
 }
+
+# 20. Day-2 lifecycle & scale operations: PG pause toggle, namespace add, DSC scale 1->3 (COV-27)
+run "day2_pg_paused_and_second_namespace_added" {
+  command = plan
+
+  variables {
+    enable_auto_protect   = false
+    dsc_replicas          = 3
+    dsc_worker_pool_zones = 3
+    dsc_chart_uri         = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1" # pragma: allowlist secret
+    protection_groups = [
+      {
+        name        = "day2-pg"
+        policy_name = "Basic"
+        is_paused   = true
+        objects = [
+          { id = 6001, name = "day2-ns-a" },
+          { id = 6002, name = "day2-ns-b" }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["day2-pg"].is_paused == true &&
+      length(ibm_backup_recovery_protection_group.protection_group["day2-pg"].kubernetes_params[0].objects) == 2
+    )
+    error_message = "Expected day2-pg to support is_paused = true and 2 protected namespaces."
+  }
+
+  assert {
+    condition = (
+      helm_release.data_source_connector[0].version == "7.3.13-release-20261002-46146703" &&
+      yamldecode(helm_release.data_source_connector[0].values[0]).replicaCount == 3
+    )
+    error_message = "Expected in-place DSC chart upgrade and scaling to 3 replicas."
+  }
+}

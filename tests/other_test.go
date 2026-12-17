@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gruntwork-io/terratest/modules/files"
 	"github.com/gruntwork-io/terratest/modules/random"
 	"github.com/gruntwork-io/terratest/modules/terraform"
 	"github.com/stretchr/testify/assert"
@@ -1976,4 +1977,137 @@ spec:
 	}
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
+
+// TestRunDay2LifecycleAndScaleOperations runs a 3-step sequential Terratest
+// against the same DA Terraform state to verify Day-2 operations without
+// destructive replacements (COV-27):
+//
+//  1. Baseline: dsc_replicas=1, pinned older chart URI, PG with [day2-a], is_paused=false.
+//  2. Day-2 mutate: in-place DSC chart upgrade (assert DSC PVC UID preserved),
+//     scale dsc_replicas 1->3, pause PG (is_paused=true), add namespace [day2-b]
+//     (assert PG ID unchanged — no force-replacement).
+//  3. Day-2 unpause & shrink: is_paused=false, remove [day2-b] back to [day2-a]
+//     (assert PG ID still unchanged).
+func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
+	t.Parallel()
+
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+
+	prefix := fmt.Sprintf("ocp-d2-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
+		"multi_zone": true,
+	})
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	nsA := fmt.Sprintf("%s-day2-a", prefix)
+	nsB := fmt.Sprintf("%s-day2-b", prefix)
+	for _, ns := range []string{nsA, nsB} {
+		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", ns).CombinedOutput() // #nosec G204
+		require.NoError(t, err, "Failed to create namespace %s: %s", ns, string(out))
+		nsCopy := ns
+		defer func() {
+			_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found").Run() // #nosec G204
+		}()
+	}
+
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+
+	policyName := fmt.Sprintf("%s-day2-policy", prefix)
+	pgName := fmt.Sprintf("%s-day2-pg", prefix)
+	const (
+		chartOld = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20260917-27d89876@sha256:f1258dbbd953b7bc4a434aab7406e5d6430e66dea23c2f5356de537b5dd5f56e1" // pragma: allowlist secret
+		chartNew = "oci://icr.io/brs-charts/brs-ds-connector-chart:7.3.13-release-20261002-46146703@sha256:7add3258775c29182333794222ffac4b0d77f6bd176c3e4c042f53f6332cfae1"  // pragma: allowlist secret
+	)
+
+	buildVars := func(chartURI string, replicas int, zones int, isPaused bool, namespaces []string) map[string]interface{} {
+		objs := make([]map[string]interface{}, 0, len(namespaces))
+		for _, ns := range namespaces {
+			objs = append(objs, map[string]interface{}{"name": ns})
+		}
+		return map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-d2-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"enable_auto_protect":                 false,
+			"dsc_chart_uri":                       chartURI,
+			"dsc_replicas":                        replicas,
+			"dsc_worker_pool_zones":               zones,
+			"policies": []map[string]interface{}{
+				{
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
+			"protection_groups": []map[string]interface{}{
+				{
+					"name":             pgName,
+					"policy_name":      policyName,
+					"is_paused":        isPaused,
+					"delete_snapshots": true,
+					"objects":          objs,
+				},
+			},
+		}
+	}
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars:         buildVars(chartOld, 1, 1, false, []string{nsA}),
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+
+	// Step 1: Baseline apply (dsc_replicas=1, older chart, [nsA], is_paused=false)
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep1 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	pgID1 := pgIDsStep1[pgName]
+	require.NotEmpty(t, pgID1, "Expected protection_group_ids[%s] after Step 1", pgName)
+
+	pvcUIDBytes1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read DSC PVC UID after Step 1: %s", string(pvcUIDBytes1))
+	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
+	require.NotEmpty(t, pvcUID1, "Expected non-empty DSC PVC UID after Step 1")
+
+	// Step 2: In-place DSC chart upgrade + scale 1->3 + pause PG + add nsB
+	tfOpts.Vars = buildVars(chartNew, 3, 3, true, []string{nsA, nsB})
+	terraform.ApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep2 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	assert.Equal(t, pgID1, pgIDsStep2[pgName], "Expected PG ID to remain unchanged (in-place update) after pausing and adding namespace")
+
+	pvcUIDBytes2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read DSC PVC UID after Step 2: %s", string(pvcUIDBytes2))
+	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected DSC PVC UID to survive in-place Helm upgrade without PVC loss")
+
+	// Step 3: Unpause PG + remove nsB back to [nsA]
+	tfOpts.Vars = buildVars(chartNew, 3, 3, false, []string{nsA})
+	terraform.ApplyContext(t, context.Background(), tfOpts)
+
+	pgIDsStep3 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	assert.Equal(t, pgID1, pgIDsStep3[pgName], "Expected PG ID to remain unchanged after unpausing and removing namespace")
 }
