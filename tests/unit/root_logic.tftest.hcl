@@ -916,3 +916,70 @@ run "dsc_immutable_values_and_guard_resources" {
     error_message = "Expected dsc_immutable_values to freeze storage_class, dsc_name, and namespace."
   }
 }
+
+# 18. OpenShift-native selected_resources (Routes, ImageStreams, SCCs, CRDs) (COV-23)
+run "ocp_native_selected_resources_mapping" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "ocp-native-pg"
+        policy_name = "Basic"
+        include_params = {
+          label_combination_method = "OR"
+          selected_resources = [
+            {
+              api_group         = "route.openshift.io"
+              version           = "v1"
+              kind              = "Route"
+              name              = "routes"
+              is_cluster_scoped = false
+            },
+            {
+              api_group         = "image.openshift.io"
+              version           = "v1"
+              kind              = "ImageStream"
+              name              = "imagestreams"
+              is_cluster_scoped = false
+            },
+            {
+              api_group         = "security.openshift.io"
+              version           = "v1"
+              kind              = "SecurityContextConstraints"
+              name              = "securitycontextconstraints"
+              is_cluster_scoped = true
+            },
+            {
+              api_group         = "apiextensions.k8s.io"
+              version           = "v1"
+              kind              = "CustomResourceDefinition"
+              name              = "customresourcedefinitions"
+              is_cluster_scoped = true
+            }
+          ]
+        }
+        objects = [
+          { name = "ocp-native-ns" }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources) == 4
+    error_message = "Expected all 4 OpenShift-native selected_resources entries to be mapped."
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[0].api_group == "route.openshift.io" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[1].api_group == "image.openshift.io" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[2].kind == "SecurityContextConstraints" &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[2].is_cluster_scoped == true &&
+      ibm_backup_recovery_protection_group.protection_group["ocp-native-pg"].kubernetes_params[0].include_params[0].selected_resources[3].kind == "CustomResourceDefinition"
+    )
+    error_message = "Expected Route, ImageStream, SecurityContextConstraints, and CustomResourceDefinition selected_resources to map accurately."
+  }
+}

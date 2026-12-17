@@ -1483,3 +1483,308 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableOCPNativeWorkloads deploys OpenShift-native resources
+// (Route, ImageStream, custom SecurityContextConstraints + RoleBinding, and a
+// custom CRD + Widget CR) onto a ROKS cluster, runs full backup and same-cluster
+// recovery via the DA, and verifies all restored resources and Pod readiness
+// inside the restored namespace via kubectl (COV-23).
+func TestRunFullyConfigurableOCPNativeWorkloads(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-nat-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	sourceNS := fmt.Sprintf("%s-ocp-native", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	sccName := fmt.Sprintf("%s-restricted-scc", prefix)
+	const crdName = "widgets.test.brs.ibm.com"
+
+	// 1. Seed cluster-scoped CRD + custom SCC first so the namespaced Widget CR
+	//    and RoleBinding can reference them immediately.
+	clusterScopedManifest := fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: %s
+spec:
+  group: test.brs.ibm.com
+  names:
+    kind: Widget
+    listKind: WidgetList
+    plural: widgets
+    singular: widget
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                payload:
+                  type: string
+---
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: %s
+allowHostDirVolumePlugin: false
+allowHostIPC: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostPorts: false
+allowPrivilegeEscalation: false
+allowPrivilegedContainer: false
+fsGroup:
+  type: MustRunAs
+readOnlyRootFilesystem: true
+requiredDropCapabilities:
+  - ALL
+runAsUser:
+  type: MustRunAsRange
+seLinuxContext:
+  type: MustRunAs
+volumes:
+  - configMap
+  - emptyDir
+  - projected
+  - secret
+`, crdName, sccName)
+
+	applyClusterCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyClusterCmd.Stdin = strings.NewReader(clusterScopedManifest)
+	out, err := applyClusterCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to apply cluster-scoped CRD/SCC: %s", string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "scc", sccName, "--ignore-not-found").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "crd", crdName, "--ignore-not-found").Run()          // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	// Wait for the CRD to be established before creating the Widget CR.
+	waitCRDCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "wait", "--for=condition=Established", fmt.Sprintf("crd/%s", crdName), "--timeout=60s") // #nosec G204
+	out, err = waitCRDCmd.CombinedOutput()
+	require.NoError(t, err, "CRD %s did not become Established: %s", crdName, string(out))
+
+	// 2. Seed namespaced OpenShift-native workload (ServiceAccount + SCC Role/RoleBinding,
+	//    Deployment, Service, auto-host edge TLS Route, ImageStream, and Widget CR).
+	namespacedManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ocp-web-sa
+  namespace: %[1]s
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: use-custom-scc
+  namespace: %[1]s
+rules:
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    resourceNames: ["%[2]s"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: use-custom-scc
+  namespace: %[1]s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: use-custom-scc
+subjects:
+  - kind: ServiceAccount
+    name: ocp-web-sa
+    namespace: %[1]s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ocp-web
+  template:
+    metadata:
+      labels:
+        app: ocp-web
+    spec:
+      serviceAccountName: ocp-web-sa
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  selector:
+    app: ocp-web
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ocp-web
+  namespace: %[1]s
+spec:
+  to:
+    kind: Service
+    name: ocp-web
+  port:
+    targetPort: 8080
+  tls:
+    termination: edge
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: ocp-web-is
+  namespace: %[1]s
+spec:
+  tags:
+    - name: latest
+      from:
+        kind: DockerImage
+        name: registry.access.redhat.com/ubi9/ubi-minimal:latest
+---
+apiVersion: test.brs.ibm.com/v1alpha1
+kind: Widget
+metadata:
+  name: sample-widget
+  namespace: %[1]s
+spec:
+  payload: cov-23-preserved
+`, sourceNS, sccName)
+
+	applyNSCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyNSCmd.Stdin = strings.NewReader(namespacedManifest)
+	out, err = applyNSCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed OpenShift-native workload in %s: %s", sourceNS, string(out))
+
+	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/ocp-web", "--timeout=300s") // #nosec G204
+	out, err = rolloutCmd.CombinedOutput()
+	require.NoError(t, err, "Source ocp-web deployment did not become ready: %s", string(out))
+
+	srcHostBytes, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read source Route host: %s", string(srcHostBytes))
+	sourceRouteHost := strings.TrimSpace(string(srcHostBytes))
+	require.NotEmpty(t, sourceRouteHost, "Expected source OpenShift Route to have an admitted ingress host")
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-ocpnat",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-ocpnat-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":             fmt.Sprintf("%s-ocpnat-pg", prefix),
+					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	// Verify restored OpenShift-native resources before Schematics destroys the stack.
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		// 1. Restored Pod reaches Ready (proves velero-plugin-for-openshift remapped SCC UID ranges).
+		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored ocp-web pod did not become Ready in %s: %w (%s)", restoredNS, err, string(out))
+		}
+		// 2. Restored Route is admitted with a distinct host (no HostAlreadyClaimed collision).
+		hostOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed to get restored Route in %s: %w (%s)", restoredNS, err, string(hostOut))
+		}
+		restoredHost := strings.TrimSpace(string(hostOut))
+		if restoredHost == "" || restoredHost == sourceRouteHost {
+			return fmt.Errorf("expected restored Route host in %s to be non-empty and distinct from %q, got %q", restoredNS, sourceRouteHost, restoredHost)
+		}
+		// 3. Restored ImageStream preserves the 'latest' tag.
+		isOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(isOut)) != "latest" {
+			return fmt.Errorf("expected restored ImageStream tag 'latest' in %s, got %q (err=%v)", restoredNS, string(isOut), err)
+		}
+		// 4. Restored RoleBinding referencing custom SCC exists.
+		if rbOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("expected restored RoleBinding use-custom-scc in %s: %w (%s)", restoredNS, err, string(rbOut))
+		}
+		// 5. Restored custom Widget CR preserves its spec.payload.
+		crOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "widget", "sample-widget", "-o", "jsonpath={.spec.payload}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(crOut)) != "cov-23-preserved" {
+			return fmt.Errorf("expected restored Widget CR payload 'cov-23-preserved' in %s, got %q (err=%v)", restoredNS, string(crOut), err)
+		}
+		return nil
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
