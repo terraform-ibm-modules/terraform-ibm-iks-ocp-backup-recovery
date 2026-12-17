@@ -1057,3 +1057,44 @@ run "day2_pg_paused_and_second_namespace_added" {
     error_message = "Expected in-place DSC chart upgrade and scaling to 3 replicas."
   }
 }
+
+# 21. Multi-snapshot point-in-time explicit snapshot #1 selection (COV-28)
+run "point_in_time_explicit_snapshot_selection" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "pit-pg"
+        policy_name = "Basic"
+        objects     = [{ id = 7001, name = "pit-ns" }]
+      }
+    ]
+    recoveries = [
+      {
+        name                 = "pit-restore-v1"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects = [
+            {
+              snapshot_id         = "snap-pit-v1-001"
+              point_in_time_usecs = 1765800000000000
+            }
+          ]
+        }
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].recovery_action == "RecoverNamespaces" &&
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].objects[0].snapshot_id == "snap-pit-v1-001" &&
+      ibm_backup_recovery.recover_snapshot["pit-restore-v1"].kubernetes_params[0].objects[0].point_in_time_usecs == 1765800000000000
+    )
+    error_message = "Expected point-in-time recovery to bind explicitly to snapshot #1 (snap-pit-v1-001) with RecoverNamespaces."
+  }
+}

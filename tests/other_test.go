@@ -3,6 +3,7 @@ package test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -2110,4 +2111,221 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 
 	pgIDsStep3 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	assert.Equal(t, pgID1, pgIDsStep3[pgName], "Expected PG ID to remain unchanged after unpausing and removing namespace")
+}
+
+// TestRunMultiSnapshotPointInTimeRecovery runs 2 sequential backups on a
+// stateful ROKS workload (mutating data between backup #1 and backup #2),
+// verifies incremental backup #2 produces a distinct snapshot, restores
+// specifically from snapshot #1 into prefix "pit-v1-", and asserts that the
+// restored volume contains the original v1 data (point-in-time fidelity) (COV-28).
+func TestRunMultiSnapshotPointInTimeRecovery(t *testing.T) {
+	t.Parallel()
+
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+
+	prefix := fmt.Sprintf("ocp-pit-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	sourceNS := fmt.Sprintf("%s-pit-ns", prefix)
+	restoredNS := fmt.Sprintf("pit-v1-%s", sourceNS)
+	const (
+		v1Marker = "v1-initial-state"
+		v2Marker = "v2-mutated-state"
+	)
+
+	pitManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pit-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pit-app
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pit-app
+  template:
+    metadata:
+      labels:
+        app: pit-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "if [ ! -f /data/version.txt ]; then echo '%[2]s' > /data/version.txt; fi && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pit-data
+`, sourceNS, v1Marker)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(pitManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed point-in-time workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Source pit-app deployment did not become ready: %s", string(out))
+
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+	scriptsDir := filepath.Join(tempRepoDir, "scripts")
+
+	policyName := fmt.Sprintf("%s-pit-policy", prefix)
+	pgName := fmt.Sprintf("%s-pit-pg", prefix)
+
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars: map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-pit-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"dsc_replicas":                        1,
+			"enable_auto_protect":                 false,
+			"deployment_mode":                     "backup_only",
+			"policies": []map[string]interface{}{
+				{
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
+			"protection_groups": []map[string]interface{}{
+				{
+					"name":             pgName,
+					"policy_name":      policyName,
+					"delete_snapshots": true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			},
+		},
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	brsGUID := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_guid")
+	brsTenant := terraform.OutputContext(t, context.Background(), tfOpts, "brs_tenant_id")
+	brsCRN := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_crn")
+	pgIDs := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
+	pgID := pgIDs[pgName]
+	require.NotEmpty(t, pgID, "Expected protection_group_ids[%s]", pgName)
+
+	// Extract BRS region from CRN (crn:v1:bluemix:public:backup-recovery:<region>:...).
+	crnParts := strings.Split(brsCRN, ":")
+	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
+	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
+
+	runBackupAndGetSnapshot := func() string {
+		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID) // #nosec G204
+		trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                          // pragma: allowlist secret
+		trigOut, trigErr := trigCmd.CombinedOutput()
+		require.NoError(t, trigErr, "trigger_backup_run.sh failed: %s", string(trigOut))
+
+		waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID, "45", "30") // #nosec G204
+		waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                       // pragma: allowlist secret
+		waitOut, waitErr := waitCmd.Output()
+		require.NoError(t, waitErr, "wait_for_backup_run.sh failed: %s", string(waitOut))
+
+		var res struct {
+			SnapshotID string `json:"snapshot_id"`
+		}
+		require.NoError(t, json.Unmarshal(waitOut, &res), "Failed to parse wait_for_backup_run.sh JSON: %s", string(waitOut))
+		require.NotEmpty(t, res.SnapshotID, "Expected non-empty snapshot_id")
+		return res.SnapshotID
+	}
+
+	// Backup #1 (captures v1-initial-state)
+	snapshotID1 := runBackupAndGetSnapshot()
+
+	// Mutate data on the live PVC to v2-mutated-state
+	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/version.txt", v2Marker)).CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to mutate data before incremental backup #2: %s", string(mutOut))
+
+	// Backup #2 (incremental backup capturing v2-mutated-state)
+	snapshotID2 := runBackupAndGetSnapshot()
+	require.NotEqual(t, snapshotID1, snapshotID2, "Expected incremental backup #2 to produce a distinct snapshot ID")
+
+	// Trigger point-in-time recovery specifically from Snapshot #1
+	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, pgID, snapshotID1, fmt.Sprintf("pit-v1-%s", prefix), "pit-v1-", "") // #nosec G204
+	recCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                                                      // pragma: allowlist secret
+	recOut, err := recCmd.Output()
+	require.NoError(t, err, "trigger_recovery.sh for snapshot #1 failed: %s", string(recOut))
+	lines := strings.Split(strings.TrimSpace(string(recOut)), "\n")
+	recoveryID := strings.TrimSpace(lines[len(lines)-1])
+	require.NotEmpty(t, recoveryID, "Expected non-empty recovery_id from trigger_recovery.sh")
+
+	waitRecCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_recovery_completion.sh"), brsURL, brsTenant, "public", brsGUID, recoveryID, "30", "30") // #nosec G204
+	waitRecCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                      // pragma: allowlist secret
+	waitRecOut, err := waitRecCmd.CombinedOutput()
+	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
+
+	// Verify restored pod in pit-v1-<sourceNS> contains v1-initial-state (NOT v2-mutated-state)
+	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Restored pit-app deployment did not become ready in %s: %s", restoredNS, string(out))
+
+	restoredData, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/pit-app", "--", "cat", "/data/version.txt").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read /data/version.txt from restored pod: %s", string(restoredData))
+	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected point-in-time restore from snapshot #1 to contain v1-initial-state, not v2-mutated-state")
 }
