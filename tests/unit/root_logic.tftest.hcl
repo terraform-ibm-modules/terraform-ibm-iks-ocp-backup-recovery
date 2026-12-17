@@ -983,3 +983,38 @@ run "ocp_native_selected_resources_mapping" {
     error_message = "Expected Route, ImageStream, SecurityContextConstraints, and CustomResourceDefinition selected_resources to map accurately."
   }
 }
+
+# 19. RWX File Storage (VPC File CSI / CephFS) PG and recovery mapping (COV-25)
+run "rwx_file_storage_protection_group_and_recovery_mapping" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                  = "rwx-file-pg"
+        policy_name           = "Basic"
+        leverage_csi_snapshot = true
+        objects = [
+          {
+            id              = 5000
+            name            = "rwx-shared-ns"
+            backup_only_pvc = false
+            include_pvcs = [
+              { id = 5001, name = "rwx-shared-data" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].leverage_csi_snapshot == true &&
+      length(ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].objects) == 1 &&
+      ibm_backup_recovery_protection_group.protection_group["rwx-file-pg"].kubernetes_params[0].objects[0].backup_only_pvc == false
+    )
+    error_message = "Expected RWX File Storage protection group to enable CSI snapshots and map the rwx-shared-ns object."
+  }
+}

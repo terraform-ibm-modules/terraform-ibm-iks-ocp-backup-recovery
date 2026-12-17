@@ -1788,3 +1788,192 @@ spec:
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
+
+// TestRunFullyConfigurableRWXFileStorage deploys a 2-replica workload sharing a
+// ReadWriteMany (RWX) PVC backed by VPC File CSI (ibmc-vpc-file-*) or ODF/CephFS
+// (ocs-storagecluster-cephfs), runs full backup and same-cluster recovery via
+// the DA, and verifies the restored PVC binds as ReadWriteMany and preserves
+// the shared marker file across replicas (COV-25).
+func TestRunFullyConfigurableRWXFileStorage(t *testing.T) {
+	t.Parallel()
+
+	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	prefix := fmt.Sprintf("ocp-rwx-%s", strings.ToLower(random.UniqueID()))
+	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
+	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+
+	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	kubeconfig := fetchClusterKubeconfig(t, clusterID)
+
+	// Detect an available RWX storage class (VPC File CSI or ODF/CephFS).
+	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to list storage classes: %s", string(scOut))
+	installedSCs := map[string]bool{}
+	for _, sc := range strings.Fields(string(scOut)) {
+		installedSCs[sc] = true
+	}
+	var rwxStorageClass string
+	for _, candidate := range []string{
+		"ibmc-vpc-file-dp2",
+		"ibmc-vpc-file-500-iops",
+		"ibmc-vpc-file-1000-iops",
+		"ibmc-vpc-file-min-iops",
+		"ocs-storagecluster-cephfs",
+	} {
+		if installedSCs[candidate] {
+			rwxStorageClass = candidate
+			break
+		}
+	}
+	if rwxStorageClass == "" {
+		t.Skipf("Skipping RWX File Storage test: no VPC File CSI or CephFS RWX storage class found (installed: %s)", string(scOut))
+	}
+	t.Logf("Using RWX storage class: %s", rwxStorageClass)
+
+	sourceNS := fmt.Sprintf("%s-rwx-ns", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+	const markerValue = "cov-25-rwx-data-intact"
+
+	rwxManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rwx-shared-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: %[2]s
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rwx-writer
+  namespace: %[1]s
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rwx-writer
+  template:
+    metadata:
+      labels:
+        app: rwx-writer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: writer
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command:
+            - /bin/sh
+            - -c
+            - "echo '%[3]s' > /shared/cov-25-rwx.txt && sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: shared-vol
+              mountPath: /shared
+      volumes:
+        - name: shared-vol
+          persistentVolumeClaim:
+            claimName: rwx-shared-data
+`, sourceNS, rwxStorageClass, markerValue)
+
+	applyCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+	applyCmd.Stdin = strings.NewReader(rwxManifest)
+	out, err := applyCmd.CombinedOutput()
+	require.NoError(t, err, "Failed to seed RWX File Storage workload in %s: %s", sourceNS, string(out))
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found").Run()   // #nosec G204
+	}()
+
+	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s") // #nosec G204
+	out, err = rolloutCmd.CombinedOutput()
+	require.NoError(t, err, "Source 2-replica rwx-writer deployment did not become ready: %s", string(out))
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                "fc-rwx",
+		TarIncludePatterns:    tarIncludePatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+
+	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
+	for i, v := range vars {
+		switch v.Name {
+		case "source_brs_connection_name":
+			vars[i].Value = fmt.Sprintf("%s-rwx-conn", prefix)
+		case "protection_groups":
+			vars[i].Value = []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-rwx-pg", prefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{"name": sourceNS},
+					},
+				},
+			}
+		}
+	}
+	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
+	)
+	options.TerraformVars = vars
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: []string{
+			"module.source_cluster_prep.helm_release.data_source_connector[0]",
+			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
+			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+		},
+	}
+
+	options.PostApplyHook = func(_ *testschematic.TestSchematicOptions) error {
+		// 1. Verify restored PVC is Bound with ReadWriteMany access mode.
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored RWX PVC rwx-shared-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
+		}
+		accessMode, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(accessMode)) != "ReadWriteMany" {
+			return fmt.Errorf("expected restored PVC accessMode ReadWriteMany in %s, got %q (err=%v)", restoredNS, string(accessMode), err)
+		}
+		// 2. Wait for restored 2-replica Deployment to become Ready.
+		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("restored rwx-writer deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
+		}
+		// 3. Verify shared RWX data file survived backup & restore intact.
+		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/rwx-writer", "--", "cat", "/shared/cov-25-rwx.txt").CombinedOutput() // #nosec G204
+		if err != nil || !strings.Contains(string(dataOut), markerValue) {
+			return fmt.Errorf("expected restored RWX marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		}
+		return nil
+	}
+
+	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
+}
