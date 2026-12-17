@@ -1,0 +1,51 @@
+name: E2E Other Tests (On-Demand)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_regex:
+        description: "Go test -run regex (e.g. ^TestRunFullyConfigurableSameClusterRecovery$)"
+        required: true
+        type: string
+        default: "^TestRunFullyConfigurableSameClusterRecovery$"
+      timeout_minutes:
+        description: "Go test timeout in minutes"
+        required: false
+        type: string
+        default: "240"
+      do_not_destroy_on_failure:
+        description: "Keep provisioned resources if the test fails (for debugging)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  run-e2e-other-test:
+    name: Run E2E Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    container:
+      image: icr.io/goldeneye_images/goldeneye-ci-image:stable
+    env:
+      TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
+      IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+      IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+      DO_NOT_DESTROY_ON_FAILURE: ${{ inputs.do_not_destroy_on_failure }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to IBM Cloud CLI
+        run: |
+          ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
+
+      - name: Run selected Go E2E test(s)
+        working-directory: tests
+        env:
+          TEST_REGEX: ${{ inputs.test_regex }}
+          TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
+        run: |
+          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS}m" .
