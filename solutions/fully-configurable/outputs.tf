@@ -92,3 +92,8 @@ output "brs_vpe_ips" {
   description = "Map of VPE gateway name to reserved IP addresses. Populated only when create_source_cluster_brs_vpe_gateway = true; empty map otherwise. Note: VPE is created via fire-and-forget script and IPs are not tracked in Terraform state."
   value       = local.brs_vpe_active ? { (local.brs_vpe_name_resolved) = [] } : {}
 }
+
+output "kubernetes_component_upgrade_message" {
+  description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
+  value       = module.protect_cluster.kubernetes_component_upgrade_message
+}

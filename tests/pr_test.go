@@ -3,12 +3,15 @@ package test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gruntwork-io/terratest/modules/files"
 	"github.com/gruntwork-io/terratest/modules/logger"
@@ -33,9 +36,11 @@ var excludeDirs = []string{".terraform", ".docs", ".github", ".git", ".idea", "c
 
 var includeFiletypes = []string{".tf", ".yaml", ".py", ".tpl", ".md", ".sh"}
 
-// Current supported regions — keep this list >= number of parallel tests (8)
+// Current supported regions — keep this list >= number of parallel tests (9)
 // to minimise same-region collisions, which slow down IKS cluster provisioning
 // and can push total wall-clock time over the GitHub Actions job limit.
+// Note: ca-mon is excluded because eu-de Schematics runners consistently time
+// out reaching ca-mon.private.iaas.cloud.ibm.com:443.
 var validRegions = []string{
 	"eu-de",
 	"br-sao",
@@ -45,7 +50,6 @@ var validRegions = []string{
 	"eu-gb",
 	"ca-tor",
 	"au-syd",
-	"ca-mon",
 	"jp-tok",
 	"eu-es",
 }
@@ -124,10 +128,20 @@ func setupTerraform(t *testing.T, prefix, realTerraformDir string, extraVars ...
 		// This is the same as setting the -upgrade=true flag with terraform.
 		Upgrade: true,
 	})
+	// Retry transient ROKS OAuth / cluster config endpoint timeouts that can occur
+	// immediately after ibm_container_vpc_cluster finishes provisioning.
+	existingTerraformOptions.RetryableTerraformErrors[".*Error downloading the cluster config.*i/o timeout.*"] = "Transient ROKS OAuth endpoint timeout after cluster creation"
+	existingTerraformOptions.MaxRetries = 3
+	existingTerraformOptions.TimeBetweenRetries = 30 * time.Second
 
 	terraform.InitContext(t, context.Background(), existingTerraformOptions)
 	terraform.WorkspaceSelectOrNewContext(t, context.Background(), existingTerraformOptions, prefix)
 	_, err = terraform.InitAndApplyContextE(t, context.Background(), existingTerraformOptions)
+	if err != nil {
+		// Clean up any partially provisioned cluster/VPC/COS before aborting,
+		// since callers register defer cleanupTerraform only after setupTerraform returns.
+		cleanupTerraform(t, existingTerraformOptions, prefix)
+	}
 	require.NoError(t, err, "Init and Apply of temp existing resource failed")
 
 	return existingTerraformOptions
@@ -480,10 +494,76 @@ func TestRunOCPPrivateExample(t *testing.T) {
 	assert.NotNil(t, output, "Expected some output")
 }
 
+// verifyVPEDNSFromDSCPod asserts that the BRS private hostname resolves to one
+// of the VPE Gateway reserved IPs from inside the DSC pod (dsc-0), confirming
+// that DSC->BRS traffic routes over the IBM private backbone.
+func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOutputKey string) error {
+	brsPrivateHost := terraform.OutputContext(t, context.Background(), opts.TerraformOptions, "brs_private_hostname")
+	if brsPrivateHost == "" {
+		return fmt.Errorf("brs_private_hostname output is empty")
+	}
+
+	vpeIPsJSON := terraform.OutputJSONContext(t, context.Background(), opts.TerraformOptions, vpeIPsOutputKey)
+	var vpeIPsMap map[string][]string
+	if err := json.Unmarshal([]byte(vpeIPsJSON), &vpeIPsMap); err != nil {
+		return fmt.Errorf("failed to parse %s output JSON: %w", vpeIPsOutputKey, err)
+	}
+
+	expectedIPs := map[string]bool{}
+	for _, ips := range vpeIPsMap {
+		for _, ip := range ips {
+			if ip != "" {
+				expectedIPs[ip] = true
+			}
+		}
+	}
+	if len(expectedIPs) == 0 {
+		return fmt.Errorf("expected at least one reserved IP in %s output, got: %s", vpeIPsOutputKey, vpeIPsJSON)
+	}
+
+	// Locate the admin kubeconfig written by data.ibm_container_cluster_config.
+	kubeconfigs, err := filepath.Glob(filepath.Join(opts.TerraformOptions.TerraformDir, "kubeconfig", "*", "config.yml"))
+	if err != nil || len(kubeconfigs) == 0 {
+		t.Logf("Skipping in-pod VPE DNS exec check: no kubeconfig found under %s/kubeconfig", opts.TerraformOptions.TerraformDir)
+		return nil
+	}
+	kubeconfigPath := kubeconfigs[0]
+
+	// Retry up to 60s to allow VPC private DNS propagation after VPEG creation.
+	var lastOut string
+	for attempt := 1; attempt <= 6; attempt++ {
+		cmd := exec.CommandContext(
+			context.Background(),
+			"kubectl", "--kubeconfig", kubeconfigPath,
+			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
+			"getent", "hosts", brsPrivateHost,
+		) // #nosec G204 -- arguments are test-controlled Terraform outputs and static constants
+		outBytes, execErr := cmd.CombinedOutput()
+		lastOut = strings.TrimSpace(string(outBytes))
+		if execErr == nil {
+			for _, line := range strings.Split(lastOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 && expectedIPs[fields[0]] {
+					t.Logf("Verified VPE DNS routing: %s resolved to VPEG IP %s", brsPrivateHost, fields[0])
+					return nil
+				}
+			}
+		}
+		t.Logf("Attempt %d/6: waiting for %s to resolve to VPEG IP (got: %q)", attempt, brsPrivateHost, lastOut)
+		time.Sleep(10 * time.Second)
+	}
+
+	return fmt.Errorf("expected %s to resolve to one of %v from dsc-0, last getent output: %q", brsPrivateHost, expectedIPs, lastOut)
+}
+
 func TestRunVPEExample(t *testing.T) {
 	t.Parallel()
 
 	options := setupOptions(t, "brs-vpe", vpeExampleDir, []string{})
+
+	options.PostApplyHook = func(o *testhelper.TestOptions) error {
+		return verifyVPEDNSFromDSCPod(t, o, "brs_vpe_ips")
+	}
 
 	// parallelism=1 on destroy prevents VPC removal from racing worker-node cleanup.
 	options.PreDestroyHook = func(o *testhelper.TestOptions) error {

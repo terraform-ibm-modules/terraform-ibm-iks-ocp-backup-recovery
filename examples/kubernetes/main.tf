@@ -286,7 +286,7 @@ module "backup_recover_protect_iks" {
   use_private_cluster_endpoint = var.private_only
   kube_type                    = "kubernetes"
   ibmcloud_api_key             = var.ibmcloud_api_key
-  enable_auto_protect          = false
+  enable_auto_protect          = true
   # Disable automatic tag addition to prevent drift with the iks_base module
   add_cluster_tags = false
 
@@ -315,23 +315,24 @@ module "backup_recover_protect_iks" {
       # ========================================
       # Basic Configuration
       # ========================================
-      name        = "${var.prefix}-protection-group"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      description = "Comprehensive protection group demonstrating advanced features"
+      description = "Comprehensive protection group demonstrating label filtering and Asia/Kolkata timezone"
 
       # ========================================
       # Priority & QoS
       # ========================================
-      priority   = "kHigh"      # kLow, kMedium, kHigh
-      qos_policy = "kBackupSSD" # kBackupHDD, kBackupSSD, kBackupAll
+      priority         = "kHigh"      # kLow, kMedium, kHigh
+      qos_policy       = "kBackupSSD" # kBackupHDD, kBackupSSD, kBackupAll
+      delete_snapshots = true
 
       # ========================================
       # Scheduling & Timing
       # ========================================
       start_time = {
-        hour      = 2                  # 2 AM
-        minute    = 30                 # 2:30 AM
-        time_zone = "America/New_York" # EST timezone
+        hour      = 2              # 2 AM India Standard Time
+        minute    = 30             # 2:30 AM India Standard Time
+        time_zone = "Asia/Kolkata" # India Standard Time
       }
 
       # ========================================
@@ -354,7 +355,7 @@ module "backup_recover_protect_iks" {
       # ========================================
       objects = [
         {
-          name = kubernetes_namespace_v1.workload_ns.metadata[0].name
+          name = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
 
           # Backup configuration
           backup_only_pvc             = false # Backup entire namespace, not just PVCs
@@ -442,8 +443,84 @@ module "backup_recover_protect_iks" {
           sla_minutes     = 120 # 2 hours for full backups
         }
       ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
+
+  depends_on = [kubernetes_deployment_v1.test_workloads]
   # recoveries = [{
   #   name                 = "restore-production-namespace"
   #   snapshot_environment = "kKubernetes"

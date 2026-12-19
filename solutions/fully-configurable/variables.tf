@@ -143,10 +143,15 @@ variable "deployment_mode" {
 # Backup Related
 ##############################################################
 variable "auto_protect_policy_name" {
-  description = "Name of the existing protection policy to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
+  description = "Name of the protection policy (must match an entry in `policies`) to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
   type        = string
   default     = "Basic"
   nullable    = false
+
+  validation {
+    condition     = !var.enable_auto_protect || contains([for p in var.policies : p.name], var.auto_protect_policy_name)
+    error_message = "When `enable_auto_protect` is true, `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = \"Basic\", create_new_policy = false }`)."
+  }
 }
 
 variable "dsc_chart_uri" {
@@ -260,9 +265,16 @@ variable "protection_groups" {
     # Object IDs to exclude
     exclude_object_ids = optional(list(number))
 
-    # Label-based namespace selection (2D array of label IDs)
-    label_ids         = optional(list(number))
-    exclude_label_ids = optional(list(number))
+    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    source_id           = optional(number)
+    label_ids           = optional(list(list(number)))
+    exclude_label_ids   = optional(list(list(number)))
+    label_names         = optional(list(list(string)))
+    exclude_label_names = optional(list(list(string)))
+
+    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm >= 2.12.0)
+    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection
+    cluster_scoped_resource_inclusion_policy = optional(string)
 
     # Global label-based inclusion filter
     include_params = optional(object({
@@ -347,6 +359,15 @@ variable "protection_groups" {
   }))
   default  = null
   nullable = true
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      pg.cluster_scoped_resource_inclusion_policy == null ||
+      contains(["kIncludeAll", "kExcludeAll", "kDependentOnly", "kGranularSelection"], pg.cluster_scoped_resource_inclusion_policy)
+    ])
+    error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
+  }
 }
 
 
@@ -496,7 +517,30 @@ variable "registration_images" {
     init_container              = optional(string)
   })
   default     = null
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider v2.12.0 and is therefore not configurable here."
+}
+
+variable "upgrade_mode" {
+  type        = string
+  default     = null
+  description = "Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null."
+
+  validation {
+    condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
+    error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
+  }
+
+  validation {
+    condition     = var.upgrade_mode == null || var.upgrade_mode == "kManual" || var.registration_images == null
+    error_message = "`registration_images` must be null when `upgrade_mode` is 'kAlwaysAsk' or 'kAlwaysAllow'."
+  }
+}
+
+variable "approve_kubernetes_component_upgrade" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`. Note: this is a one-shot action resource in Terraform state; to approve subsequent upgrades later, toggle this flag or taint/replace the resource."
 }
 
 variable "source_kube_type" {
@@ -929,6 +973,19 @@ variable "policies" {
       )
     ])
     error_message = "Data lock mode must be 'Compliance' or 'Administrative'."
+  }
+
+  # 4b. WORM consistency: if local retention enables data_lock_config, every extended_retention entry must also enable it
+  validation {
+    condition = alltrue([
+      for p in var.policies : (
+        try(p.retention.data_lock_config, null) == null ? true : alltrue([
+          for ext in coalesce(p.extended_retention, []) :
+          try(ext.retention.data_lock_config, null) != null
+        ])
+      )
+    ])
+    error_message = "When local retention has `data_lock_config` (WORM), every `extended_retention` entry must also define `data_lock_config`."
   }
 
   # 5. Blackout Window Weekdays (Registry Constraint: Proper case day names)

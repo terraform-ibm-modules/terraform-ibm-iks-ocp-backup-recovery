@@ -48,6 +48,7 @@ output "auto_protect_pg_id" {
 output "protection_sources" {
   description = "List of protection sources."
   value       = try(data.ibm_backup_recovery_protection_sources.sources[0], null)
+  sensitive   = true
 }
 
 output "recovery_ids" {
@@ -103,4 +104,9 @@ output "brsagent_token" {
   description = "The brsagent service account token. Pass this to a second module invocation with execution_stage='brs_management' as var.brsagent_token so the source registration can authenticate with the cluster using the correct SA token."
   value       = try(kubernetes_secret_v1.brsagent_token[0].data["token"], null)
   sensitive   = true
+}
+
+output "kubernetes_component_upgrade_message" {
+  description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
+  value       = try(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].message, null)
 }

@@ -55,8 +55,17 @@ echo "Security group: ${SECURITY_GROUP_ID}" >&2
 echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 
 # ---------------------------------------------------------------------------
-# 0. Authenticate and Target
+# 0. Authenticate and Target (isolated IBMCLOUD_HOME avoids parallel CLI races)
 # ---------------------------------------------------------------------------
+ORIG_IBMCLOUD_HOME="${IBMCLOUD_HOME:-${HOME}}"
+ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
+trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
+if [ -d "${ORIG_IBMCLOUD_HOME}/.bluemix/plugins" ]; then
+  mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix"
+  ln -s "${ORIG_IBMCLOUD_HOME}/.bluemix/plugins" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
+fi
+export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+
 echo "Authenticating via ibmcloud CLI..." >&2
 retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
 

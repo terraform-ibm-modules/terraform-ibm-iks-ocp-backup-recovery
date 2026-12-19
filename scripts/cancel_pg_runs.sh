@@ -251,16 +251,16 @@ check_and_cancel() {
     # local_task_id will be empty — that's correct, we just won't set it in cancelParams.
     local local_task_id run_status
     local_task_id=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
+      '(.runs // [])[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
     run_status=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .status // empty')
+      '(.runs // [])[] | select(.id == $id) | .status // empty')
 
     # --- extract archival tasks that are NOT yet Canceling ---
     # Once a task is Canceling, BRS rejects further cancel requests.
     # Only send cancel for tasks still in a pre-cancel active state.
     local archival_task_ids
     archival_task_ids=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(
           .archivalTaskId != null and .archivalTaskId != "" and
@@ -272,7 +272,7 @@ check_and_cancel() {
 
     local a_statuses
     a_statuses=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(.archivalTaskId != null and .archivalTaskId != "") |
         "\(.archivalTaskId)=\(.status // "unknown")"

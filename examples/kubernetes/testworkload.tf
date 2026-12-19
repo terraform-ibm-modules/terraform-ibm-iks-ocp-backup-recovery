@@ -1,51 +1,178 @@
+##############################################################################
+# Multi-Namespace Test Workloads
+#
+# Creates three namespaces with distinct labels and multiple workloads inside
+# each namespace so that BRS protection groups can exercise:
+#   - app  (<prefix>-app-ns):  advanced label-filtered backup (Asia/Kolkata,
+#                               include_params/exclude_params, included_resources)
+#   - pvc  (<prefix>-pvc-ns):  PVC-only backup with include_pvcs
+#   - excl (<prefix>-excl-ns): full namespace backup with per-object exclude_params and excluded_resources
+#
+# All PVC names are prefixed with var.prefix to stay globally unique when
+# multiple clusters share the same BRS instance.
+#
+# Ordering:
+#   cluster kubeconfig available  ->  namespaces  ->  PVCs  ->  Deployments
+#   workloads ready               ->  module.backup_recover_protect_iks (depends_on)
+##############################################################################
 
-########################################################################################################################
-# Test Workload Deployment (for backup validation)
-########################################################################################################################
+locals {
+  workload_storage_class = var.classic_cluster ? "ibmc-block-silver" : "ibmc-vpc-block-metro-5iops-tier"
 
-# Create namespace for test workload
-resource "kubernetes_namespace_v1" "workload_ns" {
-  metadata {
-    name = "${var.prefix}-demo-ns"
-    labels = {
-      "app.kubernetes.io/managed-by" = "terraform"
-      "backup-enabled"               = "true"
+  workload_namespaces = {
+    app = {
+      name = "${var.prefix}-app-ns"
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "app"
+        "environment"                  = "production"
+      }
     }
+    pvc = {
+      name = "${var.prefix}-pvc-ns"
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "pvc-only"
+        "tier"                         = "storage"
+      }
+    }
+    excl = {
+      name = "${var.prefix}-excl-ns"
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "exclude-pvc"
+        "tier"                         = "analytics"
+      }
+    }
+  }
+
+  workloads = {
+    app-primary = {
+      namespace_key = "app"
+      name          = "app-primary"
+      pvc_name      = "${var.prefix}-pvc-app-primary"
+      labels = {
+        "app"            = "app-primary"
+        "backup-enabled" = "true"
+        "environment"    = "production"
+        "workload-role"  = "primary"
+      }
+    }
+    app-web = {
+      namespace_key = "app"
+      name          = "app-web"
+      pvc_name      = null
+      labels = {
+        "app"            = "app-web"
+        "backup-enabled" = "true"
+        "workload-role"  = "stateless"
+      }
+    }
+    app-excluded = {
+      namespace_key = "app"
+      name          = "app-excluded"
+      pvc_name      = null
+      labels = {
+        "app"            = "app-excluded"
+        "backup-exclude" = "true"
+        "workload-role"  = "scratch"
+      }
+    }
+    db-main = {
+      namespace_key = "pvc"
+      name          = "db-main"
+      pvc_name      = "${var.prefix}-pvc-db-main"
+      labels = {
+        "app"        = "db-main"
+        "data-class" = "critical"
+      }
+    }
+    db-scratch = {
+      namespace_key = "pvc"
+      name          = "db-scratch"
+      pvc_name      = "${var.prefix}-pvc-db-scratch"
+      labels = {
+        "app"        = "db-scratch"
+        "data-class" = "scratch"
+      }
+    }
+    analytics-data = {
+      namespace_key = "excl"
+      name          = "analytics-data"
+      pvc_name      = "${var.prefix}-pvc-analytics-data"
+      labels = {
+        "app"        = "analytics-data"
+        "data-class" = "persistent"
+      }
+    }
+    analytics-tmp = {
+      namespace_key = "excl"
+      name          = "analytics-tmp"
+      pvc_name      = "${var.prefix}-pvc-analytics-tmp"
+      labels = {
+        "app"        = "analytics-tmp"
+        "data-class" = "ephemeral"
+      }
+    }
+  }
+
+  pvc_workloads = {
+    for k, v in local.workloads : k => v if v.pvc_name != null
+  }
+}
+
+# ── Namespaces ──────────────────────────────────────────────────────────────
+
+resource "kubernetes_namespace_v1" "test_namespaces" {
+  for_each = local.workload_namespaces
+
+  metadata {
+    name   = each.value.name
+    labels = each.value.labels
+  }
+
+  lifecycle {
+    ignore_changes = [metadata[0].annotations]
   }
 
   depends_on = [time_sleep.wait_operators]
 }
 
-########################################################################################################################
-# Test Application with PVC
-########################################################################################################################
+# ── Persistent Volume Claims (10 Gi VPC Block / Classic Block) ──────────────
 
-# Deploy PVC for test application
-resource "kubernetes_persistent_volume_claim_v1" "test_app_pvc" {
+resource "kubernetes_persistent_volume_claim_v1" "test_pvcs" {
+  for_each = local.pvc_workloads
+
   metadata {
-    name      = "app-with-vpc-block-pvc"
-    namespace = kubernetes_namespace_v1.workload_ns.metadata[0].name
-    labels = {
-      app = "app-with-vpc-block-pvc"
-    }
+    name      = each.value.pvc_name
+    namespace = kubernetes_namespace_v1.test_namespaces[each.value.namespace_key].metadata[0].name
+    labels    = each.value.labels
   }
 
   spec {
     access_modes       = ["ReadWriteOnce"]
-    storage_class_name = var.classic_cluster ? "ibmc-block-silver" : "ibmc-vpc-block-metro-5iops-tier"
+    storage_class_name = local.workload_storage_class
 
     resources {
       requests = {
-        storage = "20Gi"
+        storage = "10Gi"
       }
     }
   }
 
-  wait_until_bound = false # Don't wait for PVC to bind during apply
+  # Required for WaitForFirstConsumer storage classes: the PVC binds when the
+  # Deployment pod mounts it below.
+  wait_until_bound = false
 }
 
-# Deploy test application with PVC
-resource "kubernetes_deployment_v1" "test_app_with_pvc" {
+# ── Deployments (Stateful + Stateless) ──────────────────────────────────────
+
+resource "kubernetes_deployment_v1" "test_workloads" {
+  for_each = local.workloads
+
   #checkov:skip=CKV_K8S_8:Test workload - liveness probe not required
   #checkov:skip=CKV_K8S_9:Test workload - readiness probe not required
   #checkov:skip=CKV_K8S_28:Test workload - NET_RAW capability not dropped
@@ -53,9 +180,11 @@ resource "kubernetes_deployment_v1" "test_app_with_pvc" {
   #checkov:skip=CKV_K8S_30:Test workload - container security context not applied
   #checkov:skip=CKV_K8S_14:Test workload - using latest tag for simplicity
   #checkov:skip=CKV_K8S_43:Test workload - image digest not used
+
   metadata {
-    name      = "app-with-vpc-block-pvc"
-    namespace = kubernetes_namespace_v1.workload_ns.metadata[0].name
+    name      = each.value.name
+    namespace = kubernetes_namespace_v1.test_namespaces[each.value.namespace_key].metadata[0].name
+    labels    = each.value.labels
   }
 
   spec {
@@ -63,149 +192,79 @@ resource "kubernetes_deployment_v1" "test_app_with_pvc" {
 
     selector {
       match_labels = {
-        app = "app-with-vpc-block-pvc"
+        app = each.value.name
       }
     }
 
     template {
       metadata {
-        labels = {
-          app = "app-with-vpc-block-pvc"
-        }
+        labels = each.value.labels
       }
 
       spec {
+        security_context {
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+
         container {
           name    = "test-app"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c"]
+
+          security_context {
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+
           args = [
-            <<-EOT
-              echo 'Starting data generation...'
-              # Create a 10GB file with random data in the PVC
-              dd if=/dev/urandom of=/data/testfile.dat bs=1M count=10240
-              echo 'Data generation complete. File created at /data/testfile.dat'
-              # Keep the pod running
+            each.value.pvc_name != null ? <<-EOT
+              echo "Generating 10MB test data...";
+              dd if=/dev/zero of=/data/testfile.dat bs=1M count=10 && sync;
+              echo "Data generation complete. Calculating MD5 checksum...";
+              md5sum /data/testfile.dat;
+              echo "Pod is ready. Sleeping...";
               sleep infinity
             EOT
+            : "echo 'Stateless pod is ready. Sleeping...'; sleep infinity"
           ]
 
-          volume_mount {
-            name       = "data-storage"
-            mount_path = "/data"
+          dynamic "volume_mount" {
+            for_each = each.value.pvc_name != null ? [1] : []
+            content {
+              name       = "data-storage"
+              mount_path = "/data"
+            }
           }
 
           resources {
             requests = {
-              cpu    = "100m"
-              memory = "128Mi"
+              cpu    = "50m"
+              memory = "64Mi"
             }
             limits = {
-              cpu    = "500m"
-              memory = "512Mi"
-            }
-          }
-        }
-
-        volume {
-          name = "data-storage"
-          persistent_volume_claim {
-            claim_name = kubernetes_persistent_volume_claim_v1.test_app_pvc.metadata[0].name
-          }
-        }
-      }
-    }
-  }
-}
-
-########################################################################################################################
-# Test Application without PVC
-########################################################################################################################
-
-# Deploy test application without PVC (simpler workload)
-resource "kubernetes_deployment_v1" "test_app_without_pvc" {
-  #checkov:skip=CKV_K8S_8:Test workload - liveness probe not required
-  #checkov:skip=CKV_K8S_9:Test workload - readiness probe not required
-  #checkov:skip=CKV_K8S_28:Test workload - NET_RAW capability not dropped
-  #checkov:skip=CKV_K8S_29:Test workload - security context not applied
-  #checkov:skip=CKV_K8S_30:Test workload - container security context not applied
-  #checkov:skip=CKV_K8S_14:Test workload - using latest tag for simplicity
-  #checkov:skip=CKV_K8S_43:Test workload - image digest not used
-  metadata {
-    name      = "app-without-pvc"
-    namespace = kubernetes_namespace_v1.workload_ns.metadata[0].name
-  }
-
-  spec {
-    replicas = 1
-
-    selector {
-      match_labels = {
-        app = "app-without-pvc"
-      }
-    }
-
-    template {
-      metadata {
-        labels = {
-          app = "app-without-pvc"
-        }
-      }
-
-      spec {
-        container {
-          name    = "test-app"
-          image   = "icr.io/ext/cohesity/busybox:latest"
-          command = ["sh", "-c"]
-          args    = ["echo 'Pod is ready. Sleeping...'; sleep infinity"]
-
-          resources {
-            requests = {
               cpu    = "250m"
-              memory = "250Mi"
+              memory = "256Mi"
             }
-            limits = {
-              cpu    = "500m"
-              memory = "500Mi"
+          }
+        }
+
+        dynamic "volume" {
+          for_each = each.value.pvc_name != null ? [1] : []
+          content {
+            name = "data-storage"
+            persistent_volume_claim {
+              claim_name = kubernetes_persistent_volume_claim_v1.test_pvcs[each.key].metadata[0].name
             }
           }
         }
       }
     }
   }
-}
 
-########################################################################################################################
-# Wait for Workload Stabilization
-########################################################################################################################
-
-# Wait for workload deployments to be ready before proceeding with protection group creation
-resource "terraform_data" "wait_for_workload" {
-  triggers_replace = {
-    namespace           = kubernetes_namespace_v1.workload_ns.metadata[0].name
-    deployment_with_pvc = kubernetes_deployment_v1.test_app_with_pvc.metadata[0].name
-    deployment_no_pvc   = kubernetes_deployment_v1.test_app_without_pvc.metadata[0].name
-    kubeconfig          = data.ibm_container_cluster_config.cluster_config.config_file_path
-  }
-
-  provisioner "local-exec" {
-    command = <<-EOT
-      ${path.module}/wait_for_workload.sh \
-        "${self.triggers_replace.kubeconfig}" \
-        "${self.triggers_replace.namespace}" \
-        "${self.triggers_replace.deployment_with_pvc}" \
-        300
-
-      ${path.module}/wait_for_workload.sh \
-        "${self.triggers_replace.kubeconfig}" \
-        "${self.triggers_replace.namespace}" \
-        "${self.triggers_replace.deployment_no_pvc}" \
-        300
-    EOT
-  }
-
-  depends_on = [
-    kubernetes_deployment_v1.test_app_with_pvc,
-    kubernetes_deployment_v1.test_app_without_pvc
-  ]
+  wait_for_rollout = true
 }

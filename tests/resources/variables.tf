@@ -27,3 +27,27 @@ variable "resource_group" {
   description = "The name of an existing resource group to provision resources in. If not specified, a new resource group is created with the `prefix` variable."
   default     = null
 }
+
+variable "multi_zone" {
+  type        = bool
+  description = "When true, provision subnets and public gateways across 3 zones (1 worker per zone) for multi-zone HA DSC tests."
+  default     = false
+}
+
+variable "create_tainted_worker_pool" {
+  type        = bool
+  description = "When true, creates an additional tainted worker pool (workload=dedicated:NoSchedule) to test datamover tolerations."
+  default     = false
+}
+
+variable "use_iks" {
+  type        = bool
+  description = "When true, provision an IKS VPC cluster instead of a ROKS VPC cluster (used for heterogeneous ROKS<->IKS tests)."
+  default     = false
+}
+
+variable "enable_kms_encryption" {
+  type        = bool
+  description = "When true, provision a Key Protect instance, root key, and server-protect->kms IAM authorization policy for KMS-encrypted VPC Block PVC tests (COV-26)."
+  default     = false
+}

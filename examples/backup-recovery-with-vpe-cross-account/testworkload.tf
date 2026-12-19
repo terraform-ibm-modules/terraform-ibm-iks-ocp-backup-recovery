@@ -1,51 +1,178 @@
 ##############################################################################
-# Test Workload — brs-testing-10g
+# Multi-Namespace Test Workloads
 #
-# Creates the namespace + StatefulSet + headless Service that the protection
-# group will back up.  The StatefulSet uses a 20 Gi VPC Block PVC so that
-# the backup contains real persistent-volume data.
+# Creates three namespaces with distinct labels and multiple workloads inside
+# each namespace so that BRS protection groups can exercise:
+#   - app  (var.workload_namespace): advanced label-filtered backup (Asia/Kolkata,
+#                                     include_params/exclude_params, included_resources)
+#   - pvc  (<prefix>-pvc-ns):        PVC-only backup with include_pvcs
+#   - excl (<prefix>-excl-ns):       full namespace backup with per-object exclude_params and excluded_resources
 #
-# The namespace name ("brs-testing-10g") is used as the object name in the
-# protection group, so BRS knows exactly which namespace to protect.
+# All PVC names are prefixed with var.prefix to stay globally unique when
+# multiple clusters share the same BRS instance.
 #
 # Ordering:
-#   cluster kubeconfig available  →  namespace  →  StatefulSet / Service
-#   workload ready                →  module.iks_backup_only (via depends_on)
+#   cluster kubeconfig available  ->  namespaces  ->  PVCs  ->  Deployments
+#   workloads ready               ->  module.backup_recovery (depends_on)
 ##############################################################################
 
-# ── Namespace ──────────────────────────────────────────────────────────────
+locals {
+  workload_storage_class = "ibmc-vpc-block-metro-5iops-tier"
 
-resource "kubernetes_namespace_v1" "brs_testing" {
-  metadata {
-    name = var.workload_namespace
-    labels = {
-      "app.kubernetes.io/managed-by" = "terraform"
-      "backup-enabled"               = "true"
+  workload_namespaces = {
+    app = {
+      name = var.workload_namespace
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "app"
+        "environment"                  = "production"
+      }
     }
+    pvc = {
+      name = "${var.prefix}-pvc-ns"
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "pvc-only"
+        "tier"                         = "storage"
+      }
+    }
+    excl = {
+      name = "${var.prefix}-excl-ns"
+      labels = {
+        "app.kubernetes.io/managed-by" = "terraform"
+        "backup-enabled"               = "true"
+        "backup-scope"                 = "exclude-pvc"
+        "tier"                         = "analytics"
+      }
+    }
+  }
+
+  workloads = {
+    app-primary = {
+      namespace_key = "app"
+      name          = "app-primary"
+      pvc_name      = "${var.prefix}-pvc-app-primary"
+      labels = {
+        "app"            = "app-primary"
+        "backup-enabled" = "true"
+        "environment"    = "production"
+        "workload-role"  = "primary"
+      }
+    }
+    app-web = {
+      namespace_key = "app"
+      name          = "app-web"
+      pvc_name      = null
+      labels = {
+        "app"            = "app-web"
+        "backup-enabled" = "true"
+        "workload-role"  = "stateless"
+      }
+    }
+    app-excluded = {
+      namespace_key = "app"
+      name          = "app-excluded"
+      pvc_name      = null
+      labels = {
+        "app"            = "app-excluded"
+        "backup-exclude" = "true"
+        "workload-role"  = "scratch"
+      }
+    }
+    db-main = {
+      namespace_key = "pvc"
+      name          = "db-main"
+      pvc_name      = "${var.prefix}-pvc-db-main"
+      labels = {
+        "app"        = "db-main"
+        "data-class" = "critical"
+      }
+    }
+    db-scratch = {
+      namespace_key = "pvc"
+      name          = "db-scratch"
+      pvc_name      = "${var.prefix}-pvc-db-scratch"
+      labels = {
+        "app"        = "db-scratch"
+        "data-class" = "scratch"
+      }
+    }
+    analytics-data = {
+      namespace_key = "excl"
+      name          = "analytics-data"
+      pvc_name      = "${var.prefix}-pvc-analytics-data"
+      labels = {
+        "app"        = "analytics-data"
+        "data-class" = "persistent"
+      }
+    }
+    analytics-tmp = {
+      namespace_key = "excl"
+      name          = "analytics-tmp"
+      pvc_name      = "${var.prefix}-pvc-analytics-tmp"
+      labels = {
+        "app"        = "analytics-tmp"
+        "data-class" = "ephemeral"
+      }
+    }
+  }
+
+  pvc_workloads = {
+    for k, v in local.workloads : k => v if v.pvc_name != null
+  }
+}
+
+# ── Namespaces ──────────────────────────────────────────────────────────────
+
+resource "kubernetes_namespace_v1" "test_namespaces" {
+  for_each = local.workload_namespaces
+
+  metadata {
+    name   = each.value.name
+    labels = each.value.labels
+  }
+
+  lifecycle {
+    ignore_changes = [metadata[0].annotations]
   }
 
   depends_on = [data.ibm_container_cluster_config.cluster_config]
 }
 
-# ── Headless Service (required by StatefulSet) ─────────────────────────────
+# ── Persistent Volume Claims (10 Gi VPC Block) ──────────────────────────────
 
-resource "kubernetes_service_v1" "busybox_headless" {
+resource "kubernetes_persistent_volume_claim_v1" "test_pvcs" {
+  for_each = local.pvc_workloads
+
   metadata {
-    name      = "busybox-headless"
-    namespace = kubernetes_namespace_v1.brs_testing.metadata[0].name
+    name      = each.value.pvc_name
+    namespace = kubernetes_namespace_v1.test_namespaces[each.value.namespace_key].metadata[0].name
+    labels    = each.value.labels
   }
 
   spec {
-    selector = {
-      app = "busybox-app-vpc-block-pvc"
+    access_modes       = ["ReadWriteOnce"]
+    storage_class_name = local.workload_storage_class
+
+    resources {
+      requests = {
+        storage = "10Gi"
+      }
     }
-    cluster_ip = "None"
   }
+
+  # Required for WaitForFirstConsumer storage classes: the PVC binds when the
+  # Deployment pod mounts it below.
+  wait_until_bound = false
 }
 
-# ── StatefulSet with 20 Gi VPC Block PVC ──────────────────────────────────
+# ── Deployments (Stateful + Stateless) ──────────────────────────────────────
 
-resource "kubernetes_stateful_set_v1" "brs_testing" {
+resource "kubernetes_deployment_v1" "test_workloads" {
+  for_each = local.workloads
+
   #checkov:skip=CKV_K8S_8:Test workload - liveness probe not required
   #checkov:skip=CKV_K8S_9:Test workload - readiness probe not required
   #checkov:skip=CKV_K8S_28:Test workload - NET_RAW capability not dropped
@@ -55,85 +182,89 @@ resource "kubernetes_stateful_set_v1" "brs_testing" {
   #checkov:skip=CKV_K8S_43:Test workload - image digest not used
 
   metadata {
-    name      = "app-with-vpc-block-pvc"
-    namespace = kubernetes_namespace_v1.brs_testing.metadata[0].name
-    labels = {
-      app = "busybox-app-vpc-block-pvc"
-    }
+    name      = each.value.name
+    namespace = kubernetes_namespace_v1.test_namespaces[each.value.namespace_key].metadata[0].name
+    labels    = each.value.labels
   }
 
   spec {
-    service_name = kubernetes_service_v1.busybox_headless.metadata[0].name
-    replicas     = 1
+    replicas = 1
 
     selector {
       match_labels = {
-        app = "busybox-app-vpc-block-pvc"
+        app = each.value.name
       }
     }
 
     template {
       metadata {
-        labels = {
-          app = "busybox-app-vpc-block-pvc"
-        }
+        labels = each.value.labels
       }
 
       spec {
+        security_context {
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+
         container {
           name    = "test-app"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c"]
+
+          security_context {
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+
           args = [
-            <<-EOT
-              echo "Generating 10GB test data...";
-              dd if=/dev/zero of=/data/testfile.dat bs=1M count=10240 && sync;
+            each.value.pvc_name != null ? <<-EOT
+              echo "Generating 10MB test data...";
+              dd if=/dev/zero of=/data/testfile.dat bs=1M count=10 && sync;
               echo "Data generation complete. Calculating MD5 checksum...";
               md5sum /data/testfile.dat;
               echo "Pod is ready. Sleeping...";
               sleep infinity
             EOT
+            : "echo 'Stateless pod is ready. Sleeping...'; sleep infinity"
           ]
 
-          volume_mount {
-            name       = "data-storage"
-            mount_path = "/data"
+          dynamic "volume_mount" {
+            for_each = each.value.pvc_name != null ? [1] : []
+            content {
+              name       = "data-storage"
+              mount_path = "/data"
+            }
           }
 
           resources {
             requests = {
-              cpu    = "500m"
-              memory = "1Gi"
+              cpu    = "50m"
+              memory = "64Mi"
             }
             limits = {
-              cpu    = "2000m"
-              memory = "2Gi"
+              cpu    = "250m"
+              memory = "256Mi"
             }
           }
         }
-      }
-    }
 
-    volume_claim_template {
-      metadata {
-        name = "data-storage"
-        labels = {
-          app = "busybox-app-vpc-block-pvc"
-        }
-      }
-
-      spec {
-        access_modes       = ["ReadWriteOnce"]
-        storage_class_name = "ibmc-vpc-block-metro-5iops-tier"
-
-        resources {
-          requests = {
-            storage = "20Gi"
+        dynamic "volume" {
+          for_each = each.value.pvc_name != null ? [1] : []
+          content {
+            name = "data-storage"
+            persistent_volume_claim {
+              claim_name = kubernetes_persistent_volume_claim_v1.test_pvcs[each.key].metadata[0].name
+            }
           }
         }
       }
     }
   }
 
-  wait_for_rollout = false
+  wait_for_rollout = true
 }

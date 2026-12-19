@@ -273,12 +273,170 @@ module "backup_recovery" {
 
   protection_groups = [
     {
-      name        = "${var.prefix}-pg"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      description = "Backs up the ${var.workload_namespace} namespace (StatefulSet with 20Gi VPC Block PVC)"
-      objects     = [{ name = var.workload_namespace }]
+      description = "Advanced label-filtered protection group for ${var.workload_namespace} in Asia/Kolkata timezone"
+
+      priority         = "kHigh"
+      qos_policy       = "kBackupSSD"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 2
+        minute    = 30
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          included_resources = [
+            "deployments",
+            "statefulsets",
+            "secrets"
+          ]
+          include_params = null
+        }
+      ]
+
+      include_params = {
+        label_combination_method = "OR"
+        label_vector = [
+          {
+            key   = "backup-enabled"
+            value = "true"
+          },
+          {
+            key   = "environment"
+            value = "production"
+          }
+        ]
+      }
+
+      exclude_params = {
+        label_combination_method = "AND"
+        label_vector = [
+          {
+            key   = "backup-exclude"
+            value = "true"
+          }
+        ]
+      }
+
+      alert_policy = {
+        backup_run_status = [
+          "kFailure",
+          "kSlaViolation",
+          "kWarning"
+        ]
+        alert_targets = [
+          {
+            email_address  = "backup-admin@example.com"
+            language       = "en-us"
+            recipient_type = "kTo"
+          }
+        ]
+        raise_object_level_failure_alert                    = true
+        raise_object_level_failure_alert_after_last_attempt = true
+        raise_object_level_failure_alert_after_each_attempt = false
+      }
+
+      sla = [
+        {
+          backup_run_type = "kIncremental"
+          sla_minutes     = 60
+        },
+        {
+          backup_run_type = "kFull"
+          sla_minutes     = 120
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
+
+  depends_on = [kubernetes_deployment_v1.test_workloads]
 }
 
 ##############################################################################
