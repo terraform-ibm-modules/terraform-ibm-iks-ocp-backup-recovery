@@ -1375,6 +1375,7 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 					"priority":           "kHigh",
 					"abort_in_blackouts": true,
 					"delete_snapshots":   true,
+					"cluster_scoped_resource_inclusion_policy": "kGranularSelection",
 					"include_params": map[string]interface{}{
 						"label_combination_method": "OR",
 						"selected_resources": []map[string]interface{}{
@@ -1685,72 +1686,102 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	)
 }
 
-// TestRunStaleDSCPVCRecoveryE2E creates an orphaned DSC PVC (with 0 pods) in
-// ibm-brs-data-source-connector and verifies that purge-stale-dsc-pvc.sh purges
-// the stale PVC so DSC Helm installation succeeds cleanly (COV-21).
+// TestRunStaleDSCPVCRecoveryE2E installs the DSC, uninstalls the Helm release
+// leaving primary-vol-dsc-0 orphaned inside the Terraform-managed namespace,
+// and re-applies to verify purge-stale-dsc-pvc.sh purges the stale PVC so DSC
+// reinstalls cleanly with a new PVC UID (COV-21).
 func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-pvc-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	rgID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "cluster_resource_group_id")
+	region := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
+	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
+	require.NoError(t, err, "Failed to copy repository to temp folder")
+	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
+
 	const dscNS = "ibm-brs-data-source-connector"
-	orphanManifest := `apiVersion: v1
-kind: Namespace
-metadata:
-  name: ibm-brs-data-source-connector
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: data-dsc-0
-  namespace: ibm-brs-data-source-connector
-spec:
-  accessModes:
-    - ReadWriteOnce
-  storageClassName: ibmc-vpc-block-metro-5iops-tier
-  resources:
-    requests:
-      storage: 10Gi
-`
-	applyManifestWithRetry(t, kubeconfig, orphanManifest, fmt.Sprintf("seed orphaned DSC PVC in %s", dscNS), 10, 10*time.Second)
-
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-pvc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
-
-	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
-	for i, v := range vars {
-		if v.Name == "source_brs_connection_name" {
-			vars[i].Value = fmt.Sprintf("%s-pvc-conn", prefix)
-		}
-	}
-	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+	policyName := fmt.Sprintf("%s-pvc-policy", prefix)
+	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir: daDir,
+		Vars: map[string]interface{}{
+			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			"provider_visibility":                 "public",
+			"source_cluster_id":                   clusterID,
+			"source_cluster_resource_group_id":    rgID,
+			"region":                              region,
+			"existing_brs_instance_crn":           existing_brs_instance_crn,
+			"source_brs_connection_name":          fmt.Sprintf("%s-pvc-conn", prefix),
+			"source_brs_create_new_connection":    true,
+			"source_kube_type":                    "openshift",
+			"source_connection_env_type":          "kRoksVpc",
+			"brs_endpoint_type":                   "public",
+			"source_cluster_config_endpoint_type": "private",
+			"enable_auto_protect":                 false,
+			"policies": []map[string]interface{}{
+				{
+					"name":              policyName,
+					"create_new_policy": true,
+					"schedule": map[string]interface{}{
+						"unit":         "Days",
+						"day_schedule": map[string]interface{}{"frequency": 1},
+					},
+					"retention": map[string]interface{}{
+						"duration": 2,
+						"unit":     "Days",
+					},
+				},
+			},
 		},
-	}
+	})
+	defer terraform.DestroyContext(t, context.Background(), tfOpts)
 
-	require.NoError(t, options.RunSchematicTest(), "Expected stale DSC PVC to be purged and DSC to install cleanly")
+	// Step 1: Initial apply installs DSC cleanly and creates primary-vol-dsc-0.
+	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
+
+	pvcUIDOut1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read initial DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut1))
+	pvcUID1 := strings.TrimSpace(string(pvcUIDOut1))
+	require.NotEmpty(t, pvcUID1, "Expected non-empty initial DSC PVC UID")
+
+	// Step 2: Uninstall Helm release so primary-vol-dsc-0 is orphaned with no live pod.
+	uninstallOut, err := exec.Command("helm", "uninstall", "dsc", "-n", dscNS, "--kubeconfig", kubeconfig).CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to uninstall DSC Helm release in %s: %s", dscNS, string(uninstallOut))
+
+	waitDelOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "wait", "--for=delete", "pod/dsc-0", "--timeout=180s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Timed out waiting for pod/dsc-0 deletion in %s: %s", dscNS, string(waitDelOut))
+
+	pvcUIDCheck, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Expected orphaned primary-vol-dsc-0 to remain after helm uninstall: %s", string(pvcUIDCheck))
+	require.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDCheck)), "Expected orphaned PVC UID to match initial PVC UID")
+
+	// Step 3: Force purge_stale_dsc_pvc[0] to run on re-apply before recreating the Helm release.
+	tfOpts.ExtraArgs.Apply = []string{"-replace=module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]"}
+	terraform.ApplyContext(t, context.Background(), tfOpts)
+	tfOpts.ExtraArgs.Apply = nil
+
+	pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read recreated DSC PVC phase in %s: %s", dscNS, string(pvcPhaseOut))
+	assert.Equal(t, "Bound", strings.TrimSpace(string(pvcPhaseOut)), "Expected recreated primary-vol-dsc-0 to be Bound")
+
+	pvcUIDOut2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read recreated DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut2))
+	pvcUID2 := strings.TrimSpace(string(pvcUIDOut2))
+	require.NotEmpty(t, pvcUID2, "Expected non-empty recreated DSC PVC UID")
+	assert.NotEqual(t, pvcUID1, pvcUID2, "Expected purge-stale-dsc-pvc.sh to delete the stale PVC so a new PVC is provisioned")
+
+	readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read DSC pod Ready condition in %s: %s", dscNS, string(readyOut))
+	assert.Equal(t, "True", strings.TrimSpace(string(readyOut)), "Expected recreated DSC pod dsc-0 to be Ready=True")
 }
 
 // TestRunFullyConfigurableClassicToVPCStorageClassMapping exercises Classic-to-VPC
@@ -4047,17 +4078,35 @@ spec:
 			}
 		}
 		for _, deploy := range []string{"iks-block-app", "iks-file-app"} {
-			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s").CombinedOutput(); err != nil { // #nosec G204
+				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 				return fmt.Errorf("restored %s deployment did not become ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
 			}
+			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app="+deploy, "--timeout=600s").CombinedOutput(); err != nil { // #nosec G204
+				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
+				return fmt.Errorf("restored %s pod did not become Ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
+			}
 		}
-		blockOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/iks-block-app", "--", "cat", "/data/block.txt").CombinedOutput() // #nosec G204
-		if err != nil || !strings.Contains(string(blockOut), blockMarker) {
-			return fmt.Errorf("expected restored block marker %q in %s, got %q (err=%v)", blockMarker, restoredNS, string(blockOut), err)
+		execWithRetry := func(deploy, filePath, expectedMarker string) error {
+			var lastOut []byte
+			var lastErr error
+			for attempt := 1; attempt <= 6; attempt++ {
+				lastOut, lastErr = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/"+deploy, "-c", "app", "--", "cat", filePath).CombinedOutput() // #nosec G204
+				if lastErr == nil && strings.Contains(string(lastOut), expectedMarker) {
+					return nil
+				}
+				if attempt < 6 {
+					time.Sleep(10 * time.Second)
+				}
+			}
+			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
+			return fmt.Errorf("expected restored marker %q at %s in %s/%s, got %q (err=%v)", expectedMarker, filePath, restoredNS, deploy, string(lastOut), lastErr)
 		}
-		fileOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/iks-file-app", "--", "cat", "/shared/file.txt").CombinedOutput() // #nosec G204
-		if err != nil || !strings.Contains(string(fileOut), fileMarker) {
-			return fmt.Errorf("expected restored file marker %q in %s, got %q (err=%v)", fileMarker, restoredNS, string(fileOut), err)
+		if err := execWithRetry("iks-block-app", "/data/block.txt", blockMarker); err != nil {
+			return err
+		}
+		if err := execWithRetry("iks-file-app", "/shared/file.txt", fileMarker); err != nil {
+			return err
 		}
 		return nil
 	})

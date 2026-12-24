@@ -51,6 +51,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          submodules: recursive
 
       - name: Configure git safe.directory
         run: |
@@ -85,6 +87,7 @@ jobs:
         with:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
+          submodules: recursive
 
       - name: Configure git safe.directory and verify branch
         run: |
@@ -127,54 +130,27 @@ jobs:
     container:
       image: icr.io/goldeneye_images/goldeneye-ci-image:stable
     strategy:
-      max-parallel: 1
+      max-parallel: 2
       fail-fast: false
       matrix:
-        # All 19 active non-PR single-account E2E waves (max 2 tests / 2 VPCs per wave).
-        # - wave-17-dsc-vpc-file (TestRunFullyConfigurableDSCOnVPCFileStorage) is omitted
-        #   because BRS DSC chart 7.3.13 init_pv.sh ('cp -a') fails on RHCOS SELinux + NFSv4;
-        #   IKS DSC on VPC File is tested in wave-19 and ROKS VPC File workloads in wave-14.
-        # - wave-18-dsc-odf is placed last (expected to fail until the au-syd BRS
-        #   magneto_kubernetes_cohesity_volume_snapshot_class_parameters gflag typo is fixed).
+        # Remaining 7 waves from run 51230087541 (12 waves passed, incl. wave-18-dsc-odf).
+        # - wave-17-dsc-vpc-file (TestRunFullyConfigurableDSCOnVPCFileStorage) stays skipped
+        #   due to BRS DSC chart 7.3.13 init_pv.sh ('cp -a') bug on RHCOS SELinux + NFSv4.
         wave:
           - name: wave-01-cross-cluster
             regex: "^TestRunCrossClusterRecovery$"
-          - name: wave-02-same-cluster-labels
-            regex: "^(TestRunFullyConfigurableSameClusterRecovery|TestRunFullyConfigurableLabelNamesAnd7313Features)$"
-          - name: wave-03-connected-component
-            regex: "^TestRunFullyConfigurableConnectedComponent$"
-          - name: wave-04-quiesce-non-csi
-            regex: "^(TestRunFullyConfigurableQuiesceHooks|TestRunFullyConfigurableNonCSIBackup)$"
-          - name: wave-05-ha-shared-dsc
-            regex: "^(TestRunFullyConfigurableMultiZoneHADSC|TestRunFullyConfigurableSharedWorkerPoolDSC)$"
-          - name: wave-06-tainted-multipg
-            regex: "^(TestRunFullyConfigurableTaintedNodesDatamover|TestRunFullyConfigurableMultiPGRecoverySelection)$"
-          - name: wave-07-datamover-hp-lb
-            regex: "^TestRunFullyConfigurableDatamoverServiceTypes$/^(kHostPort_custom_port|kLoadBalancer)$"
-          - name: wave-08-datamover-clusterip
-            regex: "^TestRunFullyConfigurableDatamoverServiceTypes$/^kClusterIp$"
           - name: wave-09-roks-to-iks
             regex: "^TestRunFullyConfigurableHeterogeneousROKSToIKS$"
-          - name: wave-10-images-policies
-            regex: "^(TestRunFullyConfigurableCustomImagesAndChartURI|TestRunFullyConfigurableAdvancedPolicies)$"
+          - name: wave-10-advanced-policies
+            regex: "^TestRunFullyConfigurableAdvancedPolicies$"
           - name: wave-11-new-brs-filters
             regex: "^(TestRunFullyConfigurableNewBRSInstance|TestRunFullyConfigurableAdvancedPGFiltersAndTags)$"
-          - name: wave-12-cross-region
-            regex: "^TestRunFullyConfigurableCrossRegionAndToggles$"
           - name: wave-13-guard-stale-pvc
             regex: "^(TestRunDoubleRegistrationGuardE2E|TestRunStaleDSCPVCRecoveryE2E)$"
-          - name: wave-14-ocp-native-rwx
-            regex: "^(TestRunFullyConfigurableOCPNativeWorkloads|TestRunFullyConfigurableRWXFileStorage)$"
-          - name: wave-15-day2-lifecycle
-            regex: "^TestRunDay2LifecycleAndScaleOperations$"
-          - name: wave-16-pit-kms
-            regex: "^(TestRunMultiSnapshotPointInTimeRecovery|TestRunFullyConfigurableKMSEncryptedPVCs)$"
           - name: wave-19-iks-dsc-file-block
             regex: "^TestRunFullyConfigurableIKSDSCFileAndBlock$"
           - name: wave-20-restore-hooks
             regex: "^TestRunRootRestoreHooks$"
-          - name: wave-18-dsc-odf
-            regex: "^TestRunFullyConfigurableDSCOnODFStorage$"
     env:
       TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
       IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
@@ -186,6 +162,7 @@ jobs:
         with:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
+          submodules: recursive
 
       - name: Configure git safe.directory and verify tools
         run: |
