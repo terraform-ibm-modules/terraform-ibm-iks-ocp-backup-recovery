@@ -133,24 +133,16 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix:
-        # Remaining 7 waves from run 51230087541 (12 waves passed, incl. wave-18-dsc-odf).
+        # Final 3 remaining tests across runs 51230087541 + 51646287368 (24/27 passed).
         # - wave-17-dsc-vpc-file (TestRunFullyConfigurableDSCOnVPCFileStorage) stays skipped
         #   due to BRS DSC chart 7.3.13 init_pv.sh ('cp -a') bug on RHCOS SELinux + NFSv4.
         wave:
-          - name: wave-01-cross-cluster
-            regex: "^TestRunCrossClusterRecovery$"
-          - name: wave-09-roks-to-iks
-            regex: "^TestRunFullyConfigurableHeterogeneousROKSToIKS$"
           - name: wave-10-advanced-policies
             regex: "^TestRunFullyConfigurableAdvancedPolicies$"
-          - name: wave-11-new-brs-filters
-            regex: "^(TestRunFullyConfigurableNewBRSInstance|TestRunFullyConfigurableAdvancedPGFiltersAndTags)$"
-          - name: wave-13-guard-stale-pvc
-            regex: "^(TestRunDoubleRegistrationGuardE2E|TestRunStaleDSCPVCRecoveryE2E)$"
+          - name: wave-11-new-brs-instance
+            regex: "^TestRunFullyConfigurableNewBRSInstance$"
           - name: wave-19-iks-dsc-file-block
             regex: "^TestRunFullyConfigurableIKSDSCFileAndBlock$"
-          - name: wave-20-restore-hooks
-            regex: "^TestRunRootRestoreHooks$"
     env:
       TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
       IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}

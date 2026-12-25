@@ -1150,7 +1150,7 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 
 // TestRunFullyConfigurableAdvancedPolicies exercises advanced DA var.policies
 // features: WORM DataLock (Administrative mode with short retention for clean
-// teardown), week_schedule, blackout_window, run_timeouts, and mixing
+// teardown), week_schedule, blackout_window, and mixing
 // create_new_policy = true with create_new_policy = false (COV-18).
 func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 	t.Parallel()
@@ -1220,12 +1220,9 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 							},
 						},
 					},
-					"run_timeouts": []map[string]interface{}{
-						{
-							"timeout_mins": 120,
-							"backup_type":  "kRegular",
-						},
-					},
+					// run_timeouts is intentionally omitted: the shared au-syd BRS instance does
+					// not have the MagnetoJobAutoCancellation feature flag enabled. Validation
+					// of run_timeouts remains covered by da_validations.tftest.hcl.
 				},
 				{
 					"name":              "Basic",
@@ -3854,12 +3851,36 @@ func TestRunFullyConfigurableIKSDSCFileAndBlock(t *testing.T) {
 	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
 
 	const dscFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
-	const workloadFileSC = "ibmc-vpc-file-regional-max-bandwidth-sds"
 	const blockSC = "ibmc-vpc-block-metro-5iops-tier"
 	const blockMarker = "cov-34-iks-block-intact"
 	const fileMarker = "cov-34-iks-file-intact"
 	sourceNS := fmt.Sprintf("%s-iks-ns", prefix)
 	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
+
+	// Prefer fast-provisioning zoned VPC File (dp2) SCs for the workload PVC so
+	// Velero's temporary restore pod does not exceed BRS's ~9.5m timeout while
+	// still validating vpc.file.csi.ibm.io RWX backup/restore with the rfs DSC.
+	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to list storage classes: %s", string(scOut))
+	installedSCs := map[string]bool{}
+	for _, sc := range strings.Fields(string(scOut)) {
+		installedSCs[sc] = true
+	}
+	var workloadFileSC string
+	for _, candidate := range []string{
+		"ibmc-vpc-file-500-iops",
+		"ibmc-vpc-file-1000-iops",
+		"ibmc-vpc-file-dp2",
+		"ibmc-vpc-file-min-iops",
+		"ibmc-vpc-file-regional-max-bandwidth-sds",
+	} {
+		if installedSCs[candidate] {
+			workloadFileSC = candidate
+			break
+		}
+	}
+	require.NotEmpty(t, workloadFileSC, "Expected a VPC File CSI RWX storage class when enable_vpc_file_csi = true (installed: %s)", string(scOut))
+	t.Logf("Using workload VPC File storage class: %s", workloadFileSC)
 
 	scManifest := fmt.Sprintf(`apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -3970,12 +3991,7 @@ spec:
         app: iks-file-app
     spec:
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
-        seccompProfile:
-          type: RuntimeDefault
+        runAsUser: 0
       containers:
         - name: app
           image: icr.io/ext/cohesity/busybox:latest

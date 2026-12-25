@@ -154,7 +154,11 @@ module "source_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  # When provisioning a brand-new BRS instance in the same apply, brs_connector_metadata
+  # is unknown at plan time, which makes helm_release.version unknown and causes Helm v3
+  # OCI chart lookup to fail at plan time. Passing null lets cluster_prep fall back to
+  # its plan-time-static default chart version (unless var.dsc_chart_uri is explicitly set).
+  brs_connector_metadata = coalesce(var.create_new_brs_instance, false) ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -499,7 +503,7 @@ module "target_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_target_connection[0].registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = coalesce(var.create_new_brs_instance, false) ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)
