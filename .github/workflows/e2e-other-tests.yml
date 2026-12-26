@@ -4,18 +4,13 @@ permissions:
   contents: read
 
 on:
-  # TEMPORARY WORKAROUND — remove before merging PR #93.
-  # GitHub Actions only indexes workflow_dispatch from the default branch (main).
-  # Applying label `run-other-e2e` on PR #93 runs the overnight sequential E2E wave matrix.
-  pull_request:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       # Notable on-demand targets (pass as ^TestName$):
       #   - TestRunFullyConfigurableSameClusterRecovery
       #   - TestRunFullyConfigurableRWXFileStorage (enables vpc-file-csi-driver 2.0)
       #   - TestRunFullyConfigurableKMSEncryptedPVCs
-      #   - TestRunFullyConfigurableDSCOnVPCFileStorage (COV-32)
+      #   - TestRunFullyConfigurableDSCOnVPCFileStorage (COV-32; requires RUN_ROKS_FILE_DSC=true)
       #   - TestRunFullyConfigurableDSCOnODFStorage (COV-33; 3-zone 6x bx2.16x64, use timeout_minutes >= 240)
       #   - TestRunFullyConfigurableIKSDSCFileAndBlock (COV-34)
       #   - TestRunRootRestoreHooks (COV-31 E2E)
@@ -37,7 +32,6 @@ on:
 
 jobs:
   run-e2e-other-test:
-    if: github.event_name == 'workflow_dispatch'
     name: Run E2E Test
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -69,112 +63,3 @@ jobs:
           TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
         run: |
           go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS}m" .
-
-  # TEMPORARY WORKAROUND — remove before merging PR #93.
-  preflight:
-    if: github.event_name == 'pull_request' && github.event.label.name == 'run-other-e2e'
-    name: Preflight Gate (No Cloud Provisioning)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    container:
-      image: icr.io/goldeneye_images/goldeneye-ci-image:stable
-    env:
-      IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
-      GODEBUG: http2client=0
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.head_ref }}
-          fetch-depth: 0
-          submodules: recursive
-
-      - name: Configure git safe.directory and verify branch
-        run: |
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          echo "Checked out branch: ${BRANCH}"
-          if [[ "${BRANCH}" == "HEAD" ]]; then
-            echo "ERROR: Checkout is detached HEAD; branch lookup would fail." >&2
-            exit 1
-          fi
-
-      - name: Verify required tools and IBM Cloud login
-        run: |
-          for tool in go terraform kubectl helm jq ibmcloud; do
-            command -v "${tool}" >/dev/null || { echo "Missing required tool: ${tool}" >&2; exit 1; }
-          done
-          ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
-
-      - name: Validate Terraform fixtures and resources
-        run: |
-          for dir in tests/resources tests/fixtures/restore-hooks; do
-            echo "=== Validating ${dir} ==="
-            terraform -chdir="${dir}" init -backend=false
-            terraform -chdir="${dir}" validate
-          done
-
-      - name: Compile and vet Go E2E suite
-        working-directory: tests
-        run: |
-          go test -c -o /dev/null .
-          go vet ./...
-
-  # TEMPORARY WORKAROUND — remove before merging PR #93.
-  run-e2e-pr-waves:
-    needs: preflight
-    if: github.event_name == 'pull_request' && github.event.label.name == 'run-other-e2e'
-    name: "E2E Wave: ${{ matrix.wave.name }}"
-    runs-on: ubuntu-latest
-    timeout-minutes: 330
-    container:
-      image: icr.io/goldeneye_images/goldeneye-ci-image:stable
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        # Final 2 tests across runs 51230087541 + 51646287368 + 51739193428.
-        # - wave-17-dsc-vpc-file stays skipped (BRS DSC chart 7.3.13 init_pv.sh 'cp -a' bug on RHCOS + NFSv4).
-        # - wave-11-new-brs-instance stays skipped (allowlisted account requires 'custom-prov-code' HTTP 422).
-        wave:
-          - name: wave-10-advanced-policies
-            regex: "^TestRunFullyConfigurableAdvancedPolicies$"
-          - name: wave-19-iks-dsc-file-block
-            regex: "^TestRunFullyConfigurableIKSDSCFileAndBlock$"
-    env:
-      TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
-      IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
-      IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
-      GODEBUG: http2client=0
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.head_ref }}
-          fetch-depth: 0
-          submodules: recursive
-
-      - name: Configure git safe.directory and verify tools
-        run: |
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          for tool in go terraform kubectl helm jq ibmcloud; do
-            command -v "${tool}" >/dev/null || { echo "Missing required tool: ${tool}" >&2; exit 1; }
-          done
-          ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
-
-      - name: Run E2E wave
-        working-directory: tests
-        env:
-          WAVE_NAME: ${{ matrix.wave.name }}
-          TEST_REGEX: ${{ matrix.wave.regex }}
-        run: |
-          set -o pipefail
-          go test -run "${TEST_REGEX}" -count=1 -v -timeout 240m . 2>&1 | tee "${RUNNER_TEMP}/${WAVE_NAME}.log"
-
-      - name: Upload wave log artifact
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: e2e-log-${{ matrix.wave.name }}
-          path: ${{ runner.temp }}/${{ matrix.wave.name }}.log
-          retention-days: 7
