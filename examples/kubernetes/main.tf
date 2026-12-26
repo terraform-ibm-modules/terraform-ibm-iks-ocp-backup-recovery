@@ -120,7 +120,7 @@ locals {
 module "iks_base" {
   count                               = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
   source                              = "terraform-ibm-modules/base-iks-vpc/ibm"
-  version                             = "1.3.11"
+  version                             = "1.3.12"
   resource_group_id                   = module.resource_group.resource_group_id
   region                              = var.region
   resource_tags                       = var.resource_tags
@@ -233,7 +233,7 @@ resource "time_sleep" "wait_operators" {
 
 module "brs_instance" {
   source  = "terraform-ibm-modules/backup-recovery/ibm"
-  version = "2.0.1"
+  version = "2.0.3"
   providers = {
     ibm = ibm
   }
