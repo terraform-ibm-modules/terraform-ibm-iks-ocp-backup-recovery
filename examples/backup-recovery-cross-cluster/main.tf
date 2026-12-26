@@ -182,9 +182,10 @@ resource "ibm_container_vpc_cluster" "source_cluster" {
 # Install / upgrade vpc-block-csi-driver to 5.2 on the source cluster immediately
 # after it is created. Must complete before backup module runs.
 resource "ibm_container_addons" "source_cluster_addons" {
-  count      = var.source_cluster_name_id == null ? 1 : 0
-  cluster    = ibm_container_vpc_cluster.source_cluster[0].name
-  depends_on = [ibm_container_vpc_cluster.source_cluster]
+  count             = var.source_cluster_name_id == null ? 1 : 0
+  cluster           = ibm_container_vpc_cluster.source_cluster[0].name
+  manage_all_addons = false
+  depends_on        = [ibm_container_vpc_cluster.source_cluster]
 
   addons {
     name    = "vpc-block-csi-driver"
@@ -226,9 +227,10 @@ resource "ibm_container_vpc_cluster" "target_cluster" {
 # Install / upgrade vpc-block-csi-driver to 5.2 on the target cluster immediately
 # after it is created. Must complete before recovery module runs.
 resource "ibm_container_addons" "target_cluster_addons" {
-  count      = var.target_cluster_name_id == null ? 1 : 0
-  cluster    = ibm_container_vpc_cluster.target_cluster[0].name
-  depends_on = [ibm_container_vpc_cluster.target_cluster]
+  count             = var.target_cluster_name_id == null ? 1 : 0
+  cluster           = ibm_container_vpc_cluster.target_cluster[0].name
+  manage_all_addons = false
+  depends_on        = [ibm_container_vpc_cluster.target_cluster]
 
   addons {
     name    = "vpc-block-csi-driver"
@@ -245,49 +247,17 @@ resource "ibm_container_addons" "target_cluster_addons" {
 # Existing cluster addon upgrade (only when existing clusters are provided)
 ##############################################################################
 
-# For existing source cluster: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_source_cluster_addons" {
-  count   = var.source_cluster_name_id != null ? 1 : 0
-  cluster = var.source_cluster_name_id
-}
-
-data "ibm_container_addons" "existing_target_cluster_addons" {
-  count   = var.target_cluster_name_id != null ? 1 : 0
-  cluster = var.target_cluster_name_id
-}
-
-locals {
-  existing_source_addons_map = var.source_cluster_name_id != null ? {
-    for addon in try(data.ibm_container_addons.existing_source_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_source_addons = var.source_cluster_name_id != null ? merge(
-    local.existing_source_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-
-  existing_target_addons_map = var.target_cluster_name_id != null ? {
-    for addon in try(data.ibm_container_addons.existing_target_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_target_addons = var.target_cluster_name_id != null ? merge(
-    local.existing_target_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
-
+# For existing clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "existing_source_cluster_addons_upgrade" {
-  count      = var.source_cluster_name_id != null ? 1 : 0
-  cluster    = var.source_cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_source_cluster_addons]
+  count             = var.source_cluster_name_id != null ? 1 : 0
+  cluster           = var.source_cluster_name_id
+  manage_all_addons = false
 
-  dynamic "addons" {
-    for_each = local.merged_source_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 
   lifecycle {
@@ -296,16 +266,13 @@ resource "ibm_container_addons" "existing_source_cluster_addons_upgrade" {
 }
 
 resource "ibm_container_addons" "existing_target_cluster_addons_upgrade" {
-  count      = var.target_cluster_name_id != null ? 1 : 0
-  cluster    = var.target_cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_target_cluster_addons]
+  count             = var.target_cluster_name_id != null ? 1 : 0
+  cluster           = var.target_cluster_name_id
+  manage_all_addons = false
 
-  dynamic "addons" {
-    for_each = local.merged_target_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 
   lifecycle {
@@ -422,9 +389,13 @@ resource "kubernetes_stateful_set_v1" "source_app" {
           command = ["sh", "-c"]
           args = [
             <<-EOT
-              echo 'Generating cross-cluster backup test data...'
-              dd if=/dev/urandom of=/data/testfile.dat bs=1M count=100
-              echo "Backup test data - $(date)" > /data/backup-info.txt
+              if [ ! -f /data/backup-info.txt ]; then
+                echo 'Generating cross-cluster backup test data...'
+                dd if=/dev/urandom of=/data/testfile.dat bs=1M count=100
+                echo "Backup test data - $(date)" > /data/backup-info.txt
+              else
+                echo 'Restored backup data already present — skipping regeneration'
+              fi
               echo 'Init container complete'
             EOT
           ]

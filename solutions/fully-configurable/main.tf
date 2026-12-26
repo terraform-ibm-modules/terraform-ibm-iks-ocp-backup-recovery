@@ -5,6 +5,11 @@ locals {
 
   # --- Recovery mode detection ---
   is_full_recovery = var.deployment_mode == "full_backup_recovery"
+
+  # --- BRS instance provisioning mode ---
+  # Matches module.brs_instance's own inference: when create_new_brs_instance is
+  # null, a new BRS instance is created if existing_brs_instance_crn is null/empty.
+  is_new_brs_instance = coalesce(var.create_new_brs_instance, var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "")
 }
 # Retrieve information about an existing VPC cluster
 # Uses ibm.source_cluster provider — source account in cross-account deployments.
@@ -46,49 +51,21 @@ data "ibm_container_cluster_config" "cluster_config" {
 # VPC Block CSI Driver Addon Upgrade (VPC clusters only, always-on)
 ##############################################################################
 
-# Fetch the full list of currently installed addons on the source cluster.
-# Always runs for VPC clusters — vpc_block_csi_driver_version is non-nullable
-# so it always has a value (default "5.2"). Skipped for Classic clusters.
-data "ibm_container_addons" "source_cluster_addons" {
-  count    = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
-  provider = ibm.source_cluster
-  cluster  = var.source_cluster_id
-
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster]
-}
-
-locals {
-  # Build a map of existing addons keyed by name, then override vpc-block-csi-driver
-  # with the target version.  All other addons are preserved as-is.
-  # When the addon is not yet installed, it is added fresh.
-  existing_addons_map = local.is_vpc && var.manage_vpc_block_csi_addon ? {
-    for addon in try(data.ibm_container_addons.source_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-
-  merged_addons = local.is_vpc && var.manage_vpc_block_csi_addon ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = var.vpc_block_csi_driver_version }
-  ) : {}
-}
-
-# Re-declare all addons with vpc-block-csi-driver pinned to the target version.
-# ibm_container_addons manages the full addon set — all addons from the data
-# source are included so nothing is removed unintentionally.
+# Manage only vpc-block-csi-driver with manage_all_addons = false so other
+# cluster addons (e.g. openshift-data-foundation, vpc-file-csi-driver) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "source_cluster_addons" {
-  count    = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
-  provider = ibm.source_cluster
-  cluster  = var.source_cluster_id
+  count             = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
+  provider          = ibm.source_cluster
+  cluster           = var.source_cluster_id
+  manage_all_addons = false
 
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = var.vpc_block_csi_driver_version
   }
 
-  depends_on = [data.ibm_container_addons.source_cluster_addons]
+  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster]
 }
 
 module "existing_brs_crn_parser" {
@@ -182,7 +159,11 @@ module "source_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  # When provisioning a brand-new BRS instance in the same apply, brs_connector_metadata
+  # is unknown at plan time, which makes helm_release.version unknown and causes Helm v3
+  # OCI chart lookup to fail at plan time. Passing null lets cluster_prep fall back to
+  # its plan-time-static default chart version (unless var.dsc_chart_uri is explicitly set).
+  brs_connector_metadata = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -224,14 +205,16 @@ module "protect_cluster" {
   brsagent_token = module.source_cluster_prep.brsagent_token
 
   # DSC Settings referenced during registration/discovery
-  dsc_chart_uri             = var.dsc_chart_uri
-  dsc_name                  = var.dsc_name
-  dsc_namespace             = var.dsc_namespace
-  datamover_service_type    = var.datamover_service_type
-  datamover_hostport_number = var.datamover_hostport_number
-  datamover_tolerations     = var.datamover_tolerations
-  registration_images       = var.registration_images
-  enable_auto_protect       = var.enable_auto_protect
+  dsc_chart_uri                        = var.dsc_chart_uri
+  dsc_name                             = var.dsc_name
+  dsc_namespace                        = var.dsc_namespace
+  datamover_service_type               = var.datamover_service_type
+  datamover_hostport_number            = var.datamover_hostport_number
+  datamover_tolerations                = var.datamover_tolerations
+  registration_images                  = var.registration_images
+  upgrade_mode                         = var.upgrade_mode
+  approve_kubernetes_component_upgrade = var.approve_kubernetes_component_upgrade
+  enable_auto_protect                  = var.enable_auto_protect
 
   # Backup Policy & Groups
   auto_protect_policy_name = var.auto_protect_policy_name
@@ -359,7 +342,7 @@ module "brs_s2s_auth" {
 # Uses ensure_vpe.sh so the gateway is never destroyed by terraform destroy.
 
 locals {
-  brs_vpe_subnet_ids = local.brs_vpe_active ? join(",", [for s in local.resolved_vpc_subnets : s.id]) : ""
+  brs_vpe_subnet_ids = local.brs_vpe_active ? join(",", sort([for s in local.resolved_vpc_subnets : s.id])) : ""
 }
 
 resource "terraform_data" "brs_vpe" {
@@ -525,7 +508,7 @@ module "target_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_target_connection[0].registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)
@@ -567,14 +550,16 @@ module "target_cluster_registration" {
   brsagent_token = module.target_cluster_prep[0].brsagent_token
 
   # DSC settings referenced during registration
-  dsc_chart_uri             = var.dsc_chart_uri
-  dsc_name                  = var.dsc_name
-  dsc_namespace             = var.dsc_namespace
-  datamover_service_type    = var.datamover_service_type
-  datamover_hostport_number = var.datamover_hostport_number
-  datamover_tolerations     = var.datamover_tolerations
-  registration_images       = var.registration_images
-  enable_auto_protect       = false # Don't auto-protect target cluster
+  dsc_chart_uri                        = var.dsc_chart_uri
+  dsc_name                             = var.dsc_name
+  dsc_namespace                        = var.dsc_namespace
+  datamover_service_type               = var.datamover_service_type
+  datamover_hostport_number            = var.datamover_hostport_number
+  datamover_tolerations                = var.datamover_tolerations
+  registration_images                  = var.registration_images
+  upgrade_mode                         = var.upgrade_mode
+  approve_kubernetes_component_upgrade = var.approve_kubernetes_component_upgrade
+  enable_auto_protect                  = false # Don't auto-protect target cluster
 
   # No protection groups for target (it's just a recovery destination)
   protection_groups = null
@@ -627,7 +612,7 @@ data "ibm_is_security_group" "target_kube_vpeg_sg" {
 # Uses ensure_vpe.sh so the gateway is never destroyed by terraform destroy.
 
 locals {
-  target_brs_vpe_subnet_ids = local.target_brs_vpe_active ? join(",", [for s in local.target_resolved_vpc_subnets : s.id]) : ""
+  target_brs_vpe_subnet_ids = local.target_brs_vpe_active ? join(",", sort([for s in local.target_resolved_vpc_subnets : s.id])) : ""
 }
 
 resource "terraform_data" "target_brs_vpe" {
@@ -703,16 +688,34 @@ resource "terraform_data" "wait_for_backup" {
     # string) so that a null/unknown value at plan time does not cause
     # "Cannot include a null value in a string template".
     protection_group_id = local.recovery_pg_id
+    source_id           = try(split("::", module.protect_cluster.source_registration_id)[1], "")
   }
 
   provisioner "local-exec" {
-    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' $BRS_PG_ID '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /dev/null"
+    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' \"$BRS_PG_ID\" '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /tmp/backup_run_out_${self.id}.json"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
       BRS_PG_ID        = self.input.protection_group_id
+      BRS_SOURCE_ID    = self.input.source_id
     }
   }
+}
+
+# Read wait_for_backup_run.sh JSON output ({snapshot_id, run_id, protection_group_id})
+# into Terraform state using the same file() handoff pattern as recovery_id.
+resource "terraform_data" "backup_run_result" {
+  count = local.is_full_recovery ? 1 : 0
+
+  triggers_replace = [terraform_data.wait_for_backup[0].id]
+
+  input = try(jsondecode(file("/tmp/backup_run_out_${terraform_data.wait_for_backup[0].id}.json")), {})
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+
+  depends_on = [terraform_data.wait_for_backup]
 }
 
 # Give BRS time to index the snapshot after the backup run completes.
@@ -723,26 +726,77 @@ resource "time_sleep" "wait_for_snapshot_visibility" {
   create_duration = "60s"
 }
 
-# Cluster-level object ID for the snapshot lookup. Same IKS/OCP match rule as
-# the root module's cluster_nodes local: IKS uses the cluster node's own
-# protection_source[0].id, OCP uses a namespace child's parent_id.
+# Object ID for the snapshot lookup. Prefer an explicit namespace object from
+# the recovery protection group (BRS stores Kubernetes object snapshots on the
+# protected namespace/object ID as well as or instead of the cluster node), then
+# fall back to the cluster-level node ID using the same IKS/OCP match rule as
+# the root module's cluster_nodes local.
 locals {
-  snapshot_source_id = tostring(tonumber(split("::", module.protect_cluster.source_registration_id)[1]))
+  snapshot_source_id            = tostring(tonumber(split("::", module.protect_cluster.source_registration_id)[1]))
+  recovery_pg_obj               = local.recovery_pg_name != null ? try([for pg in coalesce(var.protection_groups, []) : pg if pg.name == local.recovery_pg_name][0], null) : null
+  recovery_pg_first_object_id   = try(tonumber(local.recovery_pg_obj.objects[0].id), null)
+  recovery_pg_first_object_name = try(local.recovery_pg_obj.objects[0].name, null)
 
-  snapshot_object_id = try([
+  snapshot_namespace_object_id = local.recovery_pg_first_object_name != null ? try(flatten([
+    for env in try(module.protect_cluster.protection_sources.protection_sources, []) : [
+      for cluster_node in(env.nodes != null ? env.nodes : []) : [
+        for ns_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+        tonumber(ns_node.protection_source[0].id)
+        if ns_node.protection_source != null &&
+        length(ns_node.protection_source) > 0 &&
+        try(ns_node.protection_source[0].name, "") == local.recovery_pg_first_object_name
+      ]
+      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 && (
+        # IKS path — source_id is the cluster node's own object ID
+        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id ||
+        # OCP path — source_id appears as parent_id on one of the cluster's namespace children
+        anytrue([
+          for namespace_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+          namespace_node.protection_source != null &&
+          length(namespace_node.protection_source) > 0 &&
+          tostring(try(namespace_node.protection_source[0].parent_id, "")) == local.snapshot_source_id
+        ])
+      )
+    ]
+  ])[0], null) : null
+
+  snapshot_cluster_object_id = try(flatten([
     for env in try(module.protect_cluster.protection_sources.protection_sources, []) : [
       for cluster_node in(env.nodes != null ? env.nodes : []) :
       tonumber(cluster_node.protection_source[0].id)
-      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 &&
-      tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id
+      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 && (
+        # IKS path — source_id is the cluster node's own object ID
+        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id ||
+        # OCP path — source_id appears as parent_id on one of the cluster's namespace children
+        anytrue([
+          for namespace_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :
+          namespace_node.protection_source != null &&
+          length(namespace_node.protection_source) > 0 &&
+          tostring(try(namespace_node.protection_source[0].parent_id, "")) == local.snapshot_source_id
+        ])
+      )
     ]
-  ][0][0], null)
+  ])[0], null)
+
+  snapshot_object_id = try(coalesce(
+    local.recovery_pg_first_object_id,
+    local.snapshot_namespace_object_id,
+    local.snapshot_cluster_object_id
+  ), null)
+
+  # Plan-time-static flag: true only when the recovery PG specifies an explicit
+  # object ID or name. Must NOT reference protection_sources (known after apply).
+  has_explicit_snapshot_object = local.recovery_pg_first_object_id != null || local.recovery_pg_first_object_name != null
 }
 
-# Snapshots of the cluster object taken by the backup run that wait_for_backup
-# polled. Read from BRS, so the snapshot ID lives in Terraform state.
+# Snapshots of the explicitly configured object taken by the backup run that
+# wait_for_backup polled. Skipped for Auto-Protect (no explicit object) where
+# BRS indexes snapshots on individual namespaces rather than the cluster node;
+# those runs read snapshot_id / protection_group_id from backup_run_result.
+# No postcondition here: postconditions re-evaluate during refresh/destroy and
+# would block teardown if snapshots are empty or already deleted.
 data "ibm_backup_recovery_object_snapshots" "latest" {
-  count = local.is_full_recovery ? 1 : 0
+  count = local.is_full_recovery && local.has_explicit_snapshot_object ? 1 : 0
 
   object_id       = local.snapshot_object_id
   x_ibm_tenant_id = module.protect_cluster.brs_tenant_id
@@ -750,18 +804,14 @@ data "ibm_backup_recovery_object_snapshots" "latest" {
   region          = local.region
 
   depends_on = [time_sleep.wait_for_snapshot_visibility]
-
-  lifecycle {
-    postcondition {
-      condition     = length(self.snapshots) > 0
-      error_message = "No snapshot found for object ${local.snapshot_object_id} after the backup run. Increase the wait or check BRS."
-    }
-  }
 }
 
 locals {
   snapshot_data = local.is_full_recovery ? {
-    snapshot_id = data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].id
+    snapshot_id = try(coalesce(
+      try(data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].id, ""),
+      try(tostring(terraform_data.backup_run_result[0].output.snapshot_id), "")
+    ), "")
   } : null
 }
 
@@ -804,12 +854,18 @@ resource "terraform_data" "recovery_trigger" {
   }
 
   input = {
-    url               = module.protect_cluster.brs_instance_url
-    tenant            = module.protect_cluster.brs_tenant_id
-    endpoint_type     = var.brs_endpoint_type
-    instance_id       = module.protect_cluster.brs_instance_guid
-    api_key           = sensitive(var.ibmcloud_api_key)
-    pg_id             = local.recovery_pg_id
+    url           = module.protect_cluster.brs_instance_url
+    tenant        = module.protect_cluster.brs_tenant_id
+    endpoint_type = var.brs_endpoint_type
+    instance_id   = module.protect_cluster.brs_instance_guid
+    api_key       = sensitive(var.ibmcloud_api_key)
+    # When enable_auto_protect = true with no explicit protection_groups, local.recovery_pg_id is ""
+    # because BRS creates AutoProtectK8s-* asynchronously. Fall back to the protection_group_id
+    # recorded on the latest snapshot or backup_run_result (stripping any "<tenant>::" prefix).
+    pg_id = local.recovery_pg_id != "" ? local.recovery_pg_id : try(coalesce(
+      try(reverse(split("::", data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].protection_group_id))[0], ""),
+      try(reverse(split("::", tostring(terraform_data.backup_run_result[0].output.protection_group_id)))[0], "")
+    ), "")
     namespace_prefix  = var.recovery_namespace_prefix
     target_source_id  = var.recovery_type == "cross-cluster" ? tostring(tonumber(split("::", module.target_cluster_registration[0].source_registration_id)[1])) : ""
     binaries_path     = "/tmp"
@@ -824,6 +880,7 @@ resource "terraform_data" "recovery_trigger" {
     # Capture only the last line of stdout (the recovery_id) so that
     # script progress/info lines written to stdout do not corrupt the file.
     command = <<-EOT
+      set -o pipefail
       ${path.module}/../../scripts/trigger_recovery.sh \
         '${self.input.url}' \
         '${self.input.tenant}' \
@@ -845,6 +902,8 @@ resource "terraform_data" "recovery_trigger" {
 
   depends_on = [
     data.ibm_backup_recovery_object_snapshots.latest,
+    terraform_data.backup_run_result,
+    time_sleep.wait_for_snapshot_visibility,
     terraform_data.wait_for_backup,
     module.target_cluster_registration,
     time_sleep.wait_for_target_registration,
@@ -904,12 +963,9 @@ resource "terraform_data" "wait_for_recovery_completion" {
   }
 
   provisioner "local-exec" {
-    # on_failure = continue: recovery runs asynchronously in BRS. If the
-    # Schematics job wall-clock timeout kills this poller before recovery
-    # finishes, the apply still succeeds. The recovery_id is in state and
-    # the BRS UI shows live status.
-    on_failure = continue
-
+    # Explicit BRS failures (Failed/Canceled/empty recovery_id/API errors) fail
+    # apply. ALLOW_TIMEOUT_CONTINUE = "true" lets apply finish gracefully only
+    # if polling hits timeout_minutes while recovery is still running in BRS.
     command = <<-EOT
       ${path.module}/../../scripts/wait_for_recovery_completion.sh \
         '${self.input.url}' \
@@ -922,7 +978,8 @@ resource "terraform_data" "wait_for_recovery_completion" {
         '${self.input.binaries_path}'
     EOT
     environment = {
-      IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY       = self.input.api_key # pragma: allowlist secret
+      ALLOW_TIMEOUT_CONTINUE = "true"
     }
   }
 

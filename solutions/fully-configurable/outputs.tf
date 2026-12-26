@@ -68,14 +68,14 @@ output "recovery_namespace_prefix" {
 
 # Cross-Cluster Recovery Outputs
 output "target_cluster_registration_id" {
-  description = "Registration ID of the target cluster (cross-cluster recovery only)"
-  value       = local.is_full_recovery && var.recovery_type == "cross-cluster" ? module.target_cluster_registration[0].source_registration_id : null
+  description = "Registration ID of the target cluster (cross-cluster recovery or connected_component mode)"
+  value       = local.deploy_target_cluster ? module.target_cluster_registration[0].source_registration_id : null
   sensitive   = true
 }
 
 output "target_cluster_connection_id" {
-  description = "Connection ID for the target cluster (cross-cluster recovery only)"
-  value       = local.is_full_recovery && var.recovery_type == "cross-cluster" ? module.target_cluster_registration[0].connection_id : null
+  description = "Connection ID for the target cluster (cross-cluster recovery or connected_component mode)"
+  value       = local.deploy_target_cluster ? module.target_cluster_registration[0].connection_id : null
   sensitive   = true
 }
 
@@ -91,4 +91,9 @@ output "recovery_status" {
 output "brs_vpe_ips" {
   description = "Map of VPE gateway name to reserved IP addresses. Populated only when create_source_cluster_brs_vpe_gateway = true; empty map otherwise. Note: VPE is created via fire-and-forget script and IPs are not tracked in Terraform state."
   value       = local.brs_vpe_active ? { (local.brs_vpe_name_resolved) = [] } : {}
+}
+
+output "kubernetes_component_upgrade_message" {
+  description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
+  value       = module.protect_cluster.kubernetes_component_upgrade_message
 }

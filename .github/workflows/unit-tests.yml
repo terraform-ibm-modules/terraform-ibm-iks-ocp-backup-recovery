@@ -1,0 +1,57 @@
+name: Unit Tests
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  terraform-unit-tests:
+    name: Terraform Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.14.9"
+          terraform_wrapper: false
+
+      - name: Run root module unit tests
+        run: |
+          terraform init -backend=false
+          terraform test -test-directory=tests/unit
+
+      - name: Run fully-configurable DA unit tests
+        working-directory: solutions/fully-configurable
+        run: |
+          terraform init -backend=false
+          terraform test -test-directory=tests/unit
+
+      - name: Validate test fixtures and resources
+        run: |
+          for dir in tests/resources tests/fixtures/restore-hooks; do
+            echo "=== Validating ${dir} ==="
+            terraform -chdir="${dir}" init -backend=false
+            terraform -chdir="${dir}" validate
+          done
+
+  script-unit-tests:
+    name: Shell Script Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run shellcheck on test suite
+        run: shellcheck -x tests/scripts/test_scripts.sh
+
+      - name: Run shell script unit tests
+        run: bash tests/scripts/test_scripts.sh

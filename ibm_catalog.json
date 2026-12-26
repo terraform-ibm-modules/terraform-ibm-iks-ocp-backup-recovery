@@ -533,6 +533,28 @@
               }
             },
             {
+              "key": "upgrade_mode",
+              "display_name": "Kubernetes Component Upgrade Mode",
+              "options": [
+                {
+                  "displayname": "Manual (kManual)",
+                  "value": "kManual"
+                },
+                {
+                  "displayname": "Always Ask (kAlwaysAsk)",
+                  "value": "kAlwaysAsk"
+                },
+                {
+                  "displayname": "Always Allow (kAlwaysAllow)",
+                  "value": "kAlwaysAllow"
+                }
+              ]
+            },
+            {
+              "key": "approve_kubernetes_component_upgrade",
+              "display_name": "Approve Kubernetes Component Upgrade"
+            },
+            {
               "key": "access_tags",
               "display_name": "Access Tags"
             },

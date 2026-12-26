@@ -11,7 +11,9 @@ This guide covers upgrading to the new major version of `terraform-ibm-iks-ocp-b
 4. **Root module outputs removed.** `brs_vpe_ips` and `s2s_auth_policies` are no longer output by the root module.
 5. **Provider alias removed.** `configuration_aliases = [ibm.cluster]` was removed from the root module's `version.tf`.
 6. **Execution stages.** The new `execution_stage` input (`cluster_prep`, `brs_management`, `all`, `custom`) splits the work into stages.
-7. **IBM Cloud Provider minimum version.** The minimum required IBM Cloud provider version is now `>= 2.10.0, < 3.0.0` (raised to support `ibm_backup_recovery_connectors_metadata`).
+7. **IBM Cloud Provider minimum version.** The minimum required IBM Cloud provider version is now `>= 2.12.0, < 3.0.0` (exact pin `2.12.0` in `solutions/fully-configurable`) to support IBM BaaS 7.3.13 features (`label_names`, `cluster_scoped_resource_inclusion_policy`, `upgrade_mode`, `restore_hooks`, `ibm_backup_recovery_kubernetes_component_upgrade_action`, and `ibm_backup_recovery_connectors_metadata`).
+8. **Breaking type change on `label_ids` and `exclude_label_ids` (Root & DA).** In `protection_groups[*]`, `label_ids` and `exclude_label_ids` changed from `list(number)` to 2D `list(list(number))` (inner list = AND, outer list = OR) to match `ibm` provider `v2.12.0`. Update existing callers from `[123, 456]` to `[[123, 456]]`, or migrate to `label_names` / `exclude_label_names`.
+9. **New validation on `auto_protect_policy_name` (DA).** When `enable_auto_protect = true`, `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = "Basic", create_new_policy = false }`).
 
 ## Step 1: Create the BRS instance
 
@@ -76,7 +78,28 @@ Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes t
 | `dsc_chart_uri` | Now optional (`default = null`). When null, the chart URI is dynamically discovered from `brs_connector_metadata` or the Backup & Recovery Service connectors metadata API, with static plan-time resolution fallback. Explicit URI overrides remain supported. |
 | `brs_connector_metadata` | Optional (`default = null`) strongly-typed list of Kubernetes connector metadata entries from `module.brs_instance.brs_connector_metadata`. When provided, skips querying `connectors_metadata` inside this module so chart version discovery resolves at plan time alongside the BRS instance. |
 | `use_private_cluster_endpoint` | Optional (`default = false`). When `true`, registers the cluster with BRS using its private service endpoint URL even if `cluster_config_endpoint_type` is not `private` (for private-only VPC clusters with outbound traffic protection enabled). |
-| `registration_images` | Now an optional input (`default = null`) that defaults to the BRS server-side defaults, while allowing custom overrides. |
+| `registration_images` | Now an optional input (`default = null`) that defaults to the BRS server-side defaults, while allowing custom overrides. Must be `null` when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider `v2.12.0` and is not configurable here. |
+| `upgrade_mode` | Optional (`default = null`). Controls how BRS manages upgrades of source-side Kubernetes components: `'kManual'`, `'kAlwaysAsk'`, `'kAlwaysAllow'`, or `null` (API default `'kManual'`). When set to `'kAlwaysAsk'` or `'kAlwaysAllow'`, `registration_images` must be `null`. |
+| `approve_kubernetes_component_upgrade` | Optional (`bool`, `default = false`). One-shot action that triggers `ibm_backup_recovery_kubernetes_component_upgrade_action` to approve a pending component upgrade (toggle or taint to approve subsequent upgrades). |
+
+### Changed (BaaS 7.3.13 / `ibm` `v2.12.0`)
+
+- **`protection_groups[*]`**
+  - **Breaking:** `label_ids` and `exclude_label_ids` changed from `list(number)` to `list(list(number))` (inner list = AND, outer list = OR). Example:
+    ```hcl
+    # Before (v2.10.x)
+    label_ids = [123, 456]
+
+    # After (v2.12.0)
+    label_ids = [[123, 456]]
+    ```
+  - **Added:** `label_names` and `exclude_label_names` (`list(list(string))`) for name-based label selection (e.g. `[["kubernetes.io/metadata.name:my-app-ns"]]`).
+  - **Added:** `cluster_scoped_resource_inclusion_policy` (`kIncludeAll`, `kExcludeAll`, `kDependentOnly`, or `kGranularSelection`).
+  - **Added:** `source_id` (`optional(number)`) for registering protection groups when `enable_brs_registration = false` in `execution_stage = "custom"`.
+- **`recoveries[*].kubernetes_params.recover_namespace_params`**
+  - **Added:** `kubernetes_target_params.objects[*].restore_hooks` (pre/post recovery hooks with `post_hook_error_policy` in `kFail`/`kContinue`, non-empty `label_selector`, `pre_recovery_hook_timeout_secs` in `31..10800`, and `wait_timeout_secs` disallowed when `wait_for_ready = false`).
+  - **Added:** `kubernetes_target_params.rename_recovered_namespaces_params` (`prefix`, `suffix`) and `kubernetes_target_params.recover_cluster_scoped_resources`.
+  - **Added:** `kubernetes_target_params.new_source_id` — required whenever `recover_to_new_source = true`.
 
 ## Deployable Architecture variables
 
@@ -104,19 +127,31 @@ New target-cluster inputs: `target_cluster_region`, `target_kube_type`, `target_
 
 New in this release:
 
-- `manage_vpc_block_csi_addon` (default `true`). Set to `false` if you manage the `vpc-block-csi-driver` addon outside this module.
+- `manage_vpc_block_csi_addon` (default `true`). Set to `false` if you manage the `vpc-block-csi-driver` addon outside this module. Note: `ibm_container_addons.source_cluster_addons` now sets `manage_all_addons = false` so it only manages `vpc-block-csi-driver` without disturbing existing cluster addons such as `openshift-data-foundation` or `vpc-file-csi-driver`.
 - `vpc_block_csi_driver_version` (default `5.2`).
 - `datamover_tolerations` (default `[{ operator = "Exists" }]`). Tolerations applied to the `cohesity-dm` DaemonSet so it can schedule on tainted worker nodes.
 - `datamover_service_type` (default `kHostPort`) and `datamover_hostport_number` (default `33769`).
 - `dsc_chart_uri` (default `null`). Allows dynamic discovery from BRS connectors metadata, or custom URI override.
-- `registration_images` (default `null`). Allows custom image overrides for the BRS registration components.
+- `registration_images` (default `null`). Allows custom image overrides for the BRS registration components (must be `null` when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`; `velero_kubevirt_plugin_image_location` is computed-only in `ibm` `v2.12.0`).
+- `upgrade_mode` (default `null`). Controls source-side Kubernetes component upgrades (`'kManual'`, `'kAlwaysAsk'`, `'kAlwaysAllow'`).
+- `approve_kubernetes_component_upgrade` (default `false`). One-shot approval action for pending Kubernetes component upgrades.
+- `protection_groups[*]` BaaS 7.3.13 updates: `label_ids` and `exclude_label_ids` changed from `list(number)` to `list(list(number))` (breaking); added `label_names`, `exclude_label_names`, `cluster_scoped_resource_inclusion_policy`, and `source_id`.
+- `auto_protect_policy_name` validation: when `enable_auto_protect = true`, the value must match an entry in `policies`.
 
 ## Outputs
+
+### Removed
 
 | Removed output | Replacement |
 |---|---|
 | `brs_vpe_ips` (root module) | Use the `brs_vpe_ips` output of the Deployable Architecture. |
 | `s2s_auth_policies` (root module) | Create the S2S IAM policy with `terraform-ibm-modules/s2s-auth/ibm`. See the examples. |
+
+### Added
+
+| New output | Description |
+|---|---|
+| `kubernetes_component_upgrade_message` (root module & DA) | Result message returned by `ibm_backup_recovery_kubernetes_component_upgrade_action` when `approve_kubernetes_component_upgrade = true`. |
 
 ## Validate
 

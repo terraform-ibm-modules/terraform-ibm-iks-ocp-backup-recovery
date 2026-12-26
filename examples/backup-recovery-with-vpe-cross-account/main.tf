@@ -182,9 +182,10 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
 # is created. Must complete before the backup module runs because DSC PVC
 # provisioning depends on the CSI driver.
 resource "ibm_container_addons" "vpc_cluster_addons" {
-  count    = var.cluster_name_id == null ? 1 : 0
-  provider = ibm.source
-  cluster  = ibm_container_vpc_cluster.vpc_cluster[0].name
+  count             = var.cluster_name_id == null ? 1 : 0
+  provider          = ibm.source
+  cluster           = ibm_container_vpc_cluster.vpc_cluster[0].name
+  manage_all_addons = false
 
   depends_on = [ibm_container_vpc_cluster.vpc_cluster]
 
@@ -214,38 +215,19 @@ data "ibm_is_subnet" "cluster_subnet" {
   identifier = local.cluster_subnet_ids[count.index]
 }
 
-# For existing clusters: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_cluster_addons" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster_data]
-}
-
-locals {
-  existing_addons_map = var.cluster_name_id != null ? {
-    for addon in try(data.ibm_container_addons.existing_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_addons = var.cluster_name_id != null ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
-
+# For existing clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
 resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_cluster_addons]
+  count             = var.cluster_name_id != null ? 1 : 0
+  provider          = ibm.source
+  cluster           = var.cluster_name_id
+  manage_all_addons = false
+  depends_on        = [data.ibm_container_vpc_cluster.vpc_cluster_data]
 
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 
   lifecycle {
@@ -398,15 +380,172 @@ module "backup_recovery" {
 
   protection_groups = [
     {
-      name        = "${var.prefix}-pg"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      description = "Backs up the brs-testing-10g namespace (StatefulSet with 20Gi VPC Block PVC)"
-      objects     = [{ name = "brs-testing-10g" }]
+      description = "Advanced label-filtered protection group for ${var.workload_namespace} in Asia/Kolkata timezone"
+
+      priority         = "kHigh"
+      qos_policy       = "kBackupSSD"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 2
+        minute    = 30
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          included_resources = [
+            "deployments",
+            "statefulsets",
+            "secrets"
+          ]
+          include_params = null
+        }
+      ]
+
+      include_params = {
+        label_combination_method = "OR"
+        label_vector = [
+          {
+            key   = "backup-enabled"
+            value = "true"
+          },
+          {
+            key   = "environment"
+            value = "production"
+          }
+        ]
+      }
+
+      exclude_params = {
+        label_combination_method = "AND"
+        label_vector = [
+          {
+            key   = "backup-exclude"
+            value = "true"
+          }
+        ]
+      }
+
+      alert_policy = {
+        backup_run_status = [
+          "kFailure",
+          "kSlaViolation",
+          "kWarning"
+        ]
+        alert_targets = [
+          {
+            email_address  = "backup-admin@example.com"
+            language       = "en-us"
+            recipient_type = "kTo"
+          }
+        ]
+        raise_object_level_failure_alert                    = true
+        raise_object_level_failure_alert_after_last_attempt = true
+        raise_object_level_failure_alert_after_each_attempt = false
+      }
+
+      sla = [
+        {
+          backup_run_type = "kIncremental"
+          sla_minutes     = 60
+        },
+        {
+          backup_run_type = "kFull"
+          sla_minutes     = 120
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 
   depends_on = [
-    module.source_cluster_prep
+    module.source_cluster_prep,
+    kubernetes_deployment_v1.test_workloads,
   ]
 }
 

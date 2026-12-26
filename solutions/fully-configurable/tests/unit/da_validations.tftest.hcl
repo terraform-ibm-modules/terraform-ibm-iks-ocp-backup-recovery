@@ -1,0 +1,1063 @@
+# Unit tests for solutions/fully-configurable DA input variable validations.
+# Run with: (cd solutions/fully-configurable && terraform test -test-directory=tests/unit)
+
+mock_provider "ibm" {
+  mock_data "ibm_iam_auth_token" {
+    defaults = {
+      # Header.Payload.Sig where Payload decodes to {"account":{"bss":"0123456789abcdef"}}
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6IjAwMDAwMDAwIn19.sig"
+    }
+  }
+
+  mock_data "ibm_resource_instance" {
+    defaults = {
+      id   = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+      crn  = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+      guid = "11111111-2222-3333-4444-555555555555"
+      extensions = {
+        "tenant-id"         = "mocktenant"
+        "endpoints.public"  = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+        "endpoints.private" = "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+        "cluster-endpoint"  = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+      }
+    }
+  }
+
+  mock_data "ibm_backup_recovery_connectors_metadata" {
+    defaults = {
+      k8s_connector_info_list = [
+        {
+          k8s_platform_type = "kRoksVpc"
+          helm_chart_oci_ref = [
+            { tag = "7.3.13-mock" }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_backup_recovery_protection_policies" {
+    defaults = {
+      policies = [
+        {
+          id   = "mock-basic-policy-id"
+          name = "Basic"
+        }
+      ]
+    }
+  }
+}
+
+mock_provider "ibm" {
+  alias = "source_cluster"
+  mock_data "ibm_iam_auth_token" {
+    defaults = {
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6IjAwMDAwMDAwIn19.sig"
+    }
+  }
+
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-south-1"
+              subnets = [
+                { id = "0717-mock-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_cluster" {
+    defaults = {
+      id                           = "mock-classic-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-classic-cluster-id::"
+      public_service_endpoint_url  = "https://c101.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c101.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name         = "dal10"
+              private_vlan = "1111111"
+              public_vlan  = "2222222"
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r006-mock-vpc"
+      zones = [
+        { name = "us-south-1", subnet_id = "0717-mock-subnet-1" }
+      ]
+    }
+  }
+
+  mock_data "ibm_is_subnet" {
+    defaults = {
+      id   = "0717-mock-subnet-1"
+      name = "mock-subnet-1"
+      zone = "us-south-1"
+      vpc  = "r006-mock-vpc"
+    }
+  }
+
+  mock_data "ibm_is_security_group" {
+    defaults = {
+      id = "r006-mock-sg"
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path  = "/tmp/mock-kubeconfig.yml"
+      host              = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      admin_certificate = "mock-cert"
+      admin_key         = "mock-key"
+      ca_certificate    = "mock-ca"
+    }
+  }
+}
+
+mock_provider "ibm" {
+  alias = "target_cluster"
+
+  mock_data "ibm_container_vpc_cluster" {
+    defaults = {
+      id                           = "mock-target-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-east:a/0123456789abcdef0123456789abcdef:mock-target-cluster-id::"
+      public_service_endpoint_url  = "https://c200.us-east.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c200.private.us-east.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-east-1"
+              subnets = [
+                { id = "0757-mock-target-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  mock_data "ibm_container_vpc_worker_pool" {
+    defaults = {
+      vpc_id = "r014-mock-target-vpc"
+      zones = [
+        { name = "us-east-1", subnet_id = "0757-mock-target-subnet-1" }
+      ]
+    }
+  }
+
+  mock_data "ibm_is_subnet" {
+    defaults = {
+      id   = "0757-mock-target-subnet-1"
+      name = "mock-target-subnet-1"
+      zone = "us-east-1"
+      vpc  = "r014-mock-target-vpc"
+    }
+  }
+
+  mock_data "ibm_is_security_group" {
+    defaults = {
+      id = "r014-mock-target-sg"
+    }
+  }
+
+  mock_data "ibm_container_cluster_config" {
+    defaults = {
+      config_file_path  = "/tmp/mock-target-kubeconfig.yml"
+      host              = "https://c200.private.us-east.containers.cloud.ibm.com:30000"
+      admin_certificate = "mock-target-cert"
+      admin_key         = "mock-target-key"
+      ca_certificate    = "mock-target-ca"
+    }
+  }
+}
+
+mock_provider "kubernetes" {}
+mock_provider "kubernetes" {
+  alias = "target"
+}
+mock_provider "helm" {}
+mock_provider "helm" {
+  alias = "target"
+}
+mock_provider "time" {}
+
+variables {
+  ibmcloud_api_key                 = "mock-api-key" # pragma: allowlist secret
+  source_cluster_id                = "mock-cluster-id"
+  source_cluster_resource_group_id = "mock-resource-group-id"
+  source_brs_connection_name       = "mock-conn"
+  source_connection_env_type       = "kRoksVpc"
+  source_kube_type                 = "openshift"
+  existing_brs_instance_crn        = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  region                           = "us-south"
+}
+
+run "invalid_provider_visibility_fails" {
+  command = plan
+
+  variables {
+    provider_visibility = "internal"
+  }
+
+  expect_failures = [var.provider_visibility]
+}
+
+run "invalid_deployment_mode_fails" {
+  command = plan
+
+  variables {
+    deployment_mode = "invalid_mode"
+  }
+
+  expect_failures = [var.deployment_mode]
+}
+
+run "missing_brs_instance_name_and_region_without_existing_crn_fails" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    brs_instance_name         = null
+    region                    = null
+  }
+
+  expect_failures = [
+    var.brs_instance_name,
+    var.region,
+  ]
+}
+
+run "policy_create_new_without_schedule_and_retention_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "incomplete-policy"
+        create_new_policy = true
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_retention_unit_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-unit-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 5
+          unit     = "Hours"
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_minute_frequency_below_7_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "too-frequent-policy"
+        create_new_policy = true
+        schedule = {
+          unit            = "Minutes"
+          minute_schedule = { frequency = 5 }
+        }
+        retention = {
+          duration = 2
+          unit     = "Days"
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_data_lock_mode_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-worm-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Strict"
+            unit     = "Days"
+            duration = 7
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_blackout_weekday_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-blackout-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        blackout_window = [
+          {
+            day        = "Mon"
+            start_time = { hour = 1, minute = 0 }
+            end_time   = { hour = 2, minute = 0 }
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_invalid_run_timeout_backup_type_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-timeout-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        run_timeouts = [
+          {
+            timeout_mins = 60
+            backup_type  = "kInvalidType"
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "policy_mismatched_tiering_cloud_platform_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "bad-tiering-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+        }
+        primary_backup_target_details = {
+          target_id = 123
+          tier_settings = [
+            {
+              cloud_platform = "AWS"
+              azure_tiering = {
+                tiers = [
+                  { tier_type = "kAzureTierCool", move_after = 30, move_after_unit = "Days" }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "full_recovery_with_multiple_pgs_requires_recovery_pg_name" {
+  command = plan
+
+  variables {
+    deployment_mode                = "full_backup_recovery"
+    recovery_protection_group_name = null
+    protection_groups = [
+      { name = "pg-1", policy_name = "Basic" },
+      { name = "pg-2", policy_name = "Basic" },
+    ]
+  }
+
+  expect_failures = [var.recovery_protection_group_name]
+}
+
+run "cross_cluster_recovery_requires_target_cluster_inputs" {
+  command = plan
+
+  variables {
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  expect_failures = [
+    var.target_cluster_id,
+    var.target_cluster_resource_group_id,
+  ]
+}
+
+run "invalid_recovery_wait_and_poll_bounds_fail" {
+  command = plan
+
+  variables {
+    recovery_wait_timeout_minutes  = 180
+    recovery_poll_interval_seconds = 5
+  }
+
+  expect_failures = [
+    var.recovery_wait_timeout_minutes,
+    var.recovery_poll_interval_seconds,
+  ]
+}
+
+run "invalid_target_kube_type_fails" {
+  command = plan
+
+  variables {
+    target_kube_type = "rancher"
+  }
+
+  expect_failures = [var.target_kube_type]
+}
+
+run "connected_component_mode_deploys_target_without_recovery" {
+  command = plan
+
+  override_module {
+    target = module.target_cluster_registration
+    outputs = {
+      source_registration_id = "mock-target-reg-id"
+      connection_id          = "mock-target-conn-id"
+    }
+  }
+
+  variables {
+    deployment_mode                  = "connected_component"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = length(module.brs_target_connection) == 1
+    error_message = "Expected target BRS connection in connected_component mode."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target cluster prep and registration modules in connected_component mode."
+  }
+
+  assert {
+    condition     = length(terraform_data.wait_for_backup) == 0 && length(terraform_data.recovery_trigger) == 0
+    error_message = "Backup polling and recovery trigger must not be created in connected_component mode."
+  }
+
+  assert {
+    condition     = length(ibm_backup_recovery_protection_source_refresh.post_recovery_refresh) == 0
+    error_message = "Post-recovery refresh must not be created in connected_component mode."
+  }
+
+  assert {
+    condition     = local.deploy_target_cluster == true && output.target_cluster_registration_id == "mock-target-reg-id" && output.target_cluster_connection_id == "mock-target-conn-id"
+    error_message = "Expected target_cluster_registration_id and target_cluster_connection_id outputs to be populated in connected_component mode."
+  }
+}
+
+run "full_recovery_with_multiple_pgs_selects_explicit_pg_name" {
+  command = plan
+
+  variables {
+    deployment_mode                = "full_backup_recovery"
+    recovery_type                  = "same-cluster"
+    enable_auto_protect            = false
+    recovery_protection_group_name = "pg-secondary"
+    protection_groups = [
+      { name = "pg-primary", policy_name = "Basic" },
+      { name = "pg-secondary", policy_name = "Basic" },
+    ]
+  }
+
+  assert {
+    condition     = output.recovery_protection_group_name == "pg-secondary"
+    error_message = "Expected recovery_protection_group_name output to select pg-secondary."
+  }
+
+  assert {
+    condition     = output.recovery_type == "same-cluster"
+    error_message = "Expected recovery_type output to be same-cluster."
+  }
+}
+
+run "heterogeneous_roks_to_iks_cross_cluster_recovery" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    source_kube_type                 = "openshift"
+    source_connection_env_type       = "kRoksVpc"
+    target_kube_type                 = "kubernetes"
+    target_connection_env_type       = "kIksVpc"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-iks-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = output.recovery_type == "cross-cluster"
+    error_message = "Expected recovery_type output to be cross-cluster."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target IKS prep and registration modules to be created for ROKS->IKS recovery."
+  }
+}
+
+run "heterogeneous_iks_to_roks_cross_cluster_recovery" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    source_kube_type                 = "kubernetes"
+    source_connection_env_type       = "kIksVpc"
+    target_kube_type                 = "openshift"
+    target_connection_env_type       = "kRoksVpc"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-roks-target-conn"
+    target_cluster_region            = "us-east"
+  }
+
+  assert {
+    condition     = output.recovery_type == "cross-cluster"
+    error_message = "Expected recovery_type output to be cross-cluster."
+  }
+
+  assert {
+    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
+    error_message = "Expected target ROKS prep and registration modules to be created for IKS->ROKS recovery."
+  }
+}
+
+run "advanced_protection_policies_worm_extended_blackout_timeouts" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "adv-worm-policy"
+        create_new_policy = true
+        schedule = {
+          unit          = "Weeks"
+          week_schedule = { day_of_week = ["Monday", "Thursday"] }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Administrative"
+            unit     = "Days"
+            duration = 1
+          }
+        }
+        extended_retention = [
+          {
+            schedule = {
+              unit      = "Weeks"
+              frequency = 1
+            }
+            retention = {
+              duration = 14
+              unit     = "Days"
+              data_lock_config = {
+                mode     = "Administrative"
+                unit     = "Days"
+                duration = 1
+              }
+            }
+            run_type = "Regular"
+          }
+        ]
+        blackout_window = [
+          {
+            day        = "Sunday"
+            start_time = { hour = 2, minute = 0, time_zone = "UTC" }
+            end_time   = { hour = 4, minute = 0, time_zone = "UTC" }
+          }
+        ]
+        run_timeouts = [
+          {
+            timeout_mins = 120
+            backup_type  = "kRegular"
+          }
+        ]
+      },
+      {
+        name              = "monthly-compliance-policy"
+        create_new_policy = true
+        schedule = {
+          unit           = "Months"
+          month_schedule = { day_of_month = 1 }
+        }
+        retention = {
+          duration = 30
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Compliance"
+            unit     = "Days"
+            duration = 7
+          }
+        }
+      },
+      {
+        name              = "Basic"
+        create_new_policy = false
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(var.policies) == 3
+    error_message = "Expected all 3 advanced and existing policy definitions to pass validation."
+  }
+
+  assert {
+    condition     = var.policies[0].retention.data_lock_config.mode == "Administrative" && length(var.policies[0].extended_retention) == 1 && length(var.policies[0].blackout_window) == 1 && length(var.policies[0].run_timeouts) == 1
+    error_message = "Expected WORM DataLock, extended_retention, blackout_window, and run_timeouts to be accepted."
+  }
+
+  assert {
+    condition     = var.policies[1].retention.data_lock_config.mode == "Compliance" && var.policies[2].create_new_policy == false
+    error_message = "Expected Compliance WORM policy and existing Basic policy lookup to be accepted."
+  }
+}
+
+run "create_new_brs_instance_without_existing_crn" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    create_new_brs_instance   = true
+    brs_instance_name         = "mock-new-brs-instance"
+    region                    = "us-south"
+    resource_tags             = ["env:test", "cov:18"]
+  }
+
+  assert {
+    condition     = length(module.existing_brs_crn_parser) == 0
+    error_message = "Expected existing_brs_crn_parser to be skipped when provisioning a new BRS instance."
+  }
+
+  assert {
+    condition     = local.region == "us-south"
+    error_message = "Expected local.region to fall back to var.region when existing_brs_instance_crn is null."
+  }
+
+  assert {
+    condition     = local.is_new_brs_instance == true
+    error_message = "Expected local.is_new_brs_instance to be true when create_new_brs_instance is true."
+  }
+}
+
+run "inferred_new_brs_instance_when_crn_null" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    create_new_brs_instance   = null
+    brs_instance_name         = "mock-inferred-brs"
+    region                    = "us-south"
+  }
+
+  assert {
+    condition     = local.is_new_brs_instance == true
+    error_message = "Expected local.is_new_brs_instance to infer true when both create_new_brs_instance and existing_brs_instance_crn are null."
+  }
+
+  assert {
+    condition     = length(module.existing_brs_crn_parser) == 0
+    error_message = "Expected existing_brs_crn_parser to be skipped for inferred new BRS instance creation."
+  }
+}
+
+run "cross_region_brs_multi_region_clusters_and_toggles" {
+  command = plan
+
+  variables {
+    deployment_mode                       = "connected_component"
+    existing_brs_instance_crn             = "crn:v1:bluemix:public:backup-recovery:us-south:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+    region                                = "us-south"
+    source_cluster_region                 = "eu-de"
+    target_cluster_region                 = "us-east"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    target_brs_connection_name            = "mock-target-xreg-conn"
+    manage_vpc_block_csi_addon            = false
+    create_source_cluster_brs_vpe_gateway = false
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = local.region == "us-south" && local.source_cluster_region_resolved == "eu-de" && local.target_cluster_region_resolved == "us-east"
+    error_message = "Expected BRS, source cluster, and target cluster regions to resolve independently."
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons) == 0
+    error_message = "Expected VPC Block CSI addon management to be skipped when manage_vpc_block_csi_addon = false."
+  }
+
+  assert {
+    condition     = length(terraform_data.brs_vpe) == 0
+    error_message = "Expected source VPE gateway to be skipped when create_source_cluster_brs_vpe_gateway = false."
+  }
+
+  assert {
+    condition     = length(terraform_data.target_brs_vpe) == 1 && terraform_data.target_brs_vpe[0].triggers_replace.region == "us-east"
+    error_message = "Expected target VPE gateway to be created targeting target_cluster_region (us-east)."
+  }
+}
+
+run "classic_to_vpc_cross_cluster_storage_class_mapping" {
+  command = plan
+
+  variables {
+    deployment_mode                       = "full_backup_recovery"
+    recovery_type                         = "cross-cluster"
+    source_cluster_id                     = "mock-classic-cluster-id"
+    source_kube_type                      = "kubernetes"
+    source_connection_env_type            = "kIksClassic"
+    target_kube_type                      = "kubernetes"
+    target_connection_env_type            = "kIksVpc"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    target_brs_connection_name            = "mock-vpc-target-conn"
+    target_cluster_region                 = "us-east"
+    create_source_cluster_brs_vpe_gateway = true
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = local.is_classic == true && local.is_vpc == false && local.target_is_vpc == true
+    error_message = "Expected Classic source and VPC target environment detection."
+  }
+
+  assert {
+    condition     = length(data.ibm_container_cluster.classic_cluster) == 1 && length(data.ibm_container_vpc_cluster.vpc_cluster) == 0 && length(ibm_container_addons.source_cluster_addons) == 0
+    error_message = "Expected classic_cluster lookup and skipped VPC Block CSI addon management for Classic source."
+  }
+
+  assert {
+    condition     = length(terraform_data.brs_vpe) == 0 && length(terraform_data.target_brs_vpe) == 1
+    error_message = "Expected source VPE to be skipped on Classic source while target VPE is created on VPC target."
+  }
+
+  assert {
+    condition     = var.recovery_storage_class_mapping["ibmc-block-silver"] == "ibmc-vpc-block-metro-5iops-tier" && length(terraform_data.recovery_trigger) == 1 && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "ibmc-vpc-block-metro-5iops-tier")
+    error_message = "Expected Classic->VPC recovery_storage_class_mapping to encode ibmc-block-silver -> ibmc-vpc-block-metro-5iops-tier into recovery_trigger."
+  }
+}
+
+run "kms_encrypted_storage_class_mapping" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-kms-target-conn"
+    target_cluster_region            = "us-east"
+    recovery_storage_class_mapping = {
+      "kms-block-src" = "kms-block-tgt"
+    }
+  }
+
+  assert {
+    condition     = length(terraform_data.recovery_trigger) == 1 && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "kms-block-src") && strcontains(terraform_data.recovery_trigger[0].input.storage_class_mapping_json, "kms-block-tgt")
+    error_message = "Expected custom KMS StorageClass mapping (kms-block-src -> kms-block-tgt) to be encoded into recovery_trigger."
+  }
+}
+
+run "invalid_upgrade_mode_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kInvalidMode"
+  }
+
+  expect_failures = [var.upgrade_mode]
+}
+
+run "upgrade_mode_with_registration_images_fails" {
+  command = plan
+
+  variables {
+    upgrade_mode = "kAlwaysAllow"
+    registration_images = {
+      data_mover = "icr.io/ext/brs/cohesity-datamover:7.3.13"
+    }
+  }
+
+  expect_failures = [var.upgrade_mode]
+}
+
+run "invalid_cluster_scoped_policy_fails" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                                     = "bad-policy-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kNotValid"
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "v212_label_names_cluster_scoped_and_upgrade_mode" {
+  command = plan
+
+  variables {
+    enable_auto_protect                  = false
+    upgrade_mode                         = "kAlwaysAsk"
+    approve_kubernetes_component_upgrade = true
+    protection_groups = [
+      {
+        name                                     = "v212-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kDependentOnly"
+        label_names                              = [["kubernetes.io/metadata.name:default"]]
+        exclude_label_names                      = [["backup-skip:true"]]
+      }
+    ]
+  }
+
+  assert {
+    condition     = contains(keys(module.protect_cluster.protection_group_ids), "v212-pg")
+    error_message = "Expected DA to wire label_names protection group 'v212-pg' into module.protect_cluster."
+  }
+}
+
+run "policy_worm_extended_retention_without_data_lock_fails" {
+  command = plan
+
+  variables {
+    policies = [
+      {
+        name              = "invalid-worm-ext-policy"
+        create_new_policy = true
+        schedule = {
+          unit         = "Days"
+          day_schedule = { frequency = 1 }
+        }
+        retention = {
+          duration = 7
+          unit     = "Days"
+          data_lock_config = {
+            mode     = "Administrative"
+            unit     = "Days"
+            duration = 1
+          }
+        }
+        extended_retention = [
+          {
+            schedule = {
+              unit      = "Weeks"
+              frequency = 1
+            }
+            retention = {
+              duration = 14
+              unit     = "Days"
+            }
+            run_type = "Regular"
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.policies]
+}
+
+run "vpc_block_csi_addon_manage_all_addons_false" {
+  command = plan
+
+  variables {
+    manage_vpc_block_csi_addon   = true
+    vpc_block_csi_driver_version = "5.2"
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons) == 1
+    error_message = "Expected ibm_container_addons.source_cluster_addons to be created for VPC cluster when manage_vpc_block_csi_addon = true."
+  }
+
+  assert {
+    condition     = ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
+    error_message = "Expected manage_all_addons = false so unrelated addons (e.g. ODF, vpc-file-csi-driver) and their parameters_json are preserved."
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons[0].addons) == 1 && one(ibm_container_addons.source_cluster_addons[0].addons).name == "vpc-block-csi-driver"
+    error_message = "Expected only vpc-block-csi-driver to be declared in source_cluster_addons."
+  }
+}
+
+run "iks_source_with_vpc_file_dsc_storage_class_cov34" {
+  command = plan
+
+  variables {
+    source_kube_type           = "kubernetes"
+    source_connection_env_type = "kIksVpc"
+    source_dsc_storage_class   = "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+  }
+
+  assert {
+    condition     = local.is_vpc == true && local.is_classic == false
+    error_message = "Expected IKS VPC source cluster to resolve local.is_vpc = true and local.is_classic = false."
+  }
+
+  assert {
+    condition     = var.source_dsc_storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+    error_message = "Expected source_dsc_storage_class to accept VPC File StorageClass for IKS source cluster."
+  }
+
+  assert {
+    condition     = length(ibm_container_addons.source_cluster_addons) == 1 && ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
+    error_message = "Expected source_cluster_addons to preserve vpc-file-csi-driver via manage_all_addons = false."
+  }
+}
+
+run "full_backup_recovery_explicit_namespace_pg_snapshot_lookup" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    recovery_type       = "same-cluster"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "explicit-ns-pg"
+        policy_name = "Basic"
+        objects     = [{ name = "my-app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition     = local.recovery_pg_first_object_name == "my-app-ns"
+    error_message = "Expected local.recovery_pg_first_object_name to resolve to the explicit namespace object name."
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 1
+    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be planned for full_backup_recovery."
+  }
+}
+
+run "full_backup_recovery_auto_protect_uses_backup_run_result" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    recovery_type       = "same-cluster"
+    enable_auto_protect = true
+    protection_groups   = []
+  }
+
+  assert {
+    condition     = local.has_explicit_snapshot_object == false
+    error_message = "Expected local.has_explicit_snapshot_object to be false when Auto-Protect has no explicit protection_groups."
+  }
+
+  assert {
+    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 0
+    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be skipped for Auto-Protect full_backup_recovery."
+  }
+
+  assert {
+    condition     = length(terraform_data.backup_run_result) == 1
+    error_message = "Expected terraform_data.backup_run_result to be planned for Auto-Protect full_backup_recovery."
+  }
+}

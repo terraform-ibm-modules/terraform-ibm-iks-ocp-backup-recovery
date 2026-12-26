@@ -35,14 +35,14 @@ output "brs_private_hostname" {
 output "source_vpe_ips" {
   description = "Map of VPEG name → list of reserved IP addresses bound to each subnet in the source VPC."
   value = {
-    (local.source_vpe_name) = ibm_is_virtual_endpoint_gateway.source_vpe.ips[*].address
+    (local.source_vpe_name) = ibm_is_virtual_endpoint_gateway_ip.source_vpe[*].address
   }
 }
 
 output "target_vpe_ips" {
   description = "Map of VPEG name → list of reserved IP addresses bound to each subnet in the target VPC."
   value = {
-    (local.target_vpe_name) = ibm_is_virtual_endpoint_gateway.target_vpe.ips[*].address
+    (local.target_vpe_name) = ibm_is_virtual_endpoint_gateway_ip.target_vpe[*].address
   }
 }
 
@@ -118,4 +118,14 @@ output "recovery_command_example" {
     split("::", module.target_backup_recovery.source_registration_id)[1]
   ) : "Recovery disabled"
   sensitive = true
+}
+
+output "source_kubeconfig_file_path" {
+  description = "Local filesystem path to the source cluster admin kubeconfig."
+  value       = data.ibm_container_cluster_config.source_cluster_config.config_file_path
+}
+
+output "target_kubeconfig_file_path" {
+  description = "Local filesystem path to the target cluster admin kubeconfig."
+  value       = data.ibm_container_cluster_config.target_cluster_config.config_file_path
 }

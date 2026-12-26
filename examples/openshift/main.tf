@@ -195,8 +195,12 @@ data "ibm_container_cluster_config" "cluster_config" {
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on cluster and wait for ocp_base (which manages the
-# vpc-block-csi-driver addon) to fully complete before the backup module starts.
+# Sleep to allow RBAC sync on cluster and give the default vpc-block-csi-driver
+# addon a brief settling buffer before the backup module starts.
+# NOTE: Clusters enabling vpc-file-csi-driver or openshift-data-foundation (ODF)
+# should explicitly verify addon data-plane readiness (CSI controllers, node
+# DaemonSets, StorageClasses, and ODF StorageCluster/ocs-storagecluster phase=Ready)
+# before applying the backup/recovery module.
 resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,
@@ -271,10 +275,13 @@ module "backup_recover_protect_ocp" {
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
   use_private_cluster_endpoint = var.private_only
-  kube_type                    = "openshift"
-  ibmcloud_api_key             = var.ibmcloud_api_key
-  # enable_auto_protect is set to false to avoid issues when running terraform pipelines; in production set to true.
-  enable_auto_protect = false
+  # In private_only mode (Outbound Traffic Protection enabled), ocp_base and
+  # test_workloads already verify worker + CSI readiness; avoid blocking 90m on
+  # non-essential web console operator status keeping the cluster in "warning".
+  wait_till           = var.private_only ? "OneWorkerNodeReady" : "Normal"
+  kube_type           = "openshift"
+  ibmcloud_api_key    = var.ibmcloud_api_key
+  enable_auto_protect = true
   # Disable automatic tag addition to prevent drift with the ocp_base module
   add_cluster_tags = false
 
@@ -301,16 +308,26 @@ module "backup_recover_protect_ocp" {
   # ---- Backup Policy ----
   auto_protect_policy_name = "${var.prefix}-retention"
 
-  # Protect the test workload namespace. Referencing the namespace resource (not
-  # the literal string) ensures it exists before BRS source discovery resolves
-  # the object name to an ID. policy_name must match a policy created by
+  # Protect the multi-namespace test workloads. Referencing the namespace and PVC
+  # resources (not literal strings) ensures they exist before BRS source discovery
+  # resolves names to IDs. policy_name must match a policy created by
   # module.brs_instance above.
   protection_groups = [
     {
-      name        = "${var.prefix}-pg"
-      description = "Backup test workloads"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      priority    = "kHigh"
+      description = "Advanced label-filtered protection group in Asia/Kolkata timezone"
+
+      priority         = "kHigh"
+      qos_policy       = "kBackupSSD"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 2
+        minute    = 30
+        time_zone = "Asia/Kolkata"
+      }
 
       enable_indexing       = true
       leverage_csi_snapshot = true
@@ -319,15 +336,148 @@ module "backup_recover_protect_ocp" {
 
       objects = [
         {
-          name                        = kubernetes_namespace_v1.brs_testing.metadata[0].name
+          name                        = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
           backup_only_pvc             = false
           fail_backup_on_hook_failure = false
+          included_resources = [
+            "deployments",
+            "statefulsets",
+            "secrets"
+          ]
+          include_params = null
+        }
+      ]
+
+      include_params = {
+        label_combination_method = "OR"
+        label_vector = [
+          {
+            key   = "backup-enabled"
+            value = "true"
+          },
+          {
+            key   = "environment"
+            value = "production"
+          }
+        ]
+      }
+
+      exclude_params = {
+        label_combination_method = "AND"
+        label_vector = [
+          {
+            key   = "backup-exclude"
+            value = "true"
+          }
+        ]
+      }
+
+      alert_policy = {
+        backup_run_status = [
+          "kFailure",
+          "kSlaViolation",
+          "kWarning"
+        ]
+        alert_targets = [
+          {
+            email_address  = "backup-admin@example.com"
+            language       = "en-us"
+            recipient_type = "kTo"
+          }
+        ]
+        raise_object_level_failure_alert                    = true
+        raise_object_level_failure_alert_after_last_attempt = true
+        raise_object_level_failure_alert_after_each_attempt = false
+      }
+
+      sla = [
+        {
+          backup_run_type = "kIncremental"
+          sla_minutes     = 60
+        },
+        {
+          backup_run_type = "kFull"
+          sla_minutes     = 120
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
         }
       ]
     }
   ]
 
-  depends_on = [kubernetes_stateful_set_v1.brs_testing]
+  depends_on = [kubernetes_deployment_v1.test_workloads]
 }
 
 ##############################################################################

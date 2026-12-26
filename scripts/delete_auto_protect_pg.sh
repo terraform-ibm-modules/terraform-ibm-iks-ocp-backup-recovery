@@ -10,13 +10,16 @@ set -euo pipefail
 # pause + cancel + drain loop, then adds a final CLI delete.
 #
 # Usage: delete_auto_protect_pg.sh REGION TENANT PROTECTION_GROUP_ID BRS_ENDPOINT \
-#                                   [REGISTRATION_ID]
+#                                   [SOURCE_ID] [POLICY_ID]
 #   REGION               — IBM Cloud region (e.g. us-south)
 #   TENANT               — X-IBM-Tenant-Id value (e.g. mq9k8wzuwf/)
-#   PROTECTION_GROUP_ID  — full Terraform PG ID (tenant/::timestamp:id:id)
+#   PROTECTION_GROUP_ID  — full Terraform PG ID (tenant/::timestamp:id:id) or empty
+#                          when BRS created the group asynchronously after registration
 #   BRS_ENDPOINT         — BRS hostname without scheme/path
 #                          e.g. <guid>.<region>.backup-recovery.cloud.ibm.com
-#   REGISTRATION_ID      — accepted but ignored (snapshot expiry not implemented)
+#   SOURCE_ID            — optional registered source ID used for fallback lookup
+#                          when PROTECTION_GROUP_ID is empty
+#   POLICY_ID            — optional policy ID to narrow fallback PG list lookup
 #
 # Required env var:
 #   IBMCLOUD_API_KEY     — IBM Cloud API key
@@ -32,7 +35,7 @@ source "${SCRIPT_DIR}/common_utils.sh"
 # Arguments
 # ---------------------------------------------------------------------------
 if [ "$#" -lt 4 ]; then
-  echo "Usage: $0 REGION TENANT PROTECTION_GROUP_ID BRS_ENDPOINT [REGISTRATION_ID]" >&2
+  echo "Usage: $0 REGION TENANT PROTECTION_GROUP_ID BRS_ENDPOINT [SOURCE_ID] [POLICY_ID]" >&2
   echo "Note: IBMCLOUD_API_KEY must be set as an environment variable" >&2
   exit 1
 fi
@@ -46,10 +49,11 @@ REGION=$1
 TENANT=$2
 PROTECTION_GROUP_ID=$3
 BRS_ENDPOINT=$4
+SOURCE_ID="${5:-}"
+POLICY_ID="${6:-}"
 # Sanitise to a bare hostname (any "https://" scheme and "/v2" path removed) so
 # the service URL below always carries the scheme and "/v2" exactly once.
 BRS_ENDPOINT=$(brs_endpoint_host "${BRS_ENDPOINT}")
-# REGISTRATION_ID ($5) accepted but not used — snapshot expiry skipped for now.
 
 # Extract numeric PG ID (strip leading "tenant::" prefix).
 # Full Terraform ID format:  tenant/::timestamp:pgid:something
@@ -217,13 +221,13 @@ check_and_cancel() {
 
     local local_task_id run_status
     local_task_id=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
+      '(.runs // [])[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
     run_status=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .status // empty')
+      '(.runs // [])[] | select(.id == $id) | .status // empty')
 
     local archival_task_ids
     archival_task_ids=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(
           .archivalTaskId != null and .archivalTaskId != "" and
@@ -235,7 +239,7 @@ check_and_cancel() {
 
     local a_statuses
     a_statuses=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(.archivalTaskId != null and .archivalTaskId != "") |
         "\(.archivalTaskId)=\(.status // "unknown")"
@@ -316,28 +320,109 @@ has_active_work() {
 }
 
 # ---------------------------------------------------------------------------
-# pg_delete — delete the PG via CLI, treating "not found" as success.
+# discover_auto_protect_pg_id — fallback discovery when Terraform state did
+# not capture protection_group_id (e.g. BRS created AutoProtectK8s-*
+# asynchronously after POST /registrations returned).
+# 1. Re-reads the registration record via registration-get.
+# 2. Falls back to listing kKubernetes protection groups and matching
+#    AutoProtectK8s* by sourceId (and policyId when provided).
+# Sets API_PG_ID on match; returns 0 if found, 1 if no PG exists.
 # ---------------------------------------------------------------------------
-pg_delete() {
-  echo "Deleting protection group ${API_PG_ID}..." >&2
-  local delete_out rc
-  delete_out=$(ibmcloud backup-recovery protection-group delete \
-    --id "${API_PG_ID}" \
-    --xibm-tenant-id "${TENANT}" \
-    --delete-snapshots=true \
-    --force \
-    -q 2>&1); rc=$?
-  vlog "protection-group delete" "${delete_out}"
-  if [[ $rc -ne 0 ]]; then
-    if echo "${delete_out}" | grep -qi "not found\|404\|does not exist"; then
-      echo "Protection group already gone." >&2
-    else
-      echo "WARNING: Delete request exited $rc — ${delete_out}" >&2
-      echo "Continuing destroy despite delete failure (non-fatal)." >&2
-    fi
+discover_auto_protect_pg_id() {
+  if [[ -n "${API_PG_ID}" ]]; then
     return 0
   fi
-  echo "Protection group ${API_PG_ID} deleted." >&2
+
+  if [[ -z "${SOURCE_ID}" ]]; then
+    echo "No protection_group_id or source_id available — nothing to delete." >&2
+    return 1
+  fi
+
+  echo "protection_group_id is empty in state; looking up auto-protect PG for source ${SOURCE_ID}..." >&2
+
+  local reg_json found_id
+  reg_json=$(ibmcloud backup-recovery protection-source registration-get \
+    --id "${SOURCE_ID}" \
+    --xibm-tenant-id "${TENANT}" \
+    --output json -q 2>&1) || reg_json=""
+  if [[ -n "${reg_json}" ]]; then
+    vlog "registration-get (fallback)" "${reg_json}"
+    found_id=$(echo "${reg_json}" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
+    if [[ -n "${found_id}" ]]; then
+      API_PG_ID="${found_id#*::}"
+      echo "Discovered auto-protect PG ${API_PG_ID} from source registration." >&2
+      return 0
+    fi
+  fi
+
+  local list_json
+  list_json=$(ibmcloud backup-recovery protection-group list \
+    --xibm-tenant-id "${TENANT}" \
+    --output json -q 2>&1) || list_json="{}"
+  vlog "protection-group list (fallback)" "${list_json}"
+
+  found_id=$(echo "${list_json}" | jq -r \
+    --arg sid "${SOURCE_ID}" \
+    --arg pid "${POLICY_ID}" '
+    [ (.protectionGroups // [])[] |
+      select(
+        (.isDeleted // false) == false and
+        ((.name // "") | startswith("AutoProtectK8s")) and
+        ((.kubernetesParams.sourceId // "" | tostring) == $sid) and
+        ($pid == "" or (.policyId // "") == $pid)
+      ) | .id
+    ][0] // empty' 2>/dev/null || true)
+
+  if [[ -n "${found_id}" ]]; then
+    API_PG_ID="${found_id#*::}"
+    echo "Discovered auto-protect PG ${API_PG_ID} via protection-group list." >&2
+    return 0
+  fi
+
+  echo "No auto-protect protection group found for source ${SOURCE_ID} — nothing to delete." >&2
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# pg_delete — delete the PG via CLI with retries for propagation lag,
+# treating "not found" as success.
+# ---------------------------------------------------------------------------
+pg_delete() {
+  local max_attempts=3
+  local attempt=1
+  local delete_out rc
+
+  while [[ "${attempt}" -le "${max_attempts}" ]]; do
+    echo "Deleting protection group ${API_PG_ID} (attempt ${attempt}/${max_attempts})..." >&2
+    rc=0
+    delete_out=$(ibmcloud backup-recovery protection-group delete \
+      --id "${API_PG_ID}" \
+      --xibm-tenant-id "${TENANT}" \
+      --delete-snapshots=true \
+      --force \
+      -q 2>&1) || rc=$?
+    vlog "protection-group delete (attempt ${attempt})" "${delete_out}"
+
+    if [[ $rc -eq 0 ]]; then
+      echo "Protection group ${API_PG_ID} deleted." >&2
+      return 0
+    fi
+
+    if echo "${delete_out}" | grep -qi "not found\|404\|does not exist"; then
+      echo "Protection group already gone." >&2
+      return 0
+    fi
+
+    if [[ "${attempt}" -lt "${max_attempts}" ]]; then
+      echo "WARNING: Delete attempt ${attempt} exited $rc — retrying in 15s..." >&2
+      sleep 15
+    else
+      echo "WARNING: Delete request exited $rc after ${max_attempts} attempts — ${delete_out}" >&2
+      echo "Continuing destroy despite delete failure (non-fatal)." >&2
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -345,6 +430,8 @@ pg_delete() {
 # ---------------------------------------------------------------------------
 main() {
   ibmcloud_login
+
+  discover_auto_protect_pg_id || exit 0
 
   echo "Pausing protection group ${API_PG_ID} to block new runs..." >&2
   pg_pause || {
