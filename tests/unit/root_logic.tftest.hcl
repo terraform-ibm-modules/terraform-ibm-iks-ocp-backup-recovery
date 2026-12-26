@@ -1365,3 +1365,66 @@ run "dsc_on_odf_rbd_storage_class_cov33" {
     error_message = "Expected dsc_storage_class to propagate ODF Ceph RBD StorageClass to local.dsc_storage_class and dsc_immutable_values."
   }
 }
+
+# 28. Base worker pool lookup prefers "default" over a single-zone dsc-pool-* pool (B1)
+run "vpc_worker_pool_prefers_default_over_dsc_pool" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_vpc_cluster.vpc_cluster
+    values = {
+      id                           = "mock-vpc-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        { name = "dsc-pool-zone-1" },
+        { name = "default" },
+      ]
+    }
+  }
+
+  variables {
+    dsc_worker_pool_zones = 3
+  }
+
+  assert {
+    condition     = local.vpc_base_worker_pool_name == "default"
+    error_message = "Expected vpc_base_worker_pool_name to prefer 'default' over dsc-pool-zone-1."
+  }
+
+  assert {
+    condition     = data.ibm_container_vpc_worker_pool.pool[0].worker_pool_name == "default"
+    error_message = "Expected worker pool data source to query 'default' instead of worker_pools[0]."
+  }
+}
+
+# 29. Base worker pool lookup skips dsc-pool-* when no "default" pool exists (B1)
+run "vpc_worker_pool_skips_dsc_pool_when_no_default" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_vpc_cluster.vpc_cluster
+    values = {
+      id                           = "mock-vpc-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        { name = "dsc-pool-zone-1" },
+        { name = "app-pool" },
+      ]
+    }
+  }
+
+  variables {
+    dsc_worker_pool_zones = 3
+  }
+
+  assert {
+    condition     = local.vpc_base_worker_pool_name == "app-pool"
+    error_message = "Expected vpc_base_worker_pool_name to select the first non-dsc-pool-* pool ('app-pool')."
+  }
+}

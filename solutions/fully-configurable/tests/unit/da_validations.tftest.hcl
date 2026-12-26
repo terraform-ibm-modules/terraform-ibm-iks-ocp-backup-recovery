@@ -494,6 +494,14 @@ run "invalid_target_kube_type_fails" {
 run "connected_component_mode_deploys_target_without_recovery" {
   command = plan
 
+  override_module {
+    target = module.target_cluster_registration
+    outputs = {
+      source_registration_id = "mock-target-reg-id"
+      connection_id          = "mock-target-conn-id"
+    }
+  }
+
   variables {
     deployment_mode                  = "connected_component"
     target_cluster_id                = "mock-target-cluster-id"
@@ -520,6 +528,11 @@ run "connected_component_mode_deploys_target_without_recovery" {
   assert {
     condition     = length(ibm_backup_recovery_protection_source_refresh.post_recovery_refresh) == 0
     error_message = "Post-recovery refresh must not be created in connected_component mode."
+  }
+
+  assert {
+    condition     = local.deploy_target_cluster == true && output.target_cluster_registration_id == "mock-target-reg-id" && output.target_cluster_connection_id == "mock-target-conn-id"
+    error_message = "Expected target_cluster_registration_id and target_cluster_connection_id outputs to be populated in connected_component mode."
   }
 }
 
@@ -714,6 +727,32 @@ run "create_new_brs_instance_without_existing_crn" {
   assert {
     condition     = local.region == "us-south"
     error_message = "Expected local.region to fall back to var.region when existing_brs_instance_crn is null."
+  }
+
+  assert {
+    condition     = local.is_new_brs_instance == true
+    error_message = "Expected local.is_new_brs_instance to be true when create_new_brs_instance is true."
+  }
+}
+
+run "inferred_new_brs_instance_when_crn_null" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    create_new_brs_instance   = null
+    brs_instance_name         = "mock-inferred-brs"
+    region                    = "us-south"
+  }
+
+  assert {
+    condition     = local.is_new_brs_instance == true
+    error_message = "Expected local.is_new_brs_instance to infer true when both create_new_brs_instance and existing_brs_instance_crn are null."
+  }
+
+  assert {
+    condition     = length(module.existing_brs_crn_parser) == 0
+    error_message = "Expected existing_brs_crn_parser to be skipped for inferred new BRS instance creation."
   }
 }
 

@@ -28,6 +28,10 @@ INSTANCE_ID=$4
 RECOVERY_ID=$5
 # Strip any composite "<tenant>::" prefix returned by terraform-provider-ibm resource IDs.
 API_RECOVERY_ID="${RECOVERY_ID#*::}"
+if [ -z "${API_RECOVERY_ID}" ]; then
+  echo "ERROR: RECOVERY_ID is empty — recovery may not have been triggered." >&2
+  exit 1
+fi
 TIMEOUT_MINUTES=${6:-30}
 POLL_INTERVAL_SECONDS=${7:-30}
 BINARIES_PATH=${8:-/tmp}
@@ -110,6 +114,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       echo "$body" | jq '.'
       exit 0
       ;;
+    "SucceededWithWarning"|"kSuccessWithWarning")
+      echo "WARNING: Recovery completed with warnings!" >&2
+      echo "$body" | jq '.'
+      exit 0
+      ;;
     "Failed"|"Failure")
       echo "ERROR: Recovery failed!" >&2
       echo "$body" | jq '.'
@@ -130,6 +139,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 
   sleep "$POLL_INTERVAL_SECONDS"
 done
+
+if [ "${ALLOW_TIMEOUT_CONTINUE:-false}" = "true" ]; then
+  echo "WARNING: Recovery ${API_RECOVERY_ID} did not complete within ${TIMEOUT_MINUTES} minutes; continuing because ALLOW_TIMEOUT_CONTINUE=true — check the BRS UI for live status." >&2
+  exit 0
+fi
 
 echo "ERROR: Recovery did not complete within ${TIMEOUT_MINUTES} minutes" >&2
 exit 1

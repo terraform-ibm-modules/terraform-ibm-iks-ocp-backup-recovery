@@ -119,6 +119,18 @@ locals {
   dsc_worker_pool_flavor = var.dsc_worker_pool_flavor != "bxf.4x16" ? var.dsc_worker_pool_flavor : (local.is_vpc ? "bxf.4x16" : "b3c.4x16")
 
   # VPC DSC worker pool zone math — calculates workers per zone based on total replicas.
+  # Prefer "default" (or the first non-dsc-pool-* pool) rather than
+  # worker_pools[0], whose API ordering is non-deterministic and can resolve
+  # to a single-zone dsc-pool-zone-* pool during Day-2 multi-zone scale-out.
+  vpc_non_dsc_pools = local.stage_cluster_infra_prep && local.is_vpc ? [
+    for p in try(data.ibm_container_vpc_cluster.vpc_cluster[0].worker_pools, []) : p.name
+    if !startswith(p.name, "dsc-pool-")
+  ] : []
+  vpc_base_worker_pool_name = local.stage_cluster_infra_prep && local.is_vpc ? (
+    contains(local.vpc_non_dsc_pools, "default") ? "default" : (
+      length(local.vpc_non_dsc_pools) > 0 ? local.vpc_non_dsc_pools[0] : try(data.ibm_container_vpc_cluster.vpc_cluster[0].worker_pools[0].name, "default")
+    )
+  ) : null
   num_zones     = local.is_vpc && var.create_dsc_worker_pool ? var.dsc_worker_pool_zones : 0
   zones_list    = local.is_vpc && var.create_dsc_worker_pool ? try([for zone in data.ibm_container_vpc_worker_pool.pool[0].zones : zone], []) : []
   base_workers  = local.num_zones > 0 ? floor(var.dsc_replicas / local.num_zones) : 0
@@ -131,7 +143,13 @@ locals {
   #   pools[0..extra-1] → base + 1 nodes   (remainder zones)
   #   pools[extra..Z-1] → base nodes        (even zones)
   # e.g. dsc_replicas=7, zones=3 → pools [3, 2, 2] = 7 total (exact)
-  classic_all_zones     = local.is_classic && var.create_dsc_worker_pool ? try(data.ibm_container_cluster.classic_cluster[0].worker_pools[0].zones, []) : []
+  classic_non_dsc_pools = local.stage_cluster_infra_prep && local.is_classic ? [
+    for p in try(data.ibm_container_cluster.classic_cluster[0].worker_pools, []) : p
+    if !startswith(p.name, "dsc-pool-")
+  ] : []
+  classic_default_pools = [for p in local.classic_non_dsc_pools : p if p.name == "default"]
+  classic_base_pool     = length(local.classic_default_pools) > 0 ? local.classic_default_pools[0] : (length(local.classic_non_dsc_pools) > 0 ? local.classic_non_dsc_pools[0] : try(data.ibm_container_cluster.classic_cluster[0].worker_pools[0], null))
+  classic_all_zones     = local.is_classic && var.create_dsc_worker_pool ? try(local.classic_base_pool.zones, []) : []
   classic_zones_list    = slice(local.classic_all_zones, 0, min(var.dsc_worker_pool_zones, length(local.classic_all_zones)))
   classic_num_zones     = length(local.classic_zones_list)
   classic_base_workers  = local.classic_num_zones > 0 ? floor(var.dsc_replicas / local.classic_num_zones) : 1
@@ -218,7 +236,7 @@ data "ibm_container_vpc_worker_pool" "pool" {
   count = local.stage_cluster_infra_prep && local.is_vpc ? 1 : 0
 
   cluster          = data.ibm_container_vpc_cluster.vpc_cluster[0].id
-  worker_pool_name = data.ibm_container_vpc_cluster.vpc_cluster[0].worker_pools[0].name
+  worker_pool_name = local.vpc_base_worker_pool_name
 }
 
 ##############################################################################

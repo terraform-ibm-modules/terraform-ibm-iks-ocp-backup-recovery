@@ -876,6 +876,86 @@ assert_eq "wait_for_recovery_completion composite ID exits 0" "0" "$rc"
 assert_eq "wait_for_recovery_completion strips tenant prefix" \
   "https://inst.au-syd.backup-recovery.cloud.ibm.com/v2/data-protect/recoveries/rec-12345" \
   "$(cat "$REC_URL_FILE")"
+
+# 9b. Empty recovery ID fails fast (B3)
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion empty ID exits 1" "1" "$rc"
+
+# 9c. SucceededWithWarning exits 0 without polling until timeout (B3)
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/v2/data-protect/recoveries/"*)
+    printf '{"status":"SucceededWithWarning"}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "rec-warn" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion SucceededWithWarning exits 0" "0" "$rc"
+
+# 9d. Failed exits 1 even when ALLOW_TIMEOUT_CONTINUE=true (B3)
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/v2/data-protect/recoveries/"*)
+    printf '{"status":"Failed"}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+ALLOW_TIMEOUT_CONTINUE="true" PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "rec-fail" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion Failed exits 1 with ALLOW_TIMEOUT_CONTINUE=true" "1" "$rc"
+
+# 9e. Timeout exits 1 by default and exits 0 when ALLOW_TIMEOUT_CONTINUE=true (B3)
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "rec-timeout" "0" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion timeout exits 1 by default" "1" "$rc"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+ALLOW_TIMEOUT_CONTINUE="true" PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "rec-timeout" "0" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion timeout exits 0 with ALLOW_TIMEOUT_CONTINUE=true" "0" "$rc"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

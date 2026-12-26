@@ -68,14 +68,14 @@ output "recovery_namespace_prefix" {
 
 # Cross-Cluster Recovery Outputs
 output "target_cluster_registration_id" {
-  description = "Registration ID of the target cluster (cross-cluster recovery only)"
-  value       = local.is_full_recovery && var.recovery_type == "cross-cluster" ? module.target_cluster_registration[0].source_registration_id : null
+  description = "Registration ID of the target cluster (cross-cluster recovery or connected_component mode)"
+  value       = local.deploy_target_cluster ? module.target_cluster_registration[0].source_registration_id : null
   sensitive   = true
 }
 
 output "target_cluster_connection_id" {
-  description = "Connection ID for the target cluster (cross-cluster recovery only)"
-  value       = local.is_full_recovery && var.recovery_type == "cross-cluster" ? module.target_cluster_registration[0].connection_id : null
+  description = "Connection ID for the target cluster (cross-cluster recovery or connected_component mode)"
+  value       = local.deploy_target_cluster ? module.target_cluster_registration[0].connection_id : null
   sensitive   = true
 }
 

@@ -5,6 +5,11 @@ locals {
 
   # --- Recovery mode detection ---
   is_full_recovery = var.deployment_mode == "full_backup_recovery"
+
+  # --- BRS instance provisioning mode ---
+  # Matches module.brs_instance's own inference: when create_new_brs_instance is
+  # null, a new BRS instance is created if existing_brs_instance_crn is null/empty.
+  is_new_brs_instance = coalesce(var.create_new_brs_instance, var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "")
 }
 # Retrieve information about an existing VPC cluster
 # Uses ibm.source_cluster provider — source account in cross-account deployments.
@@ -158,7 +163,7 @@ module "source_cluster_prep" {
   # is unknown at plan time, which makes helm_release.version unknown and causes Helm v3
   # OCI chart lookup to fail at plan time. Passing null lets cluster_prep fall back to
   # its plan-time-static default chart version (unless var.dsc_chart_uri is explicitly set).
-  brs_connector_metadata = coalesce(var.create_new_brs_instance, false) ? null : module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2: Source Cluster BRS Registration, Protection Groups & Operations (BRS Account)
@@ -503,7 +508,7 @@ module "target_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_target_connection[0].registration_token
-  brs_connector_metadata = coalesce(var.create_new_brs_instance, false) ? null : module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
 }
 
 # Stage 2 (Target): Register target cluster with BRS (BRS Account)
@@ -875,6 +880,7 @@ resource "terraform_data" "recovery_trigger" {
     # Capture only the last line of stdout (the recovery_id) so that
     # script progress/info lines written to stdout do not corrupt the file.
     command = <<-EOT
+      set -o pipefail
       ${path.module}/../../scripts/trigger_recovery.sh \
         '${self.input.url}' \
         '${self.input.tenant}' \
@@ -957,12 +963,9 @@ resource "terraform_data" "wait_for_recovery_completion" {
   }
 
   provisioner "local-exec" {
-    # on_failure = continue: recovery runs asynchronously in BRS. If the
-    # Schematics job wall-clock timeout kills this poller before recovery
-    # finishes, the apply still succeeds. The recovery_id is in state and
-    # the BRS UI shows live status.
-    on_failure = continue
-
+    # Explicit BRS failures (Failed/Canceled/empty recovery_id/API errors) fail
+    # apply. ALLOW_TIMEOUT_CONTINUE = "true" lets apply finish gracefully only
+    # if polling hits timeout_minutes while recovery is still running in BRS.
     command = <<-EOT
       ${path.module}/../../scripts/wait_for_recovery_completion.sh \
         '${self.input.url}' \
@@ -975,7 +978,8 @@ resource "terraform_data" "wait_for_recovery_completion" {
         '${self.input.binaries_path}'
     EOT
     environment = {
-      IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY       = self.input.api_key # pragma: allowlist secret
+      ALLOW_TIMEOUT_CONTINUE = "true"
     }
   }
 
