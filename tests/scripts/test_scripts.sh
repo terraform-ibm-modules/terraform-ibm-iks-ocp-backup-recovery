@@ -982,6 +982,66 @@ PATH="$MOCK_DIR:$PATH" RETRY_PREEXISTING_FAILED_RUN="true" "${REPO_ROOT}/scripts
   "tenant1/::777:888:999" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
 unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN fails fast when retry run also fails" "1" "$rc"
+
+# 8m. RETRY_PREEXISTING_FAILED_RUN=true still retries when Poll #1 hits HTTP 503 and retry POST hits 503 once
+PREFAIL3_GET_FILE="$MOCK_DIR/prefail3_get_count"
+PREFAIL3_POST_FILE="$MOCK_DIR/prefail3_post_count"
+echo "0" > "$PREFAIL3_GET_FILE"
+echo "0" > "$PREFAIL3_POST_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+method="GET"
+prev=""
+for arg in "\$@"; do
+  if [[ "\$prev" == "-X" ]]; then
+    method="\$arg"
+  fi
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+  prev="\$arg"
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    if [[ "\$method" == "POST" ]]; then
+      p=\$(cat "$PREFAIL3_POST_FILE")
+      p=\$((p + 1))
+      echo "\$p" > "$PREFAIL3_POST_FILE"
+      if [[ "\$p" -eq 1 ]]; then
+        printf '{"error":"transient"}\n503'
+      else
+        printf '{"id":"run-retry-ok2"}\n200'
+      fi
+    else
+      c=\$(cat "$PREFAIL3_GET_FILE")
+      c=\$((c + 1))
+      echo "\$c" > "$PREFAIL3_GET_FILE"
+      if [[ "\$c" -eq 1 ]]; then
+        printf '{"error":"transient"}\n503'
+      elif [[ "\$c" -le 3 ]]; then
+        printf '{"runs":[{"id":"run-stale-fail","localBackupInfo":{"status":"Failed"}}]}\n200'
+      else
+        printf '{"runs":[{"id":"run-retry-ok2","objects":[{"object":{"name":"brs-backup-agent-abc"},"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-agent-skip"}]}},{"object":{"name":"my-app"},"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-retry-app"}]}}]}]}\n200'
+      fi
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" RETRY_PREEXISTING_FAILED_RUN="true" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN handles Poll #1 503 + POST 503" "0" "$rc"
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN retried POST after 503" "2" "$(cat "$PREFAIL3_POST_FILE")"
+assert_eq "wait_for_backup_run skips brs-backup-agent-* namespace for workload snapshot" "snap-retry-app" "$(echo "$wait_out" | jq -r '.snapshot_id')"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
@@ -1233,7 +1293,7 @@ case "\$cmd" in
   "login "*) exit 0 ;;
   "backup-recovery config set "*) exit 0 ;;
   "backup-recovery protection-group get "*)
-    echo "FAILED: 503 Service Unavailable" >&2
+    echo "FAILED: 503 Service Unavailable (trace 1753404518)" >&2
     exit 1 ;;
   "backup-recovery protection-group-run list "*)
     printf '{"runs":[]}\n' ;;

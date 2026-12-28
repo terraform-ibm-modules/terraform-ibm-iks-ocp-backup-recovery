@@ -405,11 +405,11 @@ main() {
 
   while [[ "$(date +%s)" -lt "$timeout_at" ]]; do
     sleep 15
-    echo "Re-checking run states..."
+    echo "Re-checking run states..." >&2
     if ! has_active_work; then
-      echo "All runs stopped. Sleeping 60s for BRS backend state propagation..."
+      echo "All runs stopped. Sleeping 60s for BRS backend state propagation..." >&2
       sleep 60
-      echo "Protection group is ready for deletion."
+      echo "Protection group is ready for deletion." >&2
       exit 0
     fi
     # Re-issue cancel each iteration: a run may have transitioned from a

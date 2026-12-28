@@ -128,8 +128,8 @@ latest_snapshot_id() {
     select(run_is_active | not) |
     [
       # Prioritize user/workload namespaces over system namespaces (e.g. AutoProtectK8s
-      # lists openshift-* / kube-* alongside workload namespaces).
-      (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|default$)") | not)) | (
+      # lists openshift-* / kube-* / brs-backup-agent-* alongside workload namespaces).
+      (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|brs-backup-agent-|default$)") | not)) | (
         (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
         (.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
         (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
@@ -279,6 +279,7 @@ main() {
   echo "Entering polling loop..." | tee -a "$debug_file" >&2
 
   local poll_count=0
+  local seen_valid_poll=0
   local retried_failed_run_id=""
 
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -357,12 +358,19 @@ main() {
 
         # BRS auto-protect fires an initial run at t=0s upon source registration,
         # which can fail before source discovery / datamover tolerations finish.
-        # When RETRY_PREEXISTING_FAILED_RUN=true and Poll #1 sees an already-failed
-        # run, trigger ONE fresh on-demand run now that cluster prep is complete.
-        if [[ "${RETRY_PREEXISTING_FAILED_RUN:-false}" == "true" && "$poll_count" -eq 1 && -z "$retried_failed_run_id" && -n "$run_id" ]]; then
+        # When RETRY_PREEXISTING_FAILED_RUN=true and the first valid poll sees an
+        # already-failed run, trigger ONE fresh on-demand run now that cluster prep
+        # is complete.
+        if [[ "${RETRY_PREEXISTING_FAILED_RUN:-false}" == "true" && "$seen_valid_poll" -eq 0 && -z "$retried_failed_run_id" && -n "$run_id" ]]; then
           echo "WARNING: Pre-existing backup run ${run_id} failed before polling started (status: ${run_status}); triggering one fresh kRegular run now that discovery/datamover setup is complete..." | tee -a "$debug_file" >&2
-          retried_failed_run_id="${run_id}"
-          call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}' >/dev/null
+          local retry_resp
+          retry_resp=$(call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}')
+          if [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" ]]; then
+            echo "WARNING: Retry trigger returned transient error (${retry_resp}); will retry on next poll..." | tee -a "$debug_file" >&2
+          else
+            retried_failed_run_id="${run_id}"
+            seen_valid_poll=1
+          fi
           sleep "$POLL_INTERVAL_SECONDS"
           continue
         fi
@@ -382,6 +390,7 @@ main() {
         echo "Debug log: ${debug_file}" >&2
         exit 1
       fi
+      seen_valid_poll=1
 
       local snapshot_id
       snapshot_id=$(latest_snapshot_id "$run_response")

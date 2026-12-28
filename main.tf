@@ -1611,18 +1611,16 @@ resource "terraform_data" "delete_auto_protect_pg" {
   input = {
     region = local.brs_instance_region
     tenant = var.brs_tenant_id
-    protection_group_id = coalesce(
+    protection_group_id = try(coalesce(
       try(ibm_backup_recovery_source_registration.source_registration[0].auto_protection_group_id, null),
       try(ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].auto_protect_config[0].protection_group_id, null),
-      ""
-    )
+    ), "")
     brs_endpoint = local.backup_recovery_instance_url
-    source_id = coalesce(
+    source_id = try(coalesce(
       try(tostring(ibm_backup_recovery_source_registration.source_registration[0].source_id), null),
       try(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1], null),
-      ""
-    )
-    policy_id = coalesce(try(var.resolved_policy_ids[var.auto_protect_policy_name], null), "")
+    ), "")
+    policy_id = try(coalesce(try(var.resolved_policy_ids[var.auto_protect_policy_name], null)), "")
     api_key   = sensitive(var.ibmcloud_api_key)
   }
 
@@ -1632,7 +1630,7 @@ resource "terraform_data" "delete_auto_protect_pg" {
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${coalesce(try(self.input.region, null), "")}' '${coalesce(try(self.input.tenant, null), "")}' '${coalesce(try(self.input.protection_group_id, null), "")}' '${coalesce(try(self.input.brs_endpoint, null), "")}' '${coalesce(try(self.input.source_id, null), "")}' '${coalesce(try(self.input.policy_id, null), "")}'"
+    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${try(coalesce(self.input.region), "")}' '${try(coalesce(self.input.tenant), "")}' '${try(coalesce(self.input.protection_group_id), "")}' '${try(coalesce(self.input.brs_endpoint), "")}' '${try(coalesce(self.input.source_id), "")}' '${try(coalesce(self.input.policy_id), "")}'"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.triggers_replace.api_key # pragma: allowlist secret

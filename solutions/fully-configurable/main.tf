@@ -9,7 +9,8 @@ locals {
   # --- BRS instance provisioning mode ---
   # Matches module.brs_instance's own inference: when create_new_brs_instance is
   # null, a new BRS instance is created if existing_brs_instance_crn is null/empty.
-  is_new_brs_instance = coalesce(var.create_new_brs_instance, var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "")
+  has_existing_brs_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != ""
+  is_new_brs_instance  = coalesce(var.create_new_brs_instance, !local.has_existing_brs_crn)
 }
 # Retrieve information about an existing VPC cluster
 # Uses ibm.source_cluster provider — source account in cross-account deployments.
@@ -81,14 +82,14 @@ resource "ibm_container_addons" "source_vpc_block_csi_addon" {
 }
 
 module "existing_brs_crn_parser" {
-  count   = var.existing_brs_instance_crn != null ? 1 : 0
+  count   = local.has_existing_brs_crn ? 1 : 0
   source  = "terraform-ibm-modules/common-utilities/ibm//modules/crn-parser"
   version = "1.9.0"
   crn     = var.existing_brs_instance_crn
 }
 
 locals {
-  region = var.existing_brs_instance_crn != null ? module.existing_brs_crn_parser[0].region : var.region
+  region = local.has_existing_brs_crn ? module.existing_brs_crn_parser[0].region : var.region
 
   # Cluster regions — mirror the provider.tf fallback chains so that VPC IS API
   # calls (subnet lookups, security group, VPE gateway) target the right region.
@@ -719,6 +720,12 @@ resource "terraform_data" "wait_for_backup" {
       RETRY_PREEXISTING_FAILED_RUN = "true"
     }
   }
+
+  lifecycle {
+    # Replacement is governed by triggers_replace; ignore in-place input drift
+    # when an async auto_protect_pg_id populates on Apply #2 refresh.
+    ignore_changes = [input]
+  }
 }
 
 # Read wait_for_backup_run.sh JSON output ({snapshot_id, run_id, protection_group_id})
@@ -802,7 +809,8 @@ locals {
   snapshot_object_id = try(coalesce(
     local.recovery_pg_first_object_id,
     local.snapshot_namespace_object_id,
-    local.snapshot_cluster_object_id
+    local.snapshot_cluster_object_id,
+    try(tonumber(local.snapshot_source_id), null)
   ), null)
 
   # Plan-time-static flag: true only when the recovery PG specifies an explicit
@@ -886,7 +894,7 @@ resource "terraform_data" "recovery_trigger" {
     # When enable_auto_protect = true with no explicit protection_groups, local.recovery_pg_id is ""
     # because BRS creates AutoProtectK8s-* asynchronously. Fall back to the protection_group_id
     # recorded on the latest snapshot or backup_run_result (stripping any "<tenant>::" prefix).
-    pg_id = local.recovery_pg_id != "" ? local.recovery_pg_id : try(coalesce(
+    pg_id = local.recovery_pg_id != "" ? element(split("::", local.recovery_pg_id), -1) : try(coalesce(
       try(reverse(split("::", data.ibm_backup_recovery_object_snapshots.latest[0].snapshots[0].protection_group_id))[0], ""),
       try(reverse(split("::", tostring(terraform_data.backup_run_result[0].output.protection_group_id)))[0], "")
     ), "")
@@ -922,6 +930,12 @@ resource "terraform_data" "recovery_trigger" {
     environment = {
       IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
     }
+  }
+
+  lifecycle {
+    # Replacement is governed by triggers_replace; ignore in-place input drift
+    # on Apply #2 refresh.
+    ignore_changes = [input]
   }
 
   depends_on = [

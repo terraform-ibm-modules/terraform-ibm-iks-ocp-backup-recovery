@@ -105,7 +105,7 @@ pg_pause() {
 
   if [[ $rc -ne 0 ]]; then
     vlog "protection-group get (error)" "${pg_json}${err_out}"
-    if echo "${pg_json} ${err_out}" | grep -qi "not found\|404\|does not exist"; then
+    if echo "${pg_json} ${err_out}" | grep -qEi 'not found|does not exist|(^|[^0-9a-fA-F])404([^0-9a-fA-F]|$)'; then
       echo "Protection group ${API_PG_ID} already gone. Skipping pause." >&2
       return 1
     fi
@@ -420,7 +420,7 @@ pg_delete() {
       return 0
     fi
 
-    if echo "${delete_out}" | grep -qi "not found\|404\|does not exist"; then
+    if echo "${delete_out}" | grep -qEi 'not found|does not exist|(^|[^0-9a-fA-F])404([^0-9a-fA-F]|$)'; then
       echo "Protection group already gone." >&2
       return 0
     fi

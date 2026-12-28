@@ -1511,3 +1511,29 @@ run "label_ids_with_plain_objects_skips_label_names_auto_translation" {
     error_message = "Expected label_names auto-translation to be skipped when label_ids is set (avoids provider ConflictsWith error)."
   }
 }
+
+# 33. delete_auto_protect_pg handles null/empty policy_id and protection_group_id without coalesce() failure
+run "delete_auto_protect_pg_handles_null_inputs_safely" {
+  command = plan
+
+  variables {
+    execution_stage          = "custom"
+    enable_brs_registration  = false
+    enable_protection_groups = true
+    enable_auto_protect      = true
+    auto_protect_policy_name = "Basic"
+    resolved_policy_ids      = null
+    add_cluster_tags         = false
+    protection_groups        = []
+  }
+
+  assert {
+    condition = (
+      length(terraform_data.delete_auto_protect_pg) == 1 &&
+      terraform_data.delete_auto_protect_pg[0].input.protection_group_id == "" &&
+      terraform_data.delete_auto_protect_pg[0].input.source_id == "" &&
+      terraform_data.delete_auto_protect_pg[0].input.policy_id == ""
+    )
+    error_message = "Expected delete_auto_protect_pg to evaluate null protection_group_id/source_id/policy_id to empty strings without coalesce() errors."
+  }
+}
