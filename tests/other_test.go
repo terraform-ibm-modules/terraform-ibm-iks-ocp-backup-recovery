@@ -984,32 +984,34 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
 
-// TestRunFullyConfigurableHeterogeneousROKSToIKS exercises heterogeneous
-// cross-cluster recovery from a ROKS VPC source cluster to an IKS VPC target
-// cluster using target_kube_type and target_connection_env_type (COV-15).
-func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
+// TestRunFullyConfigurableHeterogeneousIKSToROKS exercises heterogeneous
+// cross-cluster recovery from an IKS VPC source cluster to a ROKS VPC target
+// cluster using source/target kube_type and connection_env_type overrides,
+// seeding a real PVC-backed workload with an out-of-band marker and verifying
+// restored PVC + data integrity on the target ROKS cluster (COV-15).
+func TestRunFullyConfigurableHeterogeneousIKSToROKS(t *testing.T) {
 	t.Parallel()
 
 	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
 	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	uid := strings.ToLower(random.UniqueID())
-	srcPrefix := fmt.Sprintf("ocp-het-s-%s", uid)
-	tgtPrefix := fmt.Sprintf("iks-het-t-%s", uid)
+	srcPrefix := fmt.Sprintf("iks-het-s-%s", uid)
+	tgtPrefix := fmt.Sprintf("ocp-het-t-%s", uid)
 
-	// Provision ROKS source cluster and IKS target cluster concurrently.
+	// Provision IKS source cluster and ROKS target cluster concurrently.
 	var srcOpts, tgtOpts *terraform.Options
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		srcOpts = setupTerraform(t, srcPrefix, "./resources")
+		srcOpts = setupTerraform(t, srcPrefix, "./resources", map[string]interface{}{
+			"use_iks": true,
+		})
 	}()
 	go func() {
 		defer wg.Done()
-		tgtOpts = setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
-			"use_iks": true,
-		})
+		tgtOpts = setupTerraform(t, tgtPrefix, "./resources")
 	}()
 	wg.Wait()
 
@@ -1032,6 +1034,109 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 		cleanWg.Wait()
 	}()
 
+	require.NotNil(t, srcOpts, "Source IKS cluster setup did not return terraform options")
+	require.NotNil(t, tgtOpts, "Target ROKS cluster setup did not return terraform options")
+
+	srcClusterID := terraform.OutputContext(t, context.Background(), srcOpts, "workload_cluster_id")
+	tgtClusterID := terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id")
+
+	srcKubeconfig := fetchClusterKubeconfig(t, srcClusterID)
+	defer os.Remove(srcKubeconfig) //nolint:errcheck
+	tgtKubeconfig := fetchClusterKubeconfig(t, tgtClusterID)
+	defer os.Remove(tgtKubeconfig) //nolint:errcheck
+
+	srcNS := fmt.Sprintf("%s-het-ns", srcPrefix)
+	assertProtectableNamespace(t, srcNS)
+	restoredNS := fmt.Sprintf("restored-het-%s", srcNS)
+	markerValue := fmt.Sprintf("cov-15-iks-to-roks-%s", uid)
+	workloadSC := "ibmc-vpc-block-metro-5iops-tier"
+
+	// Portable workload manifest: no hardcoded runAsUser / runAsNonRoot so busybox
+	// runs cleanly on source IKS (image USER 0) AND is automatically mutated by
+	// OpenShift restricted-v2 SCC on target ROKS. Container only sleeps so the
+	// marker file can NEVER be self-seeded after restore.
+	manifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: het-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: %[2]s
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: het-app
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: het-app
+  template:
+    metadata:
+      labels:
+        app: het-app
+    spec:
+      containers:
+        - name: app
+          image: icr.io/ext/cohesity/busybox:latest
+          command:
+            - /bin/sh
+            - -c
+            - "sleep infinity"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: het-data
+`, srcNS, workloadSC)
+
+	applyManifestWithRetry(t, srcKubeconfig, manifest, fmt.Sprintf("heterogeneous IKS workload in %s", srcNS), 25, 10*time.Second)
+
+	defer func() {
+		_ = exec.Command("kubectl", "--kubeconfig", srcKubeconfig, "delete", "ns", srcNS, "--ignore-not-found=true", "--wait=false").Run()
+		_ = exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "delete", "ns", restoredNS, "--ignore-not-found=true", "--wait=false").Run()
+	}()
+
+	rolloutCmd := exec.Command("kubectl", "--kubeconfig", srcKubeconfig, "-n", srcNS, "rollout", "status", "deployment/het-app", "--timeout=360s")
+	rolloutOut, rolloutErr := rolloutCmd.CombinedOutput()
+	if rolloutErr != nil {
+		dumpNamespaceDiagnostics(t, srcKubeconfig, srcNS)
+	}
+	require.NoError(t, rolloutErr, "Source het-app deployment did not become ready on IKS in %s: %s", srcNS, string(rolloutOut))
+
+	// Write unique out-of-band marker AFTER rollout and BEFORE backup so restored
+	// data verification cannot pass on an empty PVC. Permissions (0755/0644) ensure
+	// OpenShift's arbitrary restricted-v2 UID can read the restored file on ROKS.
+	writeCmd := exec.Command(
+		"kubectl", "--kubeconfig", srcKubeconfig, "-n", srcNS,
+		"exec", "deployment/het-app", "-c", "app", "--",
+		"/bin/sh", "-c", fmt.Sprintf("chmod 0755 /data && printf '%%s\\n' '%s' > /data/marker.txt && chmod 0644 /data/marker.txt && sync", markerValue),
+	)
+	writeOut, writeErr := writeCmd.CombinedOutput()
+	require.NoError(t, writeErr, "Failed to write out-of-band marker on source IKS pod: %s", string(writeOut))
+	t.Logf("Seeded IKS source namespace %s with out-of-band PVC marker %s", srcNS, markerValue)
+
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
 		Prefix:                "fc-het",
@@ -1045,7 +1150,11 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 	for i, v := range vars {
 		switch v.Name {
 		case "enable_auto_protect":
-			vars[i].Value = "true"
+			vars[i].Value = "false"
+		case "source_kube_type":
+			vars[i].Value = "kubernetes"
+		case "source_connection_env_type":
+			vars[i].Value = "kIksVpc"
 		case "source_brs_connection_name":
 			vars[i].Value = fmt.Sprintf("%s-het-src-conn", srcPrefix)
 		}
@@ -1053,13 +1162,27 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "cross-cluster", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "auto_protect_policy_name", Value: fmt.Sprintf("%s-test-policy", srcPrefix), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-het-", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id"), DataType: "string"},
+		testschematic.TestSchematicTerraformVar{
+			Name:     "protection_groups",
+			DataType: "list",
+			Value: []map[string]interface{}{
+				{
+					"name":                  fmt.Sprintf("%s-het-pg", srcPrefix),
+					"policy_name":           fmt.Sprintf("%s-test-policy", srcPrefix),
+					"leverage_csi_snapshot": true,
+					"delete_snapshots":      true,
+					"objects": []map[string]interface{}{
+						{"name": srcNS},
+					},
+				},
+			},
+		},
+		testschematic.TestSchematicTerraformVar{Name: "target_cluster_id", Value: tgtClusterID, DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "target_cluster_resource_group_id", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id"), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "target_cluster_region", Value: terraform.OutputContext(t, context.Background(), tgtOpts, "region"), DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "target_kube_type", Value: "kubernetes", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "target_connection_env_type", Value: "kIksVpc", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_kube_type", Value: "openshift", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "target_connection_env_type", Value: "kRoksVpc", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "target_brs_connection_name", Value: fmt.Sprintf("%s-het-tgt-conn", tgtPrefix), DataType: "string"},
 		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
 	)
@@ -1082,6 +1205,52 @@ func TestRunFullyConfigurableHeterogeneousROKSToIKS(t *testing.T) {
 			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
 		},
 	}
+
+	options.PostApplyHook = failOnHookErr(t, func(o *testschematic.TestSchematicOptions) error {
+		// 1. Verify restored namespace exists on target ROKS cluster
+		if nsOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "get", "ns", restoredNS).CombinedOutput(); err != nil {
+			return fmt.Errorf("restored namespace %s not found on target ROKS cluster %s: %w (%s)", restoredNS, tgtClusterID, err, string(nsOut))
+		}
+
+		// 2. Verify restored PVC is Bound on expected VPC Block StorageClass
+		pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(pvcPhaseOut)) != "Bound" {
+			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
+			return fmt.Errorf("expected restored PVC het-data in %s to be Bound, got %q (err=%v)", restoredNS, strings.TrimSpace(string(pvcPhaseOut)), err)
+		}
+		pvcSCOut, _ := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
+		if strings.TrimSpace(string(pvcSCOut)) != workloadSC {
+			return fmt.Errorf("expected restored PVC het-data StorageClass %q, got %q", workloadSC, strings.TrimSpace(string(pvcSCOut)))
+		}
+
+		// 3. Wait for restored Deployment rollout and pod Ready on target ROKS
+		if rollOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "rollout", "status", "deployment/het-app", "--timeout=600s").CombinedOutput(); err != nil {
+			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
+			return fmt.Errorf("restored het-app deployment did not become ready in %s on target ROKS: %w (%s)", restoredNS, err, string(rollOut))
+		}
+		if waitOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=het-app", "--timeout=300s").CombinedOutput(); err != nil {
+			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
+			return fmt.Errorf("restored het-app pod did not reach Ready in %s: %w (%s)", restoredNS, err, string(waitOut))
+		}
+
+		// 4. Verify out-of-band marker survived heterogeneous IKS->ROKS PVC restore
+		var catOut []byte
+		var catErr error
+		for attempt := 1; attempt <= 6; attempt++ {
+			catOut, catErr = exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "exec", "deployment/het-app", "-c", "app", "--", "cat", "/data/marker.txt").CombinedOutput()
+			if catErr == nil && strings.TrimSpace(string(catOut)) == markerValue {
+				break
+			}
+			time.Sleep(10 * time.Second)
+		}
+		if catErr != nil || strings.TrimSpace(string(catOut)) != markerValue {
+			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
+			return fmt.Errorf("expected restored marker %q in %s/het-app:/data/marker.txt, got %q (err=%v)", markerValue, restoredNS, strings.TrimSpace(string(catOut)), catErr)
+		}
+
+		t.Logf("Verified heterogeneous IKS (%s) -> ROKS (%s) restore in %s: PVC het-data Bound (%s), pod Ready, marker=%s", srcClusterID, tgtClusterID, restoredNS, workloadSC, markerValue)
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
