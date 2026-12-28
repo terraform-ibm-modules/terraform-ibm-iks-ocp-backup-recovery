@@ -1428,3 +1428,64 @@ run "vpc_worker_pool_skips_dsc_pool_when_no_default" {
     error_message = "Expected vpc_base_worker_pool_name to select the first non-dsc-pool-* pool ('app-pool')."
   }
 }
+
+# 30. Classic base worker pool lookup skips brs-dsc-zone-* pools
+run "classic_worker_pool_skips_brs_dsc_zone_pool" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_cluster.classic_cluster
+    values = {
+      id                           = "mock-classic-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-classic-cluster-id::"
+      public_service_endpoint_url  = "https://c200.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = "https://c200.private.us-south.containers.cloud.ibm.com:30000"
+      worker_pools = [
+        {
+          name  = "brs-dsc-zone-1"
+          zones = [{ zone = "dal10", private_vlan = "pv1", public_vlan = "pub1" }]
+        },
+        {
+          name = "app-pool"
+          zones = [
+            { zone = "dal10", private_vlan = "pv1", public_vlan = "pub1" },
+            { zone = "dal12", private_vlan = "pv2", public_vlan = "pub2" },
+          ]
+        },
+      ]
+    }
+  }
+
+  variables {
+    connection_env_type   = "kIksClassic"
+    kube_type             = "kubernetes"
+    dsc_worker_pool_zones = 2
+  }
+
+  assert {
+    condition     = local.classic_base_pool.name == "app-pool" && length(local.classic_zones_list) == 2
+    error_message = "Expected classic_base_pool to skip brs-dsc-zone-1 and pick app-pool with 2 zones."
+  }
+}
+
+# 31. Empty/missing k8s_connector_info_list falls back cleanly to static default DSC chart version
+run "connectors_metadata_empty_list_falls_back_safely" {
+  command = plan
+
+  override_data {
+    target = data.ibm_backup_recovery_connectors_metadata.connectors_metadata
+    values = {
+      k8s_connector_info_list = []
+    }
+  }
+
+  variables {
+    brs_connector_metadata = null
+    dsc_chart_uri          = null
+  }
+
+  assert {
+    condition     = length(local.brs_connector_metadata) == 0 && local.dsc_chart_version == "7.3.13-release-20261002-46146703"
+    error_message = "Expected empty/null k8s_connector_info_list to fall back to empty list and static default chart version."
+  }
+}

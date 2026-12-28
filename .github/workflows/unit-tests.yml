@@ -14,9 +14,12 @@ jobs:
   terraform-unit-tests:
     name: Terraform Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -46,12 +49,15 @@ jobs:
   script-unit-tests:
     name: Shell Script Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Run shellcheck on test suite
-        run: shellcheck -x tests/scripts/test_scripts.sh
+      - name: Run shellcheck on scripts and test suite
+        run: shellcheck -x tests/scripts/test_scripts.sh scripts/*.sh
 
       - name: Run shell script unit tests
         run: bash tests/scripts/test_scripts.sh

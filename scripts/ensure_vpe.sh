@@ -74,7 +74,7 @@ retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "
 # ---------------------------------------------------------------------------
 echo "Checking for existing VPE '${VPE_NAME}' in VPC '${VPC_ID}'..." >&2
 existing=$(retry_cmd 3 10 ibmcloud is endpoint-gateways --output json | \
-  jq -r ".[] | select(.name == \"${VPE_NAME}\" and .vpc.id == \"${VPC_ID}\") | .id")
+  jq -r --arg vpe_name "${VPE_NAME}" --arg vpc_id "${VPC_ID}" '.[] | select(.name == $vpe_name and .vpc.id == $vpc_id) | .id')
 
 if [ -n "${existing}" ]; then
   echo "VPE '${VPE_NAME}' already exists (id=${existing}) — skipping creation." >&2

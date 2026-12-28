@@ -247,10 +247,27 @@ resource "ibm_container_addons" "target_cluster_addons" {
 # Existing cluster addon upgrade (only when existing clusters are provided)
 ##############################################################################
 
+# Drop legacy full-addon state entries on upgrade without disabling other addons.
+removed {
+  from = ibm_container_addons.existing_source_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = ibm_container_addons.existing_target_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # For existing clusters: manage only vpc-block-csi-driver with
 # manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
 # their parameters_json are never modified, drifted, or stripped.
-resource "ibm_container_addons" "existing_source_cluster_addons_upgrade" {
+resource "ibm_container_addons" "existing_source_vpc_block_csi_addon" {
   count             = var.source_cluster_name_id != null ? 1 : 0
   cluster           = var.source_cluster_name_id
   manage_all_addons = false
@@ -265,7 +282,7 @@ resource "ibm_container_addons" "existing_source_cluster_addons_upgrade" {
   }
 }
 
-resource "ibm_container_addons" "existing_target_cluster_addons_upgrade" {
+resource "ibm_container_addons" "existing_target_vpc_block_csi_addon" {
   count             = var.target_cluster_name_id != null ? 1 : 0
   cluster           = var.target_cluster_name_id
   manage_all_addons = false
@@ -307,8 +324,8 @@ resource "time_sleep" "wait_clusters" {
     data.ibm_container_cluster_config.target_cluster_config,
     ibm_container_addons.source_cluster_addons,
     ibm_container_addons.target_cluster_addons,
-    ibm_container_addons.existing_source_cluster_addons_upgrade,
-    ibm_container_addons.existing_target_cluster_addons_upgrade,
+    ibm_container_addons.existing_source_vpc_block_csi_addon,
+    ibm_container_addons.existing_target_vpc_block_csi_addon,
   ]
   create_duration = "60s"
 }
@@ -560,7 +577,7 @@ module "source_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
 
   # ---- Protection group ----
   protection_groups = [{
@@ -629,7 +646,7 @@ module "target_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
 
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []

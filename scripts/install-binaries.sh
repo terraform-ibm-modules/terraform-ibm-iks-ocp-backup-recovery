@@ -33,10 +33,11 @@ mkdir -p "${TMP_DIR}/common-bash-library"
 tar -xzf "${TMP_DIR}/common-bash.tar.gz" -C "${TMP_DIR}"
 rm -f "${TMP_DIR}/common-bash.tar.gz"
 
-# The file doesn’t exist at the time shellcheck runs, so this check is skipped.
-# shellcheck disable=SC1091,SC1090
 COMMON_BASH_DIR=$(find "${TMP_DIR}" -maxdepth 1 -type d -name "common-bash-library-*")
+# The files are downloaded at runtime and do not exist when shellcheck runs.
+# shellcheck disable=SC1091,SC1090
 source "${COMMON_BASH_DIR}/common/common.sh"
+# shellcheck disable=SC1091,SC1090
 source "${COMMON_BASH_DIR}/ibmcloud/cli.sh"
 
 echo "Installing jq."

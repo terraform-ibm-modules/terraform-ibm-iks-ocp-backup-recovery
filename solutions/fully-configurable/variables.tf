@@ -149,8 +149,8 @@ variable "auto_protect_policy_name" {
   nullable    = false
 
   validation {
-    condition     = !var.enable_auto_protect || contains([for p in var.policies : p.name], var.auto_protect_policy_name)
-    error_message = "When `enable_auto_protect` is true, `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = \"Basic\", create_new_policy = false }`)."
+    condition     = var.deployment_mode == "connected_component" || !var.enable_auto_protect || contains([for p in coalesce(var.policies, []) : p.name], var.auto_protect_policy_name)
+    error_message = "When `enable_auto_protect` is true (outside `connected_component` mode), `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = \"Basic\", create_new_policy = false }`)."
   }
 }
 
@@ -929,6 +929,7 @@ variable "policies" {
       unit     = "Days"
     }
   }]
+  nullable = false
 
   # 1. Structural Validation
   validation {

@@ -51,10 +51,22 @@ data "ibm_container_cluster_config" "cluster_config" {
 # VPC Block CSI Driver Addon Upgrade (VPC clusters only, always-on)
 ##############################################################################
 
+# Drop the legacy full-addon state entry on upgrade without uninstalling
+# existing cluster addons (e.g. openshift-data-foundation, vpc-file-csi-driver).
+# Shrinking addons in-place on the same resource address causes the IBM provider
+# to call ConfigureAddons(Enable=false) on every removed addon.
+removed {
+  from = ibm_container_addons.source_cluster_addons
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # Manage only vpc-block-csi-driver with manage_all_addons = false so other
 # cluster addons (e.g. openshift-data-foundation, vpc-file-csi-driver) and
 # their parameters_json are never modified, drifted, or stripped.
-resource "ibm_container_addons" "source_cluster_addons" {
+resource "ibm_container_addons" "source_vpc_block_csi_addon" {
   count             = local.is_vpc && var.manage_vpc_block_csi_addon ? 1 : 0
   provider          = ibm.source_cluster
   cluster           = var.source_cluster_id
@@ -665,8 +677,13 @@ resource "time_sleep" "wait_for_target_registration" {
 resource "terraform_data" "wait_for_backup" {
   count = local.is_full_recovery ? 1 : 0
 
+  # In explicit-PG mode, key replacement on the PG ID (known on apply #1).
+  # In auto-protect mode (recovery_pg_name == null), key on source_registration_id
+  # instead of recovery_pg_id so that an async auto_protect_pg_id populating on
+  # apply #2 refresh does not flip "" -> "<pg_id>" and trigger a duplicate recovery.
   triggers_replace = {
-    protection_group_id = local.recovery_pg_id
+    protection_group_id = local.recovery_pg_name != null ? local.recovery_pg_id : ""
+    source_registration = local.recovery_pg_name == null ? module.protect_cluster.source_registration_id : ""
   }
 
   depends_on = [
@@ -746,9 +763,11 @@ locals {
         length(ns_node.protection_source) > 0 &&
         try(ns_node.protection_source[0].name, "") == local.recovery_pg_first_object_name
       ]
-      if cluster_node.protection_source != null && length(cluster_node.protection_source) > 0 && (
+      if(
         # IKS path — source_id is the cluster node's own object ID
-        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id ||
+        (cluster_node.protection_source != null &&
+          length(cluster_node.protection_source) > 0 &&
+        tostring(cluster_node.protection_source[0].id) == local.snapshot_source_id) ||
         # OCP path — source_id appears as parent_id on one of the cluster's namespace children
         anytrue([
           for namespace_node in(cluster_node.nodes != null ? cluster_node.nodes : []) :

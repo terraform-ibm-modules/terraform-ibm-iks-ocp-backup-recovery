@@ -138,10 +138,19 @@ data "ibm_container_vpc_cluster" "vpc_cluster_data" {
   resource_group_id = module.resource_group.resource_group_id
 }
 
+# Drop the legacy full-addon state entry on upgrade without disabling other addons.
+removed {
+  from = ibm_container_addons.existing_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # For existing clusters: manage only vpc-block-csi-driver with
 # manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
 # their parameters_json are never modified, drifted, or stripped.
-resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
+resource "ibm_container_addons" "existing_cluster_vpc_block_csi_addon" {
   count             = var.cluster_name_id != null ? 1 : 0
   cluster           = var.cluster_name_id
   manage_all_addons = false
@@ -172,7 +181,7 @@ resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,
     ibm_container_addons.vpc_cluster_addons,
-    ibm_container_addons.existing_cluster_addons_upgrade,
+    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
   ]
   create_duration = "60s"
 }
@@ -251,7 +260,7 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   protection_groups = [

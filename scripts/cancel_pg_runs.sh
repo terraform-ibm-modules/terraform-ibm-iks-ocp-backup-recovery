@@ -62,9 +62,19 @@ BRS_ENDPOINT=$(brs_endpoint_host "${BRS_ENDPOINT}")
 API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 
 # ---------------------------------------------------------------------------
-# Login
+# Login (isolated IBMCLOUD_HOME avoids parallel CLI config races)
 # ---------------------------------------------------------------------------
+ISOLATED_IBMCLOUD_HOME=""
 ibmcloud_login() {
+  local orig_home="${IBMCLOUD_HOME:-${HOME}}"
+  ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
+  trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
+  if [ -d "${orig_home}/.bluemix/plugins" ]; then
+    mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix"
+    ln -s "${orig_home}/.bluemix/plugins" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
+  fi
+  export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+
   local api_endpoint
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
   echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2

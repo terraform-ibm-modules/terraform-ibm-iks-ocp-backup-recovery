@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_roks_file_dsc:
+        description: "Opt in to COV-32 (TestRunFullyConfigurableDSCOnVPCFileStorage)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   run-e2e-other-test:
@@ -37,29 +42,32 @@ jobs:
     timeout-minutes: 360
     container:
       image: icr.io/goldeneye_images/goldeneye-ci-image:stable
-    env:
-      TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
-      IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
-      IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
-      DO_NOT_DESTROY_ON_FAILURE: ${{ inputs.do_not_destroy_on_failure }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Configure git safe.directory
         run: |
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 
       - name: Log in to IBM Cloud CLI
+        env:
+          IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
         run: |
           ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
 
       - name: Run selected Go E2E test(s)
         working-directory: tests
         env:
+          TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
+          IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+          IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+          DO_NOT_DESTROY_ON_FAILURE: ${{ inputs.do_not_destroy_on_failure }}
+          RUN_ROKS_FILE_DSC: ${{ inputs.run_roks_file_dsc }}
           TEST_REGEX: ${{ inputs.test_regex }}
           TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
         run: |
-          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS}m" .
+          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS:-240}m" .

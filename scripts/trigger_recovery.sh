@@ -43,7 +43,8 @@ URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
 INSTANCE_ID=$4
-PG_ID=$5
+# Strip any composite "<tenant>::" prefix from Terraform resource IDs.
+PG_ID="${5#*::}"
 SNAPSHOT_ID=$6
 RECOVERY_NAME=$7
 NAMESPACE_PREFIX=$8

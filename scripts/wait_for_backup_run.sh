@@ -98,12 +98,16 @@ call_api() {
 
 latest_snapshot_id() {
   local body=$1
-  # Find the first successful snapshot ID from a COMPLETED (non-active) run.
-  # Never return a snapshot from an active run (e.g. AutoProtectK8s where an
-  # unrelated namespace finishes archival before the rest of the run completes).
+  # Inspect only the newest run (.runs[0]) so snapshot_id and run_id always come
+  # from the same run and we never fall back to an older run while a new run is
+  # active. Never return a snapshot from an active run (e.g. AutoProtectK8s where
+  # an unrelated namespace finishes archival before the rest of the run completes).
   # When IGNORE_SNAPSHOT_ID is set (e.g. sequential backups in PIT/label tests),
-  # skip that prior snapshot ID so polling waits for a newly completed backup run.
+  # skip the entire run if any of its snapshots equals IGNORE_SNAPSHOT_ID so
+  # polling waits for a newly completed backup run rather than picking a sibling
+  # local/archival snapshot from the prior run.
   echo "$body" | jq -r --arg ignore "${IGNORE_SNAPSHOT_ID:-}" '
+    .runs[0]? // empty |
     def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning|kSuccess|kWarning)$");
     def is_active: (. // "") | test("^(Running|Accepted|Canceling|Finalizing|OnHold|kRunning|kAccepted|kCanceling|kFinalizing|kOnHold)$");
     def run_is_active:
@@ -116,44 +120,42 @@ latest_snapshot_id() {
         ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
         ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active))
       ));
+    select(run_is_active | not) |
     [
-      .runs[]? |
-      select(run_is_active | not) |
-      (
-        # Prioritize user/workload namespaces over system namespaces (e.g. AutoProtectK8s
-        # lists openshift-* / kube-* alongside workload namespaces).
-        (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|default$)") | not)) | (
-          (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
-          (.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
-          (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
-        )),
-
-        # Object-level archival snapshots (most common for Kubernetes)
-        (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
-
-        # Object-level local snapshots
-        (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
-
-        # Object-level replication snapshots
-        (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
-
-        # Run-level archival info
+      # Prioritize user/workload namespaces over system namespaces (e.g. AutoProtectK8s
+      # lists openshift-* / kube-* alongside workload namespaces).
+      (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|default$)") | not)) | (
         (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+        (.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
+        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
+      )),
 
-        # Run-level replication info
-        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
+      # Object-level archival snapshots (most common for Kubernetes)
+      (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Direct snapshot locations (for local backups)
-        (.localBackupInfo? | select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+      # Object-level local snapshots
+      (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
 
-        # Nested in run instances
-        (.localBackupInfo?.runInstances[]? | (
-          (select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
-          (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
-          (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
-        ))
-      )
-    ] | map(select(. != null and . != "" and . != $ignore)) | .[0] // empty
+      # Object-level replication snapshots
+      (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
+
+      # Run-level archival info
+      (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+
+      # Run-level replication info
+      (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
+
+      # Direct snapshot locations (for local backups)
+      (.localBackupInfo? | select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+
+      # Nested in run instances
+      (.localBackupInfo?.runInstances[]? | (
+        (select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+        (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
+      ))
+    ] | map(select(. != null and . != "")) |
+    if ($ignore != "" and any(. == $ignore)) then empty else (.[0] // empty) end
   '
 }
 
@@ -227,11 +229,10 @@ get_run_status() {
 main() {
   local debug_suffix="${PROTECTION_GROUP_ID##*:}"
   debug_suffix="${debug_suffix:-${BRS_SOURCE_ID:-$$}}"
-  local debug_file="/tmp/backup_poll_debug_${debug_suffix}.log"
-
-  # Create debug file immediately and make it writable (owner only for security)
-  touch "$debug_file" 2>/dev/null || debug_file="/tmp/backup_poll_debug_$$.log"
-  chmod 600 "$debug_file" 2>/dev/null || true
+  debug_suffix="${debug_suffix//[^A-Za-z0-9._-]/_}"
+  local debug_file
+  # Create debug file atomically with 0600 permissions to avoid /tmp TOCTOU races.
+  debug_file=$(mktemp "/tmp/backup_poll_debug_${debug_suffix}.XXXXXX" 2>/dev/null || mktemp "/tmp/backup_poll_debug.XXXXXX")
 
   echo "=== Script started at $(date) ===" | tee -a "$debug_file" >&2
   echo "Protection Group ID (full): ${PROTECTION_GROUP_ID}" | tee -a "$debug_file" >&2

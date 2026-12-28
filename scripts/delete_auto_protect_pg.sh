@@ -67,9 +67,19 @@ API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 VERBOSE="${VERBOSE:-1}"
 
 # ---------------------------------------------------------------------------
-# Login + set BRS service URL (identical to cancel_pg_runs.sh)
+# Login + set BRS service URL (isolated IBMCLOUD_HOME avoids parallel CLI races)
 # ---------------------------------------------------------------------------
+ISOLATED_IBMCLOUD_HOME=""
 ibmcloud_login() {
+  local orig_home="${IBMCLOUD_HOME:-${HOME}}"
+  ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
+  trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
+  if [ -d "${orig_home}/.bluemix/plugins" ]; then
+    mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix"
+    ln -s "${orig_home}/.bluemix/plugins" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
+  fi
+  export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+
   local api_endpoint
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
   echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2
@@ -341,10 +351,11 @@ discover_auto_protect_pg_id() {
   echo "protection_group_id is empty in state; looking up auto-protect PG for source ${SOURCE_ID}..." >&2
 
   local reg_json found_id
+  # Keep stderr separate so CLI notices/warnings do not corrupt JSON piped to jq.
   reg_json=$(ibmcloud backup-recovery protection-source registration-get \
     --id "${SOURCE_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || reg_json=""
+    --output json -q 2>/dev/null) || reg_json=""
   if [[ -n "${reg_json}" ]]; then
     vlog "registration-get (fallback)" "${reg_json}"
     found_id=$(echo "${reg_json}" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
@@ -358,7 +369,7 @@ discover_auto_protect_pg_id() {
   local list_json
   list_json=$(ibmcloud backup-recovery protection-group list \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || list_json="{}"
+    --output json -q 2>/dev/null) || list_json="{}"
   vlog "protection-group list (fallback)" "${list_json}"
 
   found_id=$(echo "${list_json}" | jq -r \
@@ -368,7 +379,10 @@ discover_auto_protect_pg_id() {
       select(
         (.isDeleted // false) == false and
         ((.name // "") | startswith("AutoProtectK8s")) and
-        ((.kubernetesParams.sourceId // "" | tostring) == $sid) and
+        (
+          ((.kubernetesParams.sourceId // "" | tostring) == $sid) or
+          ((.kubernetesParams.objects // []) | any((.id | tostring) == $sid))
+        ) and
         ($pid == "" or (.policyId // "") == $pid)
       ) | .id
     ][0] // empty' 2>/dev/null || true)

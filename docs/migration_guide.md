@@ -13,7 +13,8 @@ This guide covers upgrading to the new major version of `terraform-ibm-iks-ocp-b
 6. **Execution stages.** The new `execution_stage` input (`cluster_prep`, `brs_management`, `all`, `custom`) splits the work into stages.
 7. **IBM Cloud Provider minimum version.** The minimum required IBM Cloud provider version is now `>= 2.12.0, < 3.0.0` (exact pin `2.12.0` in `solutions/fully-configurable`) to support IBM BaaS 7.3.13 features (`label_names`, `cluster_scoped_resource_inclusion_policy`, `upgrade_mode`, `restore_hooks`, `ibm_backup_recovery_kubernetes_component_upgrade_action`, and `ibm_backup_recovery_connectors_metadata`).
 8. **Breaking type change on `label_ids` and `exclude_label_ids` (Root & DA).** In `protection_groups[*]`, `label_ids` and `exclude_label_ids` changed from `list(number)` to 2D `list(list(number))` (inner list = AND, outer list = OR) to match `ibm` provider `v2.12.0`. Update existing callers from `[123, 456]` to `[[123, 456]]`, or migrate to `label_names` / `exclude_label_names`.
-9. **New validation on `auto_protect_policy_name` (DA).** When `enable_auto_protect = true`, `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = "Basic", create_new_policy = false }`).
+9. **New validation on `auto_protect_policy_name` (DA).** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = "Basic", create_new_policy = false }`).
+10. **Output `protection_sources` marked `sensitive = true` (Root).** Because BRS protection-source payloads can carry cluster/tenant metadata, `output "protection_sources"` is now marked `sensitive = true`. Consumers reading it in non-sensitive contexts must wrap references in `nonsensitive(...)` or mark downstream outputs sensitive.
 
 ## Step 1: Create the BRS instance
 
@@ -62,6 +63,12 @@ Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes t
 | `add_dsc_rules_to_cluster_sg` | Removed. Manage security group rules outside this module. |
 | `policies`, `resource_tags`, `access_tags` | Create policies and tags outside this module, and pass the resolved policy IDs through `resolved_policy_ids`. |
 
+### Changed
+
+| Output | Change |
+|---|---|
+| `protection_sources` (root module) | Marked `sensitive = true`. |
+
 ### Added
 
 | New variable | Purpose |
@@ -95,7 +102,7 @@ Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes t
     ```
   - **Added:** `label_names` and `exclude_label_names` (`list(list(string))`) for name-based label selection (e.g. `[["kubernetes.io/metadata.name:my-app-ns"]]`).
   - **Added:** `cluster_scoped_resource_inclusion_policy` (`kIncludeAll`, `kExcludeAll`, `kDependentOnly`, or `kGranularSelection`).
-  - **Added:** `source_id` (`optional(number)`) for registering protection groups when `enable_brs_registration = false` in `execution_stage = "custom"`.
+  - **Added:** `source_id` (`optional(number)`) for registering protection groups when `enable_brs_registration = false` in `execution_stage = "custom"`. Note: plain name-only `objects` entries (no `id` or per-object overrides) are automatically translated to `label_names` (`kubernetes.io/metadata.name:<name>`), so split-stage `custom` callers with `enable_brs_registration = false` must supply `source_id` on those protection groups.
 - **`recoveries[*].kubernetes_params.recover_namespace_params`**
   - **Added:** `kubernetes_target_params.objects[*].restore_hooks` (pre/post recovery hooks with `post_hook_error_policy` in `kFail`/`kContinue`, non-empty `label_selector`, `pre_recovery_hook_timeout_secs` in `31..10800`, and `wait_timeout_secs` disallowed when `wait_for_ready = false`).
   - **Added:** `kubernetes_target_params.rename_recovered_namespaces_params` (`prefix`, `suffix`) and `kubernetes_target_params.recover_cluster_scoped_resources`.
@@ -127,7 +134,7 @@ New target-cluster inputs: `target_cluster_region`, `target_kube_type`, `target_
 
 New in this release:
 
-- `manage_vpc_block_csi_addon` (default `true`). Set to `false` if you manage the `vpc-block-csi-driver` addon outside this module. Note: `ibm_container_addons.source_cluster_addons` now sets `manage_all_addons = false` so it only manages `vpc-block-csi-driver` without disturbing existing cluster addons such as `openshift-data-foundation` or `vpc-file-csi-driver`.
+- `manage_vpc_block_csi_addon` (default `true`). Set to `false` if you manage the `vpc-block-csi-driver` addon outside this module. Note: `ibm_container_addons.source_vpc_block_csi_addon` replaces the legacy `ibm_container_addons.source_cluster_addons` resource (which is safely dropped from state via a `removed { lifecycle { destroy = false } }` block) and sets `manage_all_addons = false` so it only manages `vpc-block-csi-driver` without disturbing or uninstalling existing cluster addons such as `openshift-data-foundation` or `vpc-file-csi-driver`.
 - `vpc_block_csi_driver_version` (default `5.2`).
 - `datamover_tolerations` (default `[{ operator = "Exists" }]`). Tolerations applied to the `cohesity-dm` DaemonSet so it can schedule on tainted worker nodes.
 - `datamover_service_type` (default `kHostPort`) and `datamover_hostport_number` (default `33769`).
@@ -136,7 +143,7 @@ New in this release:
 - `upgrade_mode` (default `null`). Controls source-side Kubernetes component upgrades (`'kManual'`, `'kAlwaysAsk'`, `'kAlwaysAllow'`).
 - `approve_kubernetes_component_upgrade` (default `false`). One-shot approval action for pending Kubernetes component upgrades.
 - `protection_groups[*]` BaaS 7.3.13 updates: `label_ids` and `exclude_label_ids` changed from `list(number)` to `list(list(number))` (breaking); added `label_names`, `exclude_label_names`, `cluster_scoped_resource_inclusion_policy`, and `source_id`.
-- `auto_protect_policy_name` validation: when `enable_auto_protect = true`, the value must match an entry in `policies`.
+- `auto_protect_policy_name` validation: when `enable_auto_protect = true` (outside `connected_component` mode), the value must match an entry in `policies`.
 
 ## Outputs
 
@@ -146,6 +153,12 @@ New in this release:
 |---|---|
 | `brs_vpe_ips` (root module) | Use the `brs_vpe_ips` output of the Deployable Architecture. |
 | `s2s_auth_policies` (root module) | Create the S2S IAM policy with `terraform-ibm-modules/s2s-auth/ibm`. See the examples. |
+
+### Changed
+
+| Output | Change |
+|---|---|
+| `protection_sources` (root module) | Marked `sensitive = true`. |
 
 ### Added
 

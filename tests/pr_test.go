@@ -544,6 +544,10 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// check_existing_registration is a new resource added in this PR that
 			// guards against double-registration. Does not exist in the base version.
 			"module.protect_cluster.terraform_data.check_existing_registration",
+			// source_vpc_block_csi_addon replaces the legacy full-addon source_cluster_addons
+			// resource (which is safely dropped from state via a removed block without
+			// uninstalling other cluster addons such as ODF or vpc-file-csi-driver).
+			"ibm_container_addons.source_vpc_block_csi_addon[0]",
 		},
 	}
 	options.IgnoreUpdates = testhelper.Exemptions{
@@ -561,11 +565,6 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 			// That path differs between Schematics jobs (each runs in a fresh
 			// temp dir), causing a side-effect-free in-place update.
 			"module.protect_cluster.terraform_data.wait_for_dsc_node_ready[0]",
-			// source_cluster_addons switched from full-addon re-declaration to
-			// manage_all_addons = false with only vpc-block-csi-driver declared.
-			// One-time upgrade diff from main; safe and prevents stripping parameters_json
-			// from other cluster addons (e.g. ODF, vpc-file-csi-driver).
-			"ibm_container_addons.source_cluster_addons[0]",
 			// source_registration is updated in-place on upgrade because the new
 			// module version registers updated image versions against the same source.
 			"module.protect_cluster.ibm_backup_recovery_source_registration.source_registration",

@@ -779,7 +779,7 @@ run "cross_region_brs_multi_region_clusters_and_toggles" {
   }
 
   assert {
-    condition     = length(ibm_container_addons.source_cluster_addons) == 0
+    condition     = length(ibm_container_addons.source_vpc_block_csi_addon) == 0
     error_message = "Expected VPC Block CSI addon management to be skipped when manage_vpc_block_csi_addon = false."
   }
 
@@ -819,7 +819,7 @@ run "classic_to_vpc_cross_cluster_storage_class_mapping" {
   }
 
   assert {
-    condition     = length(data.ibm_container_cluster.classic_cluster) == 1 && length(data.ibm_container_vpc_cluster.vpc_cluster) == 0 && length(ibm_container_addons.source_cluster_addons) == 0
+    condition     = length(data.ibm_container_cluster.classic_cluster) == 1 && length(data.ibm_container_vpc_cluster.vpc_cluster) == 0 && length(ibm_container_addons.source_vpc_block_csi_addon) == 0
     error_message = "Expected classic_cluster lookup and skipped VPC Block CSI addon management for Classic source."
   }
 
@@ -969,18 +969,18 @@ run "vpc_block_csi_addon_manage_all_addons_false" {
   }
 
   assert {
-    condition     = length(ibm_container_addons.source_cluster_addons) == 1
-    error_message = "Expected ibm_container_addons.source_cluster_addons to be created for VPC cluster when manage_vpc_block_csi_addon = true."
+    condition     = length(ibm_container_addons.source_vpc_block_csi_addon) == 1
+    error_message = "Expected ibm_container_addons.source_vpc_block_csi_addon to be created for VPC cluster when manage_vpc_block_csi_addon = true."
   }
 
   assert {
-    condition     = ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
+    condition     = ibm_container_addons.source_vpc_block_csi_addon[0].manage_all_addons == false
     error_message = "Expected manage_all_addons = false so unrelated addons (e.g. ODF, vpc-file-csi-driver) and their parameters_json are preserved."
   }
 
   assert {
-    condition     = length(ibm_container_addons.source_cluster_addons[0].addons) == 1 && one(ibm_container_addons.source_cluster_addons[0].addons).name == "vpc-block-csi-driver"
-    error_message = "Expected only vpc-block-csi-driver to be declared in source_cluster_addons."
+    condition     = length(ibm_container_addons.source_vpc_block_csi_addon[0].addons) == 1 && one(ibm_container_addons.source_vpc_block_csi_addon[0].addons).name == "vpc-block-csi-driver"
+    error_message = "Expected only vpc-block-csi-driver to be declared in source_vpc_block_csi_addon."
   }
 }
 
@@ -1004,8 +1004,8 @@ run "iks_source_with_vpc_file_dsc_storage_class_cov34" {
   }
 
   assert {
-    condition     = length(ibm_container_addons.source_cluster_addons) == 1 && ibm_container_addons.source_cluster_addons[0].manage_all_addons == false
-    error_message = "Expected source_cluster_addons to preserve vpc-file-csi-driver via manage_all_addons = false."
+    condition     = length(ibm_container_addons.source_vpc_block_csi_addon) == 1 && ibm_container_addons.source_vpc_block_csi_addon[0].manage_all_addons == false
+    error_message = "Expected source_vpc_block_csi_addon to preserve vpc-file-csi-driver via manage_all_addons = false."
   }
 }
 
@@ -1059,5 +1059,46 @@ run "full_backup_recovery_auto_protect_uses_backup_run_result" {
   assert {
     condition     = length(terraform_data.backup_run_result) == 1
     error_message = "Expected terraform_data.backup_run_result to be planned for Auto-Protect full_backup_recovery."
+  }
+
+  assert {
+    condition     = terraform_data.wait_for_backup[0].triggers_replace.protection_group_id == ""
+    error_message = "Expected Auto-Protect wait_for_backup triggers_replace.protection_group_id to remain empty so async auto_protect_pg_id refresh does not trigger duplicate recovery on Apply #2."
+  }
+}
+
+run "connected_component_with_empty_policies_allows_default_auto_protect" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    enable_auto_protect              = true
+    policies                         = []
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-cc-target-conn"
+  }
+
+  assert {
+    condition     = local.deploy_target_cluster == true
+    error_message = "Expected connected_component mode with policies = [] to pass auto_protect_policy_name validation."
+  }
+}
+
+run "connected_component_with_null_policies_does_not_crash" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    enable_auto_protect              = true
+    policies                         = null
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_brs_connection_name       = "mock-cc-target-conn"
+  }
+
+  assert {
+    condition     = local.deploy_target_cluster == true
+    error_message = "Expected connected_component mode with policies = null to pass auto_protect_policy_name validation without crashing."
   }
 }

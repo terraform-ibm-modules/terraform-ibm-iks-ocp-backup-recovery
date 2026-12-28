@@ -81,10 +81,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 
   vlog "GET /v2/data-protect/recoveries/${API_RECOVERY_ID} → HTTP ${http_code}" "${body}"
 
-  # HTTP 000 means curl could not connect at all (DNS failure, network not ready,
-  # BRS endpoint not yet reachable). Treat it as a retryable transient error.
-  if [[ "$http_code" -eq 0 ]]; then
-    echo "Recovery Status API Error: Received HTTP 000 (curl connection failure) — will retry" >&2
+  # HTTP 000 (curl connection failure) and 429/502/503/504 are transient errors — retry.
+  if [[ "$http_code" -eq 0 || "$http_code" -eq 429 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
+    echo "Recovery Status API Error: Received transient HTTP $http_code — will retry" >&2
     sleep "$POLL_INTERVAL_SECONDS"
     continue
   fi
@@ -107,29 +106,29 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   echo "Recovery status: $status" >&2
 
   # Check if recovery is complete
-  # Possible statuses: Running, Succeeded, Failed, Canceled, etc.
+  # Possible statuses: Running, Succeeded, Failed, Canceled, and k*-prefixed BRS enums.
   case "$status" in
-    "Succeeded"|"Success")
+    "Succeeded"|"Success"|"kSuccess"|"kSucceeded")
       echo "✓ Recovery completed successfully!" >&2
       echo "$body" | jq '.'
       exit 0
       ;;
-    "SucceededWithWarning"|"kSuccessWithWarning")
+    "SucceededWithWarning"|"kSuccessWithWarning"|"kWarning")
       echo "WARNING: Recovery completed with warnings!" >&2
       echo "$body" | jq '.'
       exit 0
       ;;
-    "Failed"|"Failure")
+    "Failed"|"Failure"|"kFailure"|"kFailed")
       echo "ERROR: Recovery failed!" >&2
       echo "$body" | jq '.'
       exit 1
       ;;
-    "Canceled"|"Cancelled")
+    "Canceled"|"Cancelled"|"kCanceled"|"kCancelled")
       echo "ERROR: Recovery was canceled!" >&2
       echo "$body" | jq '.'
       exit 1
       ;;
-    "Running"|"InProgress"|"Accepted")
+    "Running"|"InProgress"|"Accepted"|"kRunning"|"kAccepted")
       echo "Recovery still in progress..." >&2
       ;;
     *)

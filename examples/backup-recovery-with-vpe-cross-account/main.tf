@@ -215,10 +215,19 @@ data "ibm_is_subnet" "cluster_subnet" {
   identifier = local.cluster_subnet_ids[count.index]
 }
 
+# Drop the legacy full-addon state entry on upgrade without disabling other addons.
+removed {
+  from = ibm_container_addons.existing_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # For existing clusters: manage only vpc-block-csi-driver with
 # manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
 # their parameters_json are never modified, drifted, or stripped.
-resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
+resource "ibm_container_addons" "existing_cluster_vpc_block_csi_addon" {
   count             = var.cluster_name_id != null ? 1 : 0
   provider          = ibm.source
   cluster           = var.cluster_name_id
@@ -326,11 +335,11 @@ module "source_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
 
   depends_on = [
     ibm_container_addons.vpc_cluster_addons,
-    ibm_container_addons.existing_cluster_addons_upgrade,
+    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
   ]
 }
 
@@ -375,7 +384,7 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   protection_groups = [

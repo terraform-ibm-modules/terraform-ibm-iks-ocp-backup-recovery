@@ -296,7 +296,7 @@ module "backup_recover_protect_ocp" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   dsc_storage_class     = var.dsc_storage_class

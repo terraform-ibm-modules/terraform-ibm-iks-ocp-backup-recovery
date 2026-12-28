@@ -633,7 +633,50 @@ wait_out=$(PATH="$MOCK_DIR:$PATH" IGNORE_SNAPSHOT_ID="snap-old-001" "${REPO_ROOT
 unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID exits 0" "0" "$rc"
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID returns newer snapshot_id" "snap-new-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID returns matching run_id" "run-new" "$(echo "$wait_out" | jq -r '.run_id')"
 assert_eq "wait_for_backup_run IGNORE_SNAPSHOT_ID polled twice" "2" "$(cat "$IGNORE_POLL_FILE")"
+
+# 8e2. IGNORE_SNAPSHOT_ID does NOT fall back to a sibling local snapshot or runs[1] while runs[0] is active
+MULTI_POLL_FILE="$MOCK_DIR/multi_poll_count"
+echo "0" > "$MULTI_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    c=\$(cat "$MULTI_POLL_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$MULTI_POLL_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      # Poll 1: runs[0] is active; runs[1] has BOTH archival (ignored) and local snapshots
+      printf '{"runs":[{"id":"run-2-active","status":"Running","objects":[]},{"id":"run-1-old","status":"Succeeded","objects":[{"object":{"name":"my-app"},"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-arch-1"}]},"localSnapshotInfo":{"snapshotInfo":{"status":"Succeeded","snapshotId":"snap-local-1"}}}]}]}\n200'
+    else
+      # Poll 2: runs[0] completes with snap-arch-2
+      printf '{"runs":[{"id":"run-2-active","status":"Succeeded","objects":[{"object":{"name":"my-app"},"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-arch-2"}]}}]},{"id":"run-1-old","status":"Succeeded","objects":[{"object":{"name":"my-app"},"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-arch-1"}]},"localSnapshotInfo":{"snapshotInfo":{"status":"Succeeded","snapshotId":"snap-local-1"}}}]}]}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" IGNORE_SNAPSHOT_ID="snap-arch-1" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run active runs[0] + multi-snapshot runs[1] exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run does not leak runs[1] sibling snapshot" "snap-arch-2" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run returns run_id matching completed runs[0]" "run-2-active" "$(echo "$wait_out" | jq -r '.run_id')"
+assert_eq "wait_for_backup_run polled twice for active runs[0]" "2" "$(cat "$MULTI_POLL_FILE")"
 
 # 8f. Running auto-protect run with one failed object does NOT abort mid-run;
 #     succeeds once the run completes SucceededWithWarning with a valid snapshot
@@ -956,6 +999,127 @@ ALLOW_TIMEOUT_CONTINUE="true" PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_
   "rec-timeout" "0" "1" "/tmp" >/dev/null 2>&1 || rc=$?
 unset IBMCLOUD_API_KEY
 assert_eq "wait_for_recovery_completion timeout exits 0 with ALLOW_TIMEOUT_CONTINUE=true" "0" "$rc"
+
+# 9f. kFailure and kCanceled exit 1 immediately even with ALLOW_TIMEOUT_CONTINUE=true
+for kstatus in kFailure kCanceled; do
+  cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/v2/data-protect/recoveries/"*)
+    printf '{"status":"${kstatus}"}\n200' ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+  chmod +x "$MOCK_DIR/curl"
+  rc=0
+  export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+  ALLOW_TIMEOUT_CONTINUE="true" PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+    "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+    "rec-${kstatus}" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+  unset IBMCLOUD_API_KEY
+  assert_eq "wait_for_recovery_completion ${kstatus} exits 1 with ALLOW_TIMEOUT_CONTINUE=true" "1" "$rc"
+done
+
+# 9g. Transient HTTP 503 is retried until Succeeded
+REC_RETRY_FILE="$MOCK_DIR/rec_retry_count"
+echo "0" > "$REC_RETRY_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+for arg in "\$@"; do
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/v2/data-protect/recoveries/"*)
+    c=\$(cat "$REC_RETRY_FILE")
+    c=\$((c + 1))
+    echo "\$c" > "$REC_RETRY_FILE"
+    if [[ "\$c" -eq 1 ]]; then
+      printf '{"error":"service unavailable"}\n503'
+    else
+      printf '{"status":"Succeeded"}\n200'
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "rec-503" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion HTTP 503 retry exits 0" "0" "$rc"
+assert_eq "wait_for_recovery_completion HTTP 503 polled twice" "2" "$(cat "$REC_RETRY_FILE")"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 10. delete_auto_protect_pg.sh (objects[].id fallback + CLI stderr isolation)
+###############################################################################
+echo "--- 10. delete_auto_protect_pg.sh ---"
+MOCK_DIR=$(mktemp -d)
+DELETED_PG_FILE="$MOCK_DIR/deleted_pg_id"
+cat > "$MOCK_DIR/sleep" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$MOCK_DIR/sleep"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+cmd="\$*"
+case "\$cmd" in
+  "login "*)
+    exit 0 ;;
+  "backup-recovery config set "*)
+    exit 0 ;;
+  "backup-recovery protection-source registration-get "*)
+    echo "Notice: A newer version of ibmcloud CLI is available." >&2
+    printf '{"id":4242,"kubernetesParams":{}}\n' ;;
+  "backup-recovery protection-group list "*)
+    echo "Notice: A newer version of ibmcloud CLI is available." >&2
+    printf '{"protectionGroups":[{"id":"tenant1/::111:222:333","name":"AutoProtectK8s-010126-1200","isDeleted":false,"policyId":"pol-1","kubernetesParams":{"objects":[{"id":4242}]}}]}\n' ;;
+  "backup-recovery protection-group get "*)
+    printf '{"id":"111:222:333","name":"AutoProtectK8s-010126-1200","policyId":"pol-1","environment":"kKubernetes","kubernetesParams":{"objects":[{"id":4242}]}}\n' ;;
+  "backup-recovery protection-group update "*)
+    exit 0 ;;
+  "backup-recovery protection-group-run list "*)
+    printf '{"runs":[]}\n' ;;
+  "backup-recovery protection-group delete "*)
+    while [[ \$# -gt 0 ]]; do
+      if [[ "\$1" == "--id" ]]; then
+        echo "\$2" > "$DELETED_PG_FILE"
+        break
+      fi
+      shift
+    done
+    exit 0 ;;
+  *)
+    exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/delete_auto_protect_pg.sh" \
+  "au-syd" "tenant1/" "" "inst.au-syd.backup-recovery.cloud.ibm.com" "4242" "pol-1" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "delete_auto_protect_pg objects[].id fallback + stderr noise exits 0" "0" "$rc"
+assert_eq "delete_auto_protect_pg discovered and deleted expected PG ID" "111:222:333" "$(cat "$DELETED_PG_FILE" 2>/dev/null || echo '')"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

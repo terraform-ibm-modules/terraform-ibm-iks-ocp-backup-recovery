@@ -50,7 +50,7 @@ locals {
     var.brs_connector_metadata != null
     ? var.brs_connector_metadata
     : [
-      for conn in try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, []) : {
+      for conn in coalesce(try(data.ibm_backup_recovery_connectors_metadata.connectors_metadata[0].k8s_connector_info_list, null), []) : {
         k8s_platform_type  = conn.k8s_platform_type
         helm_chart_oci_ref = conn.helm_chart_oci_ref
         helm_install_cmd   = conn.helm_install_cmd
@@ -145,7 +145,7 @@ locals {
   # e.g. dsc_replicas=7, zones=3 → pools [3, 2, 2] = 7 total (exact)
   classic_non_dsc_pools = local.stage_cluster_infra_prep && local.is_classic ? [
     for p in try(data.ibm_container_cluster.classic_cluster[0].worker_pools, []) : p
-    if !startswith(p.name, "dsc-pool-")
+    if !startswith(p.name, "brs-dsc-zone-")
   ] : []
   classic_default_pools = [for p in local.classic_non_dsc_pools : p if p.name == "default"]
   classic_base_pool     = length(local.classic_default_pools) > 0 ? local.classic_default_pools[0] : (length(local.classic_non_dsc_pools) > 0 ? local.classic_non_dsc_pools[0] : try(data.ibm_container_cluster.classic_cluster[0].worker_pools[0], null))
@@ -850,6 +850,8 @@ resource "ibm_backup_recovery_kubernetes_component_upgrade_action" "component_up
   region          = local.brs_instance_region
   endpoint_type   = var.brs_endpoint_type
   service_name    = var.brs_service_type
+
+  depends_on = [terraform_data.wait_for_source_discovery]
 }
 
 # Poll until BRS confirms the source registration is gone, before the data source
