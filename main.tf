@@ -1193,7 +1193,8 @@ locals {
         coalesce(pg.label_names, []),
         [
           for o in coalesce(pg.objects, []) : ["kubernetes.io/metadata.name:${o.name}"]
-          if o.id == null &&
+          if length(coalesce(pg.label_ids, [])) == 0 &&
+          o.id == null &&
           o.name != null && o.name != "" &&
           !coalesce(o.backup_only_pvc, false) &&
           !coalesce(o.fail_backup_on_hook_failure, false) &&
@@ -1209,6 +1210,7 @@ locals {
       objects = [
         for o in coalesce(pg.objects, []) : o
         if !(
+          length(coalesce(pg.label_ids, [])) == 0 &&
           o.id == null &&
           o.name != null && o.name != "" &&
           !coalesce(o.backup_only_pvc, false) &&
@@ -1607,13 +1609,21 @@ resource "terraform_data" "delete_auto_protect_pg" {
   count      = local.stage_protection_groups && var.enable_auto_protect && var.auto_protect_policy_name != null ? 1 : 0
 
   input = {
-    region              = local.brs_instance_region
-    tenant              = var.brs_tenant_id
-    protection_group_id = try(ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].auto_protect_config[0].protection_group_id, "")
-    brs_endpoint        = local.backup_recovery_instance_url
-    source_id           = try(tostring(ibm_backup_recovery_source_registration.source_registration[0].source_id), "")
-    policy_id           = try(var.resolved_policy_ids[var.auto_protect_policy_name], "")
-    api_key             = sensitive(var.ibmcloud_api_key)
+    region = local.brs_instance_region
+    tenant = var.brs_tenant_id
+    protection_group_id = coalesce(
+      try(ibm_backup_recovery_source_registration.source_registration[0].auto_protection_group_id, null),
+      try(ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].auto_protect_config[0].protection_group_id, null),
+      ""
+    )
+    brs_endpoint = local.backup_recovery_instance_url
+    source_id = coalesce(
+      try(tostring(ibm_backup_recovery_source_registration.source_registration[0].source_id), null),
+      try(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1], null),
+      ""
+    )
+    policy_id = coalesce(try(var.resolved_policy_ids[var.auto_protect_policy_name], null), "")
+    api_key   = sensitive(var.ibmcloud_api_key)
   }
 
   triggers_replace = {
@@ -1622,7 +1632,7 @@ resource "terraform_data" "delete_auto_protect_pg" {
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${self.input.region}' '${self.input.tenant}' '${self.input.protection_group_id}' '${self.input.brs_endpoint}' '${try(self.input.source_id, "")}' '${try(self.input.policy_id, "")}'"
+    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${coalesce(try(self.input.region, null), "")}' '${coalesce(try(self.input.tenant, null), "")}' '${coalesce(try(self.input.protection_group_id, null), "")}' '${coalesce(try(self.input.brs_endpoint, null), "")}' '${coalesce(try(self.input.source_id, null), "")}' '${coalesce(try(self.input.policy_id, null), "")}'"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.triggers_replace.api_key # pragma: allowlist secret

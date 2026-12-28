@@ -1489,3 +1489,25 @@ run "connectors_metadata_empty_list_falls_back_safely" {
     error_message = "Expected empty/null k8s_connector_info_list to fall back to empty list and static default chart version."
   }
 }
+
+# 32. Combining label_ids with plain objects[*].name must NOT auto-translate into conflicting label_names
+run "label_ids_with_plain_objects_skips_label_names_auto_translation" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "label-ids-plus-objects-pg"
+        policy_name = "Basic"
+        label_ids   = [[12345]]
+        objects     = [{ name = "my-app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(local.pg_effective_params["label-ids-plus-objects-pg"].label_names) == 0
+    error_message = "Expected label_names auto-translation to be skipped when label_ids is set (avoids provider ConflictsWith error)."
+  }
+}

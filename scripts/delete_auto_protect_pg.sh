@@ -69,16 +69,8 @@ VERBOSE="${VERBOSE:-1}"
 # ---------------------------------------------------------------------------
 # Login + set BRS service URL (isolated IBMCLOUD_HOME avoids parallel CLI races)
 # ---------------------------------------------------------------------------
-ISOLATED_IBMCLOUD_HOME=""
 ibmcloud_login() {
-  local orig_home="${IBMCLOUD_HOME:-${HOME}}"
-  ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
-  trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
-  if [ -d "${orig_home}/.bluemix/plugins" ]; then
-    mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix"
-    ln -s "${orig_home}/.bluemix/plugins" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
-  fi
-  export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+  init_isolated_ibmcloud_home
 
   local api_endpoint
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
@@ -102,28 +94,40 @@ ibmcloud_login() {
 # Returns 0 on success, 1 (without exiting) when the PG is already gone.
 # ---------------------------------------------------------------------------
 pg_pause() {
-  local pg_json
+  local pg_json err_file err_out rc=0
+  err_file="$(mktemp)"
   pg_json=$(ibmcloud backup-recovery protection-group get \
     --id "${API_PG_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || {
-    echo "Could not fetch protection group details; skipping pause." >&2
-    vlog "protection-group get (error)" "${pg_json}"
-    return 1
-  }
+    --output json -q 2>"${err_file}") || rc=$?
+  err_out="$(cat "${err_file}" 2>/dev/null || true)"
+  rm -f "${err_file}"
+
+  if [[ $rc -ne 0 ]]; then
+    vlog "protection-group get (error)" "${pg_json}${err_out}"
+    if echo "${pg_json} ${err_out}" | grep -qi "not found\|404\|does not exist"; then
+      echo "Protection group ${API_PG_ID} already gone. Skipping pause." >&2
+      return 1
+    fi
+    echo "WARNING: Transient error fetching protection group details (exit ${rc}); skipping pause and continuing to drain/delete." >&2
+    return 0
+  fi
   vlog "protection-group get" "${pg_json}"
 
-  # 404 / "not found" responses come back as non-zero exit from the CLI.
-  # Guard against an empty or error JSON body just in case.
-  if echo "${pg_json}" | jq -e '.statusCode == 404 or .error != null' > /dev/null 2>&1; then
+  # Guard against a 404/error JSON payload returned with exit code 0.
+  if echo "${pg_json}" | jq -e '.statusCode == 404' > /dev/null 2>&1; then
     echo "Protection group ${API_PG_ID} already gone. Skipping pause." >&2
     return 1
   fi
+  if ! echo "${pg_json}" | jq -e 'type == "object"' > /dev/null 2>&1; then
+    echo "WARNING: Non-JSON response from protection-group get; skipping pause and continuing." >&2
+    return 0
+  fi
 
   local pg_name pg_policy_id pg_env
-  pg_name=$(echo      "${pg_json}" | jq -r '.name        // empty')
-  pg_policy_id=$(echo "${pg_json}" | jq -r '.policyId    // empty')
-  pg_env=$(echo       "${pg_json}" | jq -r '.environment // empty')
+  pg_name=$(echo      "${pg_json}" | jq -r '.name        // empty' 2>/dev/null || true)
+  pg_policy_id=$(echo "${pg_json}" | jq -r '.policyId    // empty' 2>/dev/null || true)
+  pg_env=$(echo       "${pg_json}" | jq -r '.environment // empty' 2>/dev/null || true)
 
   if [[ -z "${pg_name}" || -z "${pg_policy_id}" || -z "${pg_env}" ]]; then
     echo "Could not extract required PG fields (name/policyId/environment); skipping pause." >&2
@@ -175,13 +179,10 @@ pg_active_backup_runs() {
     --local-backup-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (backup)" "${out}"
   echo "${out}"
 }
@@ -194,13 +195,10 @@ pg_active_archival_runs() {
     --archival-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (archival)" "${out}"
   echo "${out}"
 }

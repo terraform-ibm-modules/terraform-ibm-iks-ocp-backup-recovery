@@ -273,7 +273,7 @@ module "brs_instance" {
   ibmcloud_api_key          = var.ibmcloud_api_key
   instance_name             = "${var.prefix}-brs"
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
-  create_new_instance       = var.existing_brs_instance_crn == null
+  create_new_instance       = var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == ""
   connection_name           = "${var.prefix}-brs-connection"
   service_type              = var.service_type
   create_new_connection     = true

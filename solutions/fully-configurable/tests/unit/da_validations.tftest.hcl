@@ -1031,8 +1031,8 @@ run "full_backup_recovery_explicit_namespace_pg_snapshot_lookup" {
   }
 
   assert {
-    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 1
-    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to be planned for full_backup_recovery."
+    condition     = length(data.ibm_backup_recovery_object_snapshots.latest) == 1 && data.ibm_backup_recovery_object_snapshots.latest[0].endpoint_type == var.brs_endpoint_type && data.ibm_backup_recovery_object_snapshots.latest[0].service_name == var.brs_service_type
+    error_message = "Expected data.ibm_backup_recovery_object_snapshots.latest to propagate brs_endpoint_type and brs_service_type."
   }
 }
 
@@ -1062,8 +1062,8 @@ run "full_backup_recovery_auto_protect_uses_backup_run_result" {
   }
 
   assert {
-    condition     = terraform_data.wait_for_backup[0].triggers_replace.protection_group_id == ""
-    error_message = "Expected Auto-Protect wait_for_backup triggers_replace.protection_group_id to remain empty so async auto_protect_pg_id refresh does not trigger duplicate recovery on Apply #2."
+    condition     = length(keys(terraform_data.wait_for_backup[0].triggers_replace)) == 1 && contains(keys(terraform_data.wait_for_backup[0].triggers_replace), "protection_group_id")
+    error_message = "Expected wait_for_backup.triggers_replace to keep the single protection_group_id key so upgrading explicit-PG workspaces do not replace wait_for_backup."
   }
 }
 

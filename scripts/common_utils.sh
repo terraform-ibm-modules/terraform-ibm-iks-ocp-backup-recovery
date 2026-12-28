@@ -170,3 +170,37 @@ get_ibmcloud_api_endpoint() {
     echo "cloud.ibm.com"
   fi
 }
+
+# Create an isolated IBMCLOUD_HOME directory with per-plugin private config.json
+# copies and symlinked plugin binaries so parallel CLI invocations never race on
+# ~/.bluemix/config.json or ~/.bluemix/plugins/<plugin>/config.json.
+# Sets ISOLATED_IBMCLOUD_HOME and exports IBMCLOUD_HOME; caller should register
+# an EXIT trap or let this helper install one.
+ISOLATED_IBMCLOUD_HOME=""
+init_isolated_ibmcloud_home() {
+  local orig_home="${IBMCLOUD_HOME:-${HOME}}"
+  ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
+  trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
+  if [ -d "${orig_home}/.bluemix/plugins" ]; then
+    mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
+    if [ -f "${orig_home}/.bluemix/plugins/config.json" ]; then
+      cp "${orig_home}/.bluemix/plugins/config.json" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/config.json"
+    fi
+    local pdir pname item iname
+    for pdir in "${orig_home}/.bluemix/plugins"/*/; do
+      [ -d "$pdir" ] || continue
+      pname="$(basename "$pdir")"
+      mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/${pname}"
+      for item in "${pdir}"*; do
+        [ -e "$item" ] || continue
+        iname="$(basename "$item")"
+        if [ "$iname" = "config.json" ]; then
+          cp "$item" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/${pname}/${iname}"
+        else
+          ln -s "$item" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/${pname}/${iname}"
+        fi
+      done
+    done
+  fi
+  export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+}

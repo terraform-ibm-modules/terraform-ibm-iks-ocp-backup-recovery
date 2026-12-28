@@ -64,16 +64,8 @@ API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 # ---------------------------------------------------------------------------
 # Login (isolated IBMCLOUD_HOME avoids parallel CLI config races)
 # ---------------------------------------------------------------------------
-ISOLATED_IBMCLOUD_HOME=""
 ibmcloud_login() {
-  local orig_home="${IBMCLOUD_HOME:-${HOME}}"
-  ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
-  trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
-  if [ -d "${orig_home}/.bluemix/plugins" ]; then
-    mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix"
-    ln -s "${orig_home}/.bluemix/plugins" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
-  fi
-  export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+  init_isolated_ibmcloud_home
 
   local api_endpoint
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
@@ -105,17 +97,22 @@ pg_pause() {
   pg_json=$(ibmcloud backup-recovery protection-group get \
     --id "${API_PG_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || {
+    --output json -q 2>/dev/null) || {
     echo "Could not fetch protection group details; skipping pause." >&2
     vlog "protection-group get (error)" "${pg_json}"
     return 0
   }
   vlog "protection-group get" "${pg_json}"
 
+  if ! echo "$pg_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    echo "Non-JSON response from protection-group get; skipping pause." >&2
+    return 0
+  fi
+
   local pg_name pg_policy_id pg_env
-  pg_name=$(echo       "$pg_json" | jq -r '.name        // empty')
-  pg_policy_id=$(echo  "$pg_json" | jq -r '.policyId    // empty')
-  pg_env=$(echo        "$pg_json" | jq -r '.environment // empty')
+  pg_name=$(echo       "$pg_json" | jq -r '.name        // empty' 2>/dev/null || true)
+  pg_policy_id=$(echo  "$pg_json" | jq -r '.policyId    // empty' 2>/dev/null || true)
+  pg_env=$(echo        "$pg_json" | jq -r '.environment // empty' 2>/dev/null || true)
 
   if [[ -z "$pg_name" || -z "$pg_policy_id" || -z "$pg_env" ]]; then
     echo "Could not extract required PG fields (name/policyId/environment); skipping pause." >&2
@@ -184,13 +181,10 @@ pg_active_backup_runs() {
     --local-backup-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (backup)" "${out}"
   echo "${out}"
 }
@@ -205,13 +199,10 @@ pg_active_archival_runs() {
     --archival-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (archival)" "${out}"
   echo "${out}"
 }

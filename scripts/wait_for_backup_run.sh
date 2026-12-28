@@ -50,8 +50,13 @@ call_api() {
   local path=$2
   shift 2
 
+  local -a retry_args=()
+  if [[ "$method" != "POST" ]]; then
+    retry_args=(--retry 3 --retry-delay 2 --retry-connrefused)
+  fi
+
   local response
-  response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+  response=$(curl --connect-timeout 10 --max-time 60 ${retry_args[@]+"${retry_args[@]}"} \
     -s -w "\n%{http_code}" -X "$method" "${URL}${path}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \
@@ -273,6 +278,9 @@ main() {
   echo "Deadline: $deadline_str" | tee -a "$debug_file" >&2
   echo "Entering polling loop..." | tee -a "$debug_file" >&2
 
+  local poll_count=0
+  local retried_failed_run_id=""
+
   while [ "$(date +%s)" -lt "$deadline" ]; do
     local now
     now=$(date +%s)
@@ -321,7 +329,8 @@ main() {
       fi
     fi
 
-    echo "=== Polling at $(date) ===" | tee -a "$debug_file" >&2
+    poll_count=$((poll_count + 1))
+    echo "=== Polling at $(date) (poll #${poll_count}) ===" | tee -a "$debug_file" >&2
     echo "Calling API: GET /v2/data-protect/protection-groups/${api_pg_id}/runs?includeObjectDetails=true" | tee -a "$debug_file" >&2
 
     local run_response
@@ -345,6 +354,25 @@ main() {
         run_status=$(get_run_status "$run_response")
         local run_id
         run_id=$(latest_run_id "$run_response")
+
+        # BRS auto-protect fires an initial run at t=0s upon source registration,
+        # which can fail before source discovery / datamover tolerations finish.
+        # When RETRY_PREEXISTING_FAILED_RUN=true and Poll #1 sees an already-failed
+        # run, trigger ONE fresh on-demand run now that cluster prep is complete.
+        if [[ "${RETRY_PREEXISTING_FAILED_RUN:-false}" == "true" && "$poll_count" -eq 1 && -z "$retried_failed_run_id" && -n "$run_id" ]]; then
+          echo "WARNING: Pre-existing backup run ${run_id} failed before polling started (status: ${run_status}); triggering one fresh kRegular run now that discovery/datamover setup is complete..." | tee -a "$debug_file" >&2
+          retried_failed_run_id="${run_id}"
+          call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}' >/dev/null
+          sleep "$POLL_INTERVAL_SECONDS"
+          continue
+        fi
+
+        if [[ -n "$retried_failed_run_id" && "$run_id" == "$retried_failed_run_id" ]]; then
+          echo "Waiting for newly triggered retry run to replace pre-existing failed run ${retried_failed_run_id}..." | tee -a "$debug_file" >&2
+          sleep "$POLL_INTERVAL_SECONDS"
+          continue
+        fi
+
         echo "✗ Backup run failed with status: ${run_status}" | tee -a "$debug_file" >&2
         echo "Run ID: ${run_id}" | tee -a "$debug_file" >&2
         echo "ERROR: Backup job failed for protection group ${PROTECTION_GROUP_ID}." >&2

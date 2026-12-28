@@ -226,11 +226,12 @@ module "protect_cluster" {
   registration_images                  = var.registration_images
   upgrade_mode                         = var.upgrade_mode
   approve_kubernetes_component_upgrade = var.approve_kubernetes_component_upgrade
-  enable_auto_protect                  = var.enable_auto_protect
+  enable_auto_protect                  = var.deployment_mode != "connected_component" && var.enable_auto_protect
 
-  # Backup Policy & Groups
-  auto_protect_policy_name = var.auto_protect_policy_name
-  protection_groups        = var.protection_groups
+  # Backup Policy & Groups (disabled in connected_component mode, where these
+  # inputs are hidden in IBM Cloud Catalog).
+  auto_protect_policy_name = var.deployment_mode != "connected_component" ? var.auto_protect_policy_name : null
+  protection_groups        = var.deployment_mode != "connected_component" ? var.protection_groups : null
 
   # Recovery Settings
   recovery_mode                    = var.recovery_type
@@ -677,13 +678,13 @@ resource "time_sleep" "wait_for_target_registration" {
 resource "terraform_data" "wait_for_backup" {
   count = local.is_full_recovery ? 1 : 0
 
-  # In explicit-PG mode, key replacement on the PG ID (known on apply #1).
-  # In auto-protect mode (recovery_pg_name == null), key on source_registration_id
-  # instead of recovery_pg_id so that an async auto_protect_pg_id populating on
-  # apply #2 refresh does not flip "" -> "<pg_id>" and trigger a duplicate recovery.
+  # Keep the single existing map key (`protection_group_id`) so existing
+  # explicit-PG workspaces upgrading from main see zero replacement diff.
+  # In auto-protect mode (recovery_pg_name == null), pin to source_registration_id
+  # so an async auto_protect_pg_id populating on Apply #2 refresh does not flip
+  # "" -> "<pg_id>" and launch a duplicate recovery.
   triggers_replace = {
-    protection_group_id = local.recovery_pg_name != null ? local.recovery_pg_id : ""
-    source_registration = local.recovery_pg_name == null ? module.protect_cluster.source_registration_id : ""
+    protection_group_id = local.recovery_pg_name != null ? local.recovery_pg_id : module.protect_cluster.source_registration_id
   }
 
   depends_on = [
@@ -712,9 +713,10 @@ resource "terraform_data" "wait_for_backup" {
     command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' \"$BRS_PG_ID\" '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /tmp/backup_run_out_${self.id}.json"
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
-      BRS_PG_ID        = self.input.protection_group_id
-      BRS_SOURCE_ID    = self.input.source_id
+      IBMCLOUD_API_KEY             = self.input.api_key # pragma: allowlist secret
+      BRS_PG_ID                    = self.input.protection_group_id
+      BRS_SOURCE_ID                = self.input.source_id
+      RETRY_PREEXISTING_FAILED_RUN = "true"
     }
   }
 }
@@ -817,10 +819,13 @@ locals {
 data "ibm_backup_recovery_object_snapshots" "latest" {
   count = local.is_full_recovery && local.has_explicit_snapshot_object ? 1 : 0
 
-  object_id       = local.snapshot_object_id
-  x_ibm_tenant_id = module.protect_cluster.brs_tenant_id
-  instance_id     = module.protect_cluster.brs_instance_guid
-  region          = local.region
+  object_id            = local.snapshot_object_id
+  x_ibm_tenant_id      = module.protect_cluster.brs_tenant_id
+  instance_id          = module.protect_cluster.brs_instance_guid
+  region               = local.region
+  endpoint_type        = var.brs_endpoint_type
+  service_name         = var.brs_service_type
+  protection_group_ids = local.recovery_pg_id != "" ? [element(split("::", local.recovery_pg_id), -1)] : null
 
   depends_on = [time_sleep.wait_for_snapshot_visibility]
 }

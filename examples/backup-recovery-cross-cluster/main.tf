@@ -490,7 +490,7 @@ module "brs_instance" {
   ibmcloud_api_key          = var.ibmcloud_api_key
   instance_name             = "${var.prefix}-brs-instance"
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
-  create_new_instance       = var.existing_brs_instance_crn == null
+  create_new_instance       = var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == ""
   connection_name           = var.source_connection_name != null ? var.source_connection_name : "${var.prefix}-source-connection"
   service_type              = var.service_type
   create_new_connection     = var.brs_create_new_connection
@@ -577,7 +577,7 @@ module "source_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? [] : module.brs_instance.brs_connector_metadata
 
   # ---- Protection group ----
   protection_groups = [{
@@ -646,7 +646,7 @@ module "target_backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = var.existing_brs_instance_crn == null ? null : module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? [] : module.brs_instance.brs_connector_metadata
 
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []

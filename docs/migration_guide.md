@@ -63,12 +63,6 @@ Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes t
 | `add_dsc_rules_to_cluster_sg` | Removed. Manage security group rules outside this module. |
 | `policies`, `resource_tags`, `access_tags` | Create policies and tags outside this module, and pass the resolved policy IDs through `resolved_policy_ids`. |
 
-### Changed
-
-| Output | Change |
-|---|---|
-| `protection_sources` (root module) | Marked `sensitive = true`. |
-
 ### Added
 
 | New variable | Purpose |

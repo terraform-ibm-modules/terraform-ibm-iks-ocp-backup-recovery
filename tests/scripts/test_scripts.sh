@@ -881,6 +881,107 @@ wait_out=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" 
 unset IBMCLOUD_API_KEY
 assert_eq "wait_for_backup_run AutoProtect prefers workload namespace exits 0" "0" "$rc"
 assert_eq "wait_for_backup_run AutoProtect prefers workload namespace snapshot_id" "snap-app-002" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+
+# 8k. RETRY_PREEXISTING_FAILED_RUN=true retries ONE premature t=0s failed run and waits for new run
+PREFAIL_POLL_FILE="$MOCK_DIR/prefail_poll_count"
+PREFAIL_POST_FILE="$MOCK_DIR/prefail_post_count"
+echo "0" > "$PREFAIL_POLL_FILE"
+echo "0" > "$PREFAIL_POST_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+method="GET"
+prev=""
+for arg in "\$@"; do
+  if [[ "\$prev" == "-X" ]]; then
+    method="\$arg"
+  fi
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+  prev="\$arg"
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    if [[ "\$method" == "POST" ]]; then
+      p=\$(cat "$PREFAIL_POST_FILE")
+      echo \$((p + 1)) > "$PREFAIL_POST_FILE"
+      printf '{"id":"run-retry-ok"}\n200'
+    else
+      c=\$(cat "$PREFAIL_POLL_FILE")
+      c=\$((c + 1))
+      echo "\$c" > "$PREFAIL_POLL_FILE"
+      if [[ "\$c" -le 2 ]]; then
+        printf '{"runs":[{"id":"run-stale-fail","localBackupInfo":{"status":"Failed"}}]}\n200'
+      else
+        printf '{"runs":[{"id":"run-retry-ok","localBackupInfo":{"status":"Succeeded","snapshotInfo":{"status":"Succeeded","snapshotId":"snap-retry-001"}}},{"id":"run-stale-fail","localBackupInfo":{"status":"Failed"}}]}\n200'
+      fi
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+wait_out=$(PATH="$MOCK_DIR:$PATH" RETRY_PREEXISTING_FAILED_RUN="true" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN recovers and exits 0" "0" "$rc"
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN triggered exactly 1 retry POST" "1" "$(cat "$PREFAIL_POST_FILE")"
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN returns retried snapshot_id" "snap-retry-001" "$(echo "$wait_out" | jq -r '.snapshot_id')"
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN returns retried run_id" "run-retry-ok" "$(echo "$wait_out" | jq -r '.run_id')"
+
+# 8l. RETRY_PREEXISTING_FAILED_RUN=true still exits 1 when the newly triggered retry run ALSO fails
+PREFAIL2_POLL_FILE="$MOCK_DIR/prefail2_poll_count"
+echo "0" > "$PREFAIL2_POLL_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+url=""
+method="GET"
+prev=""
+for arg in "\$@"; do
+  if [[ "\$prev" == "-X" ]]; then
+    method="\$arg"
+  fi
+  if [[ "\$arg" == http* ]]; then
+    url="\$arg"
+  fi
+  prev="\$arg"
+done
+case "\$url" in
+  *"iam.cloud.ibm.com/identity/token"*)
+    printf '{"access_token":"mock-iam-token"}\n200' ;;
+  *"/protection-groups/777:888:999/runs"*)
+    if [[ "\$method" == "POST" ]]; then
+      printf '{"id":"run-retry-fail"}\n200'
+    else
+      c=\$(cat "$PREFAIL2_POLL_FILE")
+      c=\$((c + 1))
+      echo "\$c" > "$PREFAIL2_POLL_FILE"
+      if [[ "\$c" -eq 1 ]]; then
+        printf '{"runs":[{"id":"run-stale-fail","localBackupInfo":{"status":"Failed"}}]}\n200'
+      else
+        printf '{"runs":[{"id":"run-retry-fail","localBackupInfo":{"status":"Failed"}}]}\n200'
+      fi
+    fi ;;
+  *)
+    printf '{}\n404' ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" RETRY_PREEXISTING_FAILED_RUN="true" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.au-syd.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-guid" \
+  "tenant1/::777:888:999" "1" "1" "/tmp" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run RETRY_PREEXISTING_FAILED_RUN fails fast when retry run also fails" "1" "$rc"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
@@ -1093,10 +1194,12 @@ case "\$cmd" in
     echo "Notice: A newer version of ibmcloud CLI is available." >&2
     printf '{"protectionGroups":[{"id":"tenant1/::111:222:333","name":"AutoProtectK8s-010126-1200","isDeleted":false,"policyId":"pol-1","kubernetesParams":{"objects":[{"id":4242}]}}]}\n' ;;
   "backup-recovery protection-group get "*)
+    echo "Notice: A newer version of ibmcloud CLI is available." >&2
     printf '{"id":"111:222:333","name":"AutoProtectK8s-010126-1200","policyId":"pol-1","environment":"kKubernetes","kubernetesParams":{"objects":[{"id":4242}]}}\n' ;;
   "backup-recovery protection-group update "*)
     exit 0 ;;
   "backup-recovery protection-group-run list "*)
+    echo "Notice: A newer version of ibmcloud CLI is available." >&2
     printf '{"runs":[]}\n' ;;
   "backup-recovery protection-group delete "*)
     while [[ \$# -gt 0 ]]; do
@@ -1120,6 +1223,41 @@ PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/delete_auto_protect_pg.sh" \
 unset IBMCLOUD_API_KEY
 assert_eq "delete_auto_protect_pg objects[].id fallback + stderr noise exits 0" "0" "$rc"
 assert_eq "delete_auto_protect_pg discovered and deleted expected PG ID" "111:222:333" "$(cat "$DELETED_PG_FILE" 2>/dev/null || echo '')"
+
+# 10b. Transient 503 error on protection-group get does NOT skip pg_delete
+rm -f "$DELETED_PG_FILE"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+cmd="\$*"
+case "\$cmd" in
+  "login "*) exit 0 ;;
+  "backup-recovery config set "*) exit 0 ;;
+  "backup-recovery protection-group get "*)
+    echo "FAILED: 503 Service Unavailable" >&2
+    exit 1 ;;
+  "backup-recovery protection-group-run list "*)
+    printf '{"runs":[]}\n' ;;
+  "backup-recovery protection-group delete "*)
+    while [[ \$# -gt 0 ]]; do
+      if [[ "\$1" == "--id" ]]; then
+        echo "\$2" > "$DELETED_PG_FILE"
+        break
+      fi
+      shift
+    done
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/delete_auto_protect_pg.sh" \
+  "au-syd" "tenant1/" "tenant1/::111:222:333" "inst.au-syd.backup-recovery.cloud.ibm.com" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "delete_auto_protect_pg transient pg_pause error exits 0" "0" "$rc"
+assert_eq "delete_auto_protect_pg still deletes PG after transient pg_pause error" "111:222:333" "$(cat "$DELETED_PG_FILE" 2>/dev/null || echo '')"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
