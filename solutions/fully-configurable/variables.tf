@@ -87,9 +87,9 @@ variable "add_cluster_tags" {
 }
 
 variable "source_cluster_config_endpoint_type" {
-  description = "The type of endpoint to use for the cluster config access: `default`, `private`, `vpe`, or `link`. The `default` value uses the default endpoint of the cluster."
+  description = "The type of endpoint to use for the cluster config access: `default`, `private`, `vpe`, or `link`. The `default` value uses whichever endpoint is available on the cluster (public if enabled, otherwise private). Override to `private`, `vpe`, or `link` when running from within the same or peered VPC / private Schematics agent."
   type        = string
-  default     = "private"
+  default     = "default"
   nullable    = false # use default if null is passed in
   validation {
     error_message = "Invalid endpoint type. Valid values are `default`, `private`, `vpe`, or `link`."
@@ -1122,9 +1122,9 @@ variable "target_cluster_resource_group_id" {
 }
 
 variable "target_cluster_config_endpoint_type" {
-  description = "Endpoint type for target cluster config access in cross-cluster recovery. Valid values: 'default', 'private', 'vpe', 'link'."
+  description = "Endpoint type for target cluster config access in cross-cluster recovery. Valid values: 'default', 'private', 'vpe', 'link'. The 'default' value uses whichever endpoint is available on the target cluster (public if enabled, otherwise private). Override to 'private', 'vpe', or 'link' when running from within the same or peered VPC / private Schematics agent."
   type        = string
-  default     = "private"
+  default     = "default"
   nullable    = false
 
   validation {

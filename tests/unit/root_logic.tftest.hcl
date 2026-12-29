@@ -1537,3 +1537,32 @@ run "delete_auto_protect_pg_handles_null_inputs_safely" {
     error_message = "Expected delete_auto_protect_pg to evaluate null protection_group_id/source_id/policy_id to empty strings without coalesce() errors."
   }
 }
+
+# 34. cluster_config_endpoint_type = "default" falls back to private endpoint on private-only clusters
+run "default_endpoint_type_falls_back_to_private_on_private_only_cluster" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_vpc_cluster.vpc_cluster
+    values = {
+      id                           = "mock-vpc-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+      public_service_endpoint_url  = ""
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        { name = "default" },
+      ]
+    }
+  }
+
+  variables {
+    cluster_config_endpoint_type = "default"
+    use_private_cluster_endpoint = false
+  }
+
+  assert {
+    condition     = local.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected default cluster_config_endpoint_type to fall back to private_service_endpoint_url when public_service_endpoint_url is empty."
+  }
+}

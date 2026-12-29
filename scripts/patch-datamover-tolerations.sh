@@ -29,11 +29,11 @@ fi
 
 run_kubectl() {
   if [ -n "${KUBECONFIG:-}" ] && [ -f "${KUBECONFIG}" ]; then
-    kubectl "$@"
+    kubectl --request-timeout=10s "$@"
   elif [ -n "${CLUSTER_ENDPOINT:-}" ] && [ -n "${CLUSTER_TOKEN:-}" ]; then
-    kubectl --server="${CLUSTER_ENDPOINT}" --token="${CLUSTER_TOKEN}" --insecure-skip-tls-verify=true "$@"
+    kubectl --request-timeout=10s --server="${CLUSTER_ENDPOINT}" --token="${CLUSTER_TOKEN}" --insecure-skip-tls-verify=true "$@"
   else
-    kubectl "$@"
+    kubectl --request-timeout=10s "$@"
   fi
 }
 

@@ -1102,3 +1102,49 @@ run "connected_component_with_null_policies_does_not_crash" {
     error_message = "Expected connected_component mode with policies = null to pass auto_protect_policy_name validation without crashing."
   }
 }
+
+run "default_endpoint_type_selects_public_when_available" {
+  command = plan
+
+  assert {
+    condition = (
+      var.source_cluster_config_endpoint_type == "default" &&
+      var.target_cluster_config_endpoint_type == "default" &&
+      local.source_cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected DA source/target endpoint types to default to 'default' and resolve public endpoint when available."
+  }
+}
+
+run "default_endpoint_type_falls_back_to_private_on_private_only_cluster" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_vpc_cluster.vpc_cluster
+    values = {
+      id                           = "mock-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-cluster-id::"
+      public_service_endpoint_url  = ""
+      private_service_endpoint_url = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint     = true
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-south-1"
+              subnets = [
+                { id = "0717-mock-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  assert {
+    condition     = local.source_cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected DA default endpoint type to fall back to private_service_endpoint_url on private-only clusters."
+  }
+}

@@ -307,8 +307,10 @@ fi
 
 # 6b. Custom tolerations -> patches cohesity-dm DaemonSet with strategic JSON
 PATCH_OUT=$(mktemp)
+KUBECTL_ARGS_OUT=$(mktemp)
 cat > "$MOCK_DIR/kubectl" << EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$KUBECTL_ARGS_OUT"
 case "\$*" in
   *"get ds"*) echo "brs-backup-agent-test123" ;;
   *"patch ds cohesity-dm"*)
@@ -333,6 +335,12 @@ assert_eq "patch-datamover-tolerations payload key" "workload" \
   "$(jq -r '.spec.template.spec.tolerations[0].key' "$PATCH_OUT")"
 assert_eq "patch-datamover-tolerations payload effect" "NoSchedule" \
   "$(jq -r '.spec.template.spec.tolerations[0].effect' "$PATCH_OUT")"
+if grep -q -- "--request-timeout=10s" "$KUBECTL_ARGS_OUT"; then
+  pass "patch-datamover-tolerations passes --request-timeout=10s to kubectl"
+else
+  fail "patch-datamover-tolerations did not pass --request-timeout=10s to kubectl"
+fi
+rm -f "$KUBECTL_ARGS_OUT"
 
 # 6c. kubectl patch failure falls back to direct Kubernetes REST API PATCH
 cat > "$MOCK_DIR/kubectl" << 'EOF'

@@ -11,6 +11,26 @@ locals {
   # null, a new BRS instance is created if existing_brs_instance_crn is null/empty.
   has_existing_brs_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != ""
   is_new_brs_instance  = coalesce(var.create_new_brs_instance, !local.has_existing_brs_crn)
+
+  # --- Cluster API endpoint resolution ---
+  # "default" uses whichever endpoint is available (public if enabled, falling back
+  # to private for private-only clusters). Explicit "private"/"vpe"/"link" prefers
+  # the private service endpoint URL.
+  source_cluster_private_endpoint_url = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null)
+  source_cluster_public_endpoint_url  = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null)
+  source_cluster_endpoint = var.source_cluster_config_endpoint_type != "default" ? (
+    try(coalesce(local.source_cluster_private_endpoint_url, local.source_cluster_public_endpoint_url), null)
+    ) : (
+    try(coalesce(local.source_cluster_public_endpoint_url, local.source_cluster_private_endpoint_url), null)
+  )
+
+  target_cluster_private_endpoint_url = try(data.ibm_container_vpc_cluster.target_cluster[0].private_service_endpoint_url, null)
+  target_cluster_public_endpoint_url  = try(data.ibm_container_vpc_cluster.target_cluster[0].public_service_endpoint_url, null)
+  target_cluster_endpoint = var.target_cluster_config_endpoint_type != "default" ? (
+    try(coalesce(local.target_cluster_private_endpoint_url, local.target_cluster_public_endpoint_url), null)
+    ) : (
+    try(coalesce(local.target_cluster_public_endpoint_url, local.target_cluster_private_endpoint_url), null)
+  )
 }
 # Retrieve information about an existing VPC cluster
 # Uses ibm.source_cluster provider — source account in cross-account deployments.
@@ -189,7 +209,7 @@ module "protect_cluster" {
   execution_stage              = "brs_management"
   cluster_id                   = var.source_cluster_id
   cluster_crn                  = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].crn, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].crn, null)
-  cluster_endpoint             = local.is_classic ? (var.source_cluster_config_endpoint_type == "private" ? try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null)) : (var.source_cluster_config_endpoint_type == "private" ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null))
+  cluster_endpoint             = local.source_cluster_endpoint
   cluster_resource_group_id    = var.source_cluster_resource_group_id
   cluster_config_endpoint_type = var.source_cluster_config_endpoint_type
   add_cluster_tags             = var.add_cluster_tags
@@ -537,7 +557,7 @@ module "target_cluster_registration" {
   execution_stage              = "brs_management"
   cluster_id                   = var.target_cluster_id
   cluster_crn                  = try(data.ibm_container_vpc_cluster.target_cluster[0].crn, null)
-  cluster_endpoint             = var.target_cluster_config_endpoint_type == "private" ? try(data.ibm_container_vpc_cluster.target_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.target_cluster[0].public_service_endpoint_url, null)
+  cluster_endpoint             = local.target_cluster_endpoint
   cluster_resource_group_id    = var.target_cluster_resource_group_id
   cluster_config_endpoint_type = var.target_cluster_config_endpoint_type
   kube_type                    = var.target_kube_type != null ? var.target_kube_type : var.source_kube_type

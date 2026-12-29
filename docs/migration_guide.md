@@ -138,6 +138,7 @@ New in this release:
 - `approve_kubernetes_component_upgrade` (default `false`). One-shot approval action for pending Kubernetes component upgrades.
 - `protection_groups[*]` BaaS 7.3.13 updates: `label_ids` and `exclude_label_ids` changed from `list(number)` to `list(list(number))` (breaking); added `label_names`, `exclude_label_names`, `cluster_scoped_resource_inclusion_policy`, and `source_id`.
 - `auto_protect_policy_name` validation: when `enable_auto_protect = true` (outside `connected_component` mode), the value must match an entry in `policies`.
+- **Changed default:** `source_cluster_config_endpoint_type` and `target_cluster_config_endpoint_type` now default to `"default"` (previously `"private"`), automatically using whichever cluster endpoint is available (public if enabled, falling back to private on private-only clusters). Callers running from inside the same or peered VPC / private Schematics agent who want to force private endpoint access should explicitly set `"private"`, `"vpe"`, or `"link"`.
 
 ## Outputs
 
