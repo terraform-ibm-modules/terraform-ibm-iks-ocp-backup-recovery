@@ -34,6 +34,9 @@ const iksClassicExampleDir = "examples/kubernetes"
 const crossAccountVPEExampleDir = "examples/backup-recovery-with-vpe-cross-account"
 
 // Single centralized BusyBox test image constant used across E2E workload manifests.
+// Uses IBM/Cohesity's curated ICR mirror (not public Docker Hub); ":latest" is
+// intentionally retained because TestRunFullyConfigurableOCPNativeWorkloads also
+// asserts ImageStream tag "latest" against this reference.
 const busyboxTestImage = "icr.io/ext/cohesity/busybox:latest"
 
 // destroyTerraformUnlessKeepOnFail destroys local-Terraform test stacks unless
@@ -57,16 +60,36 @@ func runCommandCaptureStdout(cmd *exec.Cmd) ([]byte, string, error) {
 	return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
 }
 
+// kubectlCmd builds a kubectl command with --request-timeout=30s for short
+// unary API calls (get, exec, create, delete --wait=false, describe, logs,
+// patch, label, annotate) so an unresponsive cluster API cannot hang a wave
+// until the Go test timeout. Do not use for long-running watch/wait commands
+// (rollout status, wait, delete --wait=true); use kubectlRunWithTimeout instead.
+func kubectlCmd(kubeconfig string, args ...string) *exec.Cmd {
+	fullArgs := append([]string{"--request-timeout=30s", "--kubeconfig", kubeconfig}, args...)
+	return exec.Command("kubectl", fullArgs...) // #nosec G204
+}
+
+// kubectlRunWithTimeout executes a long-running kubectl watch/wait command
+// (rollout status, wait, delete --wait=true) under an outer context deadline
+// without passing --request-timeout=30s (which would prematurely abort watch
+// streams at 30s).
+func kubectlRunWithTimeout(timeout time.Duration, kubeconfig string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	fullArgs := append([]string{"--kubeconfig", kubeconfig}, args...)
+	return exec.CommandContext(ctx, "kubectl", fullArgs...).CombinedOutput() // #nosec G204
+}
+
 // seedPodShell runs an out-of-band shell command inside a running Deployment
 // pod after rollout (avoiding self-seeding startup commands that mask empty
 // restored PVCs).
 func seedPodShell(t *testing.T, kubeconfig, ns, deploy, container, shCmd string) {
 	t.Helper()
-	cmd := exec.Command(
-		"kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig,
-		"-n", ns, "exec", "deployment/"+deploy, "-c", container, "--",
+	cmd := kubectlCmd(
+		kubeconfig, "-n", ns, "exec", "deployment/"+deploy, "-c", container, "--",
 		"/bin/sh", "-c", shCmd,
-	) // #nosec G204
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, ns)
@@ -87,12 +110,12 @@ func kubectlExecReadRetry(t *testing.T, kubeconfig, ns, target, container, fileP
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		args := []string{"--request-timeout=30s", "--kubeconfig", kubeconfig, "-n", ns, "exec", target}
+		args := []string{"-n", ns, "exec", target}
 		if container != "" {
 			args = append(args, "-c", container)
 		}
 		args = append(args, "--", "cat", filePath)
-		out, err := exec.Command("kubectl", args...).CombinedOutput() // #nosec G204
+		out, err := kubectlCmd(kubeconfig, args...).CombinedOutput()
 		lastOut = strings.TrimSpace(string(out))
 		lastErr = err
 		if err == nil {
@@ -154,7 +177,62 @@ func extractBRSContextFromSchematic(opts *testschematic.TestSchematicOptions) (s
 	return brsGUID, crnParts[5], brsTenant, nil
 }
 
-// brsAPIGet performs an authenticated HTTP GET against the BRS v2 API.
+// brsAPIGetWithClient performs an authenticated HTTP GET against reqURL with
+// exponential backoff retries on transport errors, HTTP 429, and HTTP 5xx.
+func brsAPIGetWithClient(client *http.Client, reqURL, token, brsTenant string, maxAttempts int, baseDelay time.Duration) ([]byte, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-IBM-Tenant-Id", brsTenant)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("GET %s failed: %w", reqURL, err)
+			if attempt < maxAttempts {
+				time.Sleep(baseDelay << (attempt - 1))
+				continue
+			}
+			return nil, fmt.Errorf("GET %s failed after %d attempts: %w", reqURL, maxAttempts, err)
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("reading response from GET %s failed: %w", reqURL, readErr)
+			if attempt < maxAttempts {
+				time.Sleep(baseDelay << (attempt - 1))
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			return body, nil
+		}
+
+		retryable := resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode < 600)
+		if retryable && attempt < maxAttempts {
+			time.Sleep(baseDelay << (attempt - 1))
+			continue
+		}
+		if retryable {
+			return nil, fmt.Errorf("GET %s returned HTTP %d after %d attempts: %s", reqURL, resp.StatusCode, maxAttempts, string(body))
+		}
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", reqURL, resp.StatusCode, string(body))
+	}
+	return nil, lastErr
+}
+
+// brsAPIGet performs an authenticated HTTP GET against the BRS v2 API with
+// retries on transient transport, 429, and 5xx errors.
 func brsAPIGet(brsGUID, brsRegion, brsTenant, apiPath string) ([]byte, error) {
 	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
 	if apiKey == "" {
@@ -165,27 +243,114 @@ func brsAPIGet(brsGUID, brsRegion, brsTenant, apiPath string) ([]byte, error) {
 		return nil, fmt.Errorf("fetch IAM token: %w", err)
 	}
 	reqURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com%s", brsGUID, brsRegion, apiPath)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-IBM-Tenant-Id", brsTenant)
-	req.Header.Set("Accept", "application/json")
 	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s failed: %w", apiPath, err)
+	return brsAPIGetWithClient(client, reqURL, token, brsTenant, 4, 2*time.Second)
+}
+
+// validateAdvancedPoliciesResponse parses the JSON body returned by
+// GET /v2/data-protect/policies and asserts that advPolicyName has the
+// expected weekly schedule (Monday+Thursday), 2-day retention, 1-day
+// Administrative WORM DataLock, and Sunday 02:00-04:00 blackoutWindow,
+// and that the pre-existing "Basic" policy (create_new_policy = false)
+// is also present.
+func validateAdvancedPoliciesResponse(body []byte, advPolicyName, brsGUID string) error {
+	var policiesResp struct {
+		Policies []struct {
+			Name         string `json:"name"`
+			BackupPolicy *struct {
+				Regular *struct {
+					Incremental *struct {
+						Schedule *struct {
+							Unit         string `json:"unit"`
+							WeekSchedule *struct {
+								DayOfWeek []string `json:"dayOfWeek"`
+							} `json:"weekSchedule"`
+						} `json:"schedule"`
+					} `json:"incremental"`
+					Retention *struct {
+						Unit           string `json:"unit"`
+						Duration       int    `json:"duration"`
+						DataLockConfig *struct {
+							Mode     string `json:"mode"`
+							Unit     string `json:"unit"`
+							Duration int    `json:"duration"`
+						} `json:"dataLockConfig"`
+					} `json:"retention"`
+				} `json:"regular"`
+			} `json:"backupPolicy"`
+			BlackoutWindow []struct {
+				Day       string `json:"day"`
+				StartTime *struct {
+					Hour     int    `json:"hour"`
+					Minute   int    `json:"minute"`
+					TimeZone string `json:"timeZone"`
+				} `json:"startTime"`
+				EndTime *struct {
+					Hour     int    `json:"hour"`
+					Minute   int    `json:"minute"`
+					TimeZone string `json:"timeZone"`
+				} `json:"endTime"`
+			} `json:"blackoutWindow"`
+		} `json:"policies"`
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+	if err := json.Unmarshal(body, &policiesResp); err != nil {
+		return fmt.Errorf("parse BRS policies JSON: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", apiPath, resp.StatusCode, string(body))
+
+	foundAdv := false
+	foundBasic := false
+	for _, p := range policiesResp.Policies {
+		if p.Name == "Basic" {
+			foundBasic = true
+		}
+		if p.Name != advPolicyName {
+			continue
+		}
+		foundAdv = true
+		if p.BackupPolicy == nil || p.BackupPolicy.Regular == nil ||
+			p.BackupPolicy.Regular.Incremental == nil || p.BackupPolicy.Regular.Incremental.Schedule == nil {
+			return fmt.Errorf("policy %q missing backupPolicy.regular.incremental.schedule", advPolicyName)
+		}
+		sched := p.BackupPolicy.Regular.Incremental.Schedule
+		if sched.Unit != "Weeks" || sched.WeekSchedule == nil {
+			return fmt.Errorf("policy %q expected weekly schedule, got unit=%q weekSchedule=%v", advPolicyName, sched.Unit, sched.WeekSchedule)
+		}
+		days := map[string]bool{}
+		for _, d := range sched.WeekSchedule.DayOfWeek {
+			days[d] = true
+		}
+		if len(days) != 2 || !days["Monday"] || !days["Thursday"] {
+			return fmt.Errorf("policy %q expected Monday+Thursday weekSchedule, got %v", advPolicyName, sched.WeekSchedule.DayOfWeek)
+		}
+		ret := p.BackupPolicy.Regular.Retention
+		if ret == nil || ret.Unit != "Days" || ret.Duration != 2 {
+			return fmt.Errorf("policy %q expected 2-day retention, got %+v", advPolicyName, ret)
+		}
+		if ret.DataLockConfig == nil || ret.DataLockConfig.Mode != "Administrative" || ret.DataLockConfig.Unit != "Days" || ret.DataLockConfig.Duration != 1 {
+			return fmt.Errorf("policy %q expected 1-day Administrative dataLockConfig, got %+v", advPolicyName, ret.DataLockConfig)
+		}
+		matchedBlackout := false
+		for _, bw := range p.BlackoutWindow {
+			if bw.Day == "Sunday" && bw.StartTime != nil && bw.EndTime != nil &&
+				bw.StartTime.Hour == 2 && bw.StartTime.Minute == 0 &&
+				bw.EndTime.Hour == 4 && bw.EndTime.Minute == 0 &&
+				(bw.StartTime.TimeZone == "" || bw.StartTime.TimeZone == "UTC") &&
+				(bw.EndTime.TimeZone == "" || bw.EndTime.TimeZone == "UTC") {
+				matchedBlackout = true
+				break
+			}
+		}
+		if !matchedBlackout {
+			return fmt.Errorf("policy %q missing expected Sunday 02:00-04:00 (UTC) blackoutWindow, got %+v", advPolicyName, p.BlackoutWindow)
+		}
 	}
-	return body, nil
+	if !foundAdv {
+		return fmt.Errorf("advanced policy %q not found in BRS instance %s", advPolicyName, brsGUID)
+	}
+	if !foundBasic {
+		return fmt.Errorf("pre-existing policy \"Basic\" not found in BRS instance %s", brsGUID)
+	}
+	return nil
 }
 
 // numericBRSID strips any "<tenant>::" prefix from a composite BRS resource ID.
@@ -397,11 +562,11 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 		}
 		restoredNS := fmt.Sprintf("restored-%s", ns)
 
-		srcInfo, err := exec.Command("kubectl", "--kubeconfig", srcKC, "-n", ns, "exec", "statefulset/sample-app-with-data", "--", "cat", "/data/backup-info.txt").CombinedOutput() // #nosec G204
+		srcInfo, err := kubectlCmd(srcKC, "-n", ns, "exec", "statefulset/sample-app-with-data", "--", "cat", "/data/backup-info.txt").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed reading source /data/backup-info.txt in %s: %w (%s)", ns, err, string(srcInfo))
 		}
-		srcHash, err := exec.Command("kubectl", "--kubeconfig", srcKC, "-n", ns, "exec", "statefulset/sample-app-with-data", "--", "sha256sum", "/data/testfile.dat").CombinedOutput() // #nosec G204
+		srcHash, err := kubectlCmd(srcKC, "-n", ns, "exec", "statefulset/sample-app-with-data", "--", "sha256sum", "/data/testfile.dat").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed computing source sha256sum in %s: %w (%s)", ns, err, string(srcHash))
 		}
@@ -410,7 +575,7 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 		targetReady := false
 		var lastStatus string
 		for attempt := 1; attempt <= 30; attempt++ {
-			readyOut, readyErr := exec.Command("kubectl", "--kubeconfig", tgtKC, "-n", restoredNS, "get", "statefulset", "sample-app-with-data", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput() // #nosec G204
+			readyOut, readyErr := kubectlCmd(tgtKC, "-n", restoredNS, "get", "statefulset", "sample-app-with-data", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput()
 			lastStatus = strings.TrimSpace(string(readyOut))
 			if readyErr == nil && lastStatus == "1" {
 				targetReady = true
@@ -423,11 +588,11 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 			return fmt.Errorf("restored statefulset/sample-app-with-data in %s did not reach readyReplicas=1 within 15m (last=%q)", restoredNS, lastStatus)
 		}
 
-		tgtInfo, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "-n", restoredNS, "exec", "statefulset/sample-app-with-data", "--", "cat", "/data/backup-info.txt").CombinedOutput() // #nosec G204
+		tgtInfo, err := kubectlCmd(tgtKC, "-n", restoredNS, "exec", "statefulset/sample-app-with-data", "--", "cat", "/data/backup-info.txt").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed reading target /data/backup-info.txt in %s: %w (%s)", restoredNS, err, string(tgtInfo))
 		}
-		tgtHash, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "-n", restoredNS, "exec", "statefulset/sample-app-with-data", "--", "sha256sum", "/data/testfile.dat").CombinedOutput() // #nosec G204
+		tgtHash, err := kubectlCmd(tgtKC, "-n", restoredNS, "exec", "statefulset/sample-app-with-data", "--", "sha256sum", "/data/testfile.dat").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed computing target sha256sum in %s: %w (%s)", restoredNS, err, string(tgtHash))
 		}
@@ -530,10 +695,10 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, recManifest, fmt.Sprintf("seed same-cluster recovery workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
-	recRolloutOut, recRolloutErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rec-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	recRolloutOut, recRolloutErr := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rec-app", "--timeout=360s")
 	require.NoError(t, recRolloutErr, "Source rec-app deployment did not become ready in %s: %s", sourceNS, string(recRolloutOut))
 	seedPodShell(t, kubeconfig, sourceNS, "rec-app", "app", fmt.Sprintf("printf '%%s\\n' '%s' > /data/payload.txt && sha256sum /data/payload.txt > /data/payload.sha256 && sync", payloadValue))
 
@@ -557,17 +722,17 @@ spec:
 	options.TerraformVars = vars
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rec-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "rec-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored PVC rec-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rec-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rec-app", "--timeout=360s"); err != nil { // #nosec G204
 			return fmt.Errorf("restored rec-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/rec-app", "--", "sha256sum", "-c", "/data/payload.sha256").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/rec-app", "--", "sha256sum", "-c", "/data/payload.sha256").CombinedOutput(); err != nil {
 			return fmt.Errorf("restored payload checksum verification failed in %s: %w (%s)", restoredNS, err, string(out))
 		}
-		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/rec-app", "--", "cat", "/data/payload.txt").CombinedOutput() // #nosec G204
+		dataOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/rec-app", "--", "cat", "/data/payload.txt").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(dataOut)) != payloadValue {
 			return fmt.Errorf("expected restored payload %q in %s, got %q (err=%v)", payloadValue, restoredNS, string(dataOut), err)
 		}
@@ -793,10 +958,10 @@ spec:
 	assertProtectableNamespace(t, quiesceNS)
 	applyManifestWithRetry(t, kubeconfig, quiesceManifest, fmt.Sprintf("seed quiesce workload in %s", quiesceNS), 10, 10*time.Second)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredQuiesceNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", quiesceNS, "--ignore-not-found", "--wait=false").Run()         // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredQuiesceNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", quiesceNS, "--ignore-not-found", "--wait=false").Run()
 	})
-	qOut, qErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=300s").CombinedOutput() // #nosec G204
+	qOut, qErr := kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", quiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=300s")
 	require.NoError(t, qErr, "Quiesce app-primary deployment did not become ready in %s: %s", quiesceNS, string(qOut))
 
 	options := newDASchematicOptions(t, "fc-qsc", clusterRegion, false, true)
@@ -862,25 +1027,25 @@ spec:
 	options.TerraformVars = vars
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
-		postOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-post.txt").CombinedOutput() // #nosec G204
+		postOut, err := kubectlCmd(kubeconfig, "-n", quiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-post.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(postOut), "post-hook-ran") {
 			return fmt.Errorf("expected post-snapshot hook marker in source %s, got %q (err=%v)", quiesceNS, string(postOut), err)
 		}
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "get", "pvc", "quiesce-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredQuiesceNS, "get", "pvc", "quiesce-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored PVC quiesce-data in %s to be Bound, got %q (err=%v)", restoredQuiesceNS, string(pvcPhase), err)
 		}
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredQuiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=360s"); err != nil { // #nosec G204
 			dumpNamespaceDiagnostics(t, kubeconfig, restoredQuiesceNS)
 			return fmt.Errorf("restored app-primary deployment did not become ready in %s: %w (%s)", restoredQuiesceNS, err, string(out))
 		}
-		preOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-pre.txt").CombinedOutput() // #nosec G204
+		preOut, err := kubectlCmd(kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-pre.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(preOut), "pre-hook-ran") {
 			return fmt.Errorf("expected pre-snapshot hook marker in restored %s, got %q (err=%v)", restoredQuiesceNS, string(preOut), err)
 		}
 		// Negative assertion: post-snapshot marker must NOT exist in the restored snapshot
 		// (proving pre-hook ran before snapshot and post-hook ran after snapshot).
-		if absentOut, absentErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "test", "!", "-f", "/data/quiesce-post.txt").CombinedOutput(); absentErr != nil { // #nosec G204
+		if absentOut, absentErr := kubectlCmd(kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "test", "!", "-f", "/data/quiesce-post.txt").CombinedOutput(); absentErr != nil {
 			return fmt.Errorf("expected /data/quiesce-post.txt to be ABSENT in restored %s (proving snapshot ordering), got: %w (%s)", restoredQuiesceNS, absentErr, string(absentOut))
 		}
 		return nil
@@ -927,7 +1092,7 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		const dscNS = "ibm-brs-data-source-connector"
-		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput() // #nosec G204
+		readyOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(readyOut)) != "3" {
 			return fmt.Errorf("expected statefulset/dsc readyReplicas=3, got %q (err=%v)", string(readyOut), err)
 		}
@@ -935,19 +1100,19 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			podName := fmt.Sprintf("dsc-%d", i)
 			pvcName := fmt.Sprintf("primary-vol-%s", podName)
-			pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", pvcName, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+			pvcPhase, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", pvcName, "-o", "jsonpath={.status.phase}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 				return fmt.Errorf("expected PVC %s to be Bound, got %q (err=%v)", pvcName, string(pvcPhase), err)
 			}
-			podReady, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+			podReady, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 			if err != nil || strings.TrimSpace(string(podReady)) != "True" {
 				return fmt.Errorf("expected pod %s Ready=True, got %q (err=%v)", podName, string(podReady), err)
 			}
-			nodeNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+			nodeNameOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", "jsonpath={.spec.nodeName}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(nodeNameOut)) == "" {
 				return fmt.Errorf("failed reading nodeName for %s: %q (err=%v)", podName, string(nodeNameOut), err)
 			}
-			zoneOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", strings.TrimSpace(string(nodeNameOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput() // #nosec G204
+			zoneOut, err := kubectlCmd(kubeconfig, "get", "node", strings.TrimSpace(string(nodeNameOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput()
 			if err != nil || strings.TrimSpace(string(zoneOut)) == "" {
 				return fmt.Errorf("failed reading zone label for node %s: %q (err=%v)", string(nodeNameOut), string(zoneOut), err)
 			}
@@ -956,7 +1121,7 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 		if len(zones) != 3 {
 			return fmt.Errorf("expected 3 DSC pods spread across 3 distinct zones, got %v", zones)
 		}
-		resOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.containers[0].resources.requests.cpu} {.spec.containers[0].resources.requests.memory} {.spec.containers[0].resources.limits.cpu} {.spec.containers[0].resources.limits.memory}").CombinedOutput() // #nosec G204
+		resOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.containers[0].resources.requests.cpu} {.spec.containers[0].resources.requests.memory} {.spec.containers[0].resources.limits.cpu} {.spec.containers[0].resources.limits.memory}").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed reading dsc-0 resources: %w (%s)", err, string(resOut))
 		}
@@ -998,20 +1163,20 @@ func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
 
 	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
 		const dscNS = "ibm-brs-data-source-connector"
-		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		readyOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
 			return fmt.Errorf("expected dsc-0 Ready=True, got %q (err=%v)", string(readyOut), err)
 		}
-		nodeOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+		nodeOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.nodeName}").CombinedOutput()
 		nodeName := strings.TrimSpace(string(nodeOut))
 		if err != nil || nodeName == "" {
 			return fmt.Errorf("failed reading dsc-0 nodeName: %q (err=%v)", nodeName, err)
 		}
-		poolOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", nodeName, "-o", `jsonpath={.metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput() // #nosec G204
+		poolOut, err := kubectlCmd(kubeconfig, "get", "node", nodeName, "-o", `jsonpath={.metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(poolOut)) != "default" {
 			return fmt.Errorf("expected dsc-0 to run on 'default' worker pool, got %q (err=%v)", string(poolOut), err)
 		}
-		allPoolsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "nodes", "-o", `jsonpath={.items[*].metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput() // #nosec G204
+		allPoolsOut, err := kubectlCmd(kubeconfig, "get", "nodes", "-o", `jsonpath={.items[*].metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed listing node worker pools: %w (%s)", err, string(allPoolsOut))
 		}
@@ -1076,12 +1241,12 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 	options.TerraformVars = vars
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
-		dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
 		dsNS := strings.TrimSpace(string(dsNSOut))
 		if err != nil || dsNS == "" {
 			return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
 		}
-		tolOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.tolerations}").CombinedOutput() // #nosec G204
+		tolOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.tolerations}").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed reading cohesity-dm tolerations in %s: %w (%s)", dsNS, err, string(tolOut))
 		}
@@ -1104,7 +1269,7 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 		if !foundTol {
 			return fmt.Errorf("expected cohesity-dm toleration workload=dedicated:NoSchedule in %s, got %s", dsNS, string(tolOut))
 		}
-		taintedNodesOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "nodes", "-l", "workload=dedicated", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		taintedNodesOut, err := kubectlCmd(kubeconfig, "get", "nodes", "-l", "workload=dedicated", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput()
 		taintedNodes := strings.Fields(string(taintedNodesOut))
 		if err != nil || len(taintedNodes) == 0 {
 			return fmt.Errorf("expected at least one tainted node with label workload=dedicated, got %q (err=%v)", string(taintedNodesOut), err)
@@ -1113,7 +1278,7 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 		for _, n := range taintedNodes {
 			taintedSet[n] = true
 		}
-		podsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "pods", "-l", "name=cohesity-dm", "-o", "json").CombinedOutput() // #nosec G204
+		podsOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "pods", "-l", "name=cohesity-dm", "-o", "json").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed listing cohesity-dm pods in %s: %w (%s)", dsNS, err, string(podsOut))
 		}
@@ -1224,14 +1389,14 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 					}
 				}
 				// Verify on-cluster datamover DaemonSet/Service wiring in brs-backup-agent-*.
-				dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+				dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
 				dsNS := strings.TrimSpace(string(dsNSOut))
 				if err != nil || dsNS == "" {
 					return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
 				}
 				switch tc.serviceType {
 				case "kHostPort":
-					hpOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}").CombinedOutput() // #nosec G204
+					hpOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}").CombinedOutput()
 					if err != nil || !strings.Contains(string(hpOut), fmt.Sprintf("%d", tc.hostPort)) {
 						return fmt.Errorf("expected cohesity-dm hostPort %d in %s, got %q (err=%v)", tc.hostPort, dsNS, string(hpOut), err)
 					}
@@ -1240,7 +1405,7 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 					if tc.serviceType == "kClusterIp" {
 						wantK8sType = "ClusterIP"
 					}
-					svcOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "svc", "-o", "jsonpath={.items[*].spec.type}").CombinedOutput() // #nosec G204
+					svcOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "svc", "-o", "jsonpath={.items[*].spec.type}").CombinedOutput()
 					if err != nil || !strings.Contains(string(svcOut), wantK8sType) {
 						return fmt.Errorf("expected Service type %s in %s, got %q (err=%v)", wantK8sType, dsNS, string(svcOut), err)
 					}
@@ -1328,10 +1493,10 @@ spec:
 	assertProtectableNamespace(t, nonCSINS)
 	applyManifestWithRetry(t, kubeconfig, nonCSIManifest, fmt.Sprintf("seed non-CSI PVC workload in %s", nonCSINS), 15, 10*time.Second)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nonCSINS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", nonCSINS, "--ignore-not-found", "--wait=false").Run()
 	})
-	rollOut, rollErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", nonCSINS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	rollOut, rollErr := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", nonCSINS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s")
 	if rollErr != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, nonCSINS)
 	}
@@ -1405,11 +1570,11 @@ spec:
 			return fmt.Errorf("unexpected non-CSI PG flags: %+v", kp)
 		}
 		// Verify restored PVC + pod + out-of-band marker survived non-CSI backup & restore.
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "noncsi-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "noncsi-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored PVC noncsi-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s"); err != nil { // #nosec G204
 			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 			return fmt.Errorf("restored noncsi-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
@@ -1443,8 +1608,8 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 	restoredPrimaryNS := fmt.Sprintf("restored-sec-%s", primaryNS)
 	restoredSecondaryNS := fmt.Sprintf("restored-sec-%s", secondaryNS)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredSecondaryNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredPrimaryNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredSecondaryNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredPrimaryNS, "--ignore-not-found", "--wait=false").Run()
 	})
 
 	options := newDASchematicOptions(t, "fc-mpg", clusterRegion, false, true)
@@ -1492,11 +1657,11 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 		if pgMap[primaryPGName] == "" || pgMap[secondaryPGName] == "" {
 			return fmt.Errorf("expected both %s and %s in protection_group_ids, got %v", primaryPGName, secondaryPGName, pgMap)
 		}
-		if cmOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredSecondaryNS, "get", "configmap", "brs-seed").CombinedOutput(); err != nil { // #nosec G204
+		if cmOut, err := kubectlCmd(kubeconfig, "-n", restoredSecondaryNS, "get", "configmap", "brs-seed").CombinedOutput(); err != nil {
 			return fmt.Errorf("expected ConfigMap/brs-seed in restored secondary namespace %s: %w (%s)", restoredSecondaryNS, err, string(cmOut))
 		}
 		// Negative assertion: primary PG's namespace must NOT have been restored.
-		if priOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", restoredPrimaryNS).CombinedOutput(); err == nil { // #nosec G204
+		if priOut, err := kubectlCmd(kubeconfig, "get", "namespace", restoredPrimaryNS).CombinedOutput(); err == nil {
 			return fmt.Errorf("expected primary namespace NOT to be restored as %s, but it exists: %s", restoredPrimaryNS, string(priOut))
 		}
 		t.Logf("Verified multi-PG recovery restored %s and did NOT restore %s", restoredSecondaryNS, restoredPrimaryNS)
@@ -1639,12 +1804,11 @@ spec:
 	applyManifestWithRetry(t, srcKubeconfig, manifest, fmt.Sprintf("heterogeneous IKS workload in %s", srcNS), 25, 10*time.Second)
 
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", srcKubeconfig, "delete", "ns", srcNS, "--ignore-not-found=true", "--wait=false").Run()
-		_ = exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "delete", "ns", restoredNS, "--ignore-not-found=true", "--wait=false").Run()
+		_ = kubectlCmd(srcKubeconfig, "delete", "ns", srcNS, "--ignore-not-found=true", "--wait=false").Run()
+		_ = kubectlCmd(tgtKubeconfig, "delete", "ns", restoredNS, "--ignore-not-found=true", "--wait=false").Run()
 	}()
 
-	rolloutCmd := exec.Command("kubectl", "--kubeconfig", srcKubeconfig, "-n", srcNS, "rollout", "status", "deployment/het-app", "--timeout=360s")
-	rolloutOut, rolloutErr := rolloutCmd.CombinedOutput()
+	rolloutOut, rolloutErr := kubectlRunWithTimeout(7*time.Minute, srcKubeconfig, "-n", srcNS, "rollout", "status", "deployment/het-app", "--timeout=360s")
 	if rolloutErr != nil {
 		dumpNamespaceDiagnostics(t, srcKubeconfig, srcNS)
 	}
@@ -1653,8 +1817,8 @@ spec:
 	// Write unique out-of-band marker AFTER rollout and BEFORE backup so restored
 	// data verification cannot pass on an empty PVC. Permissions (0755/0644) ensure
 	// OpenShift's arbitrary restricted-v2 UID can read the restored file on ROKS.
-	writeCmd := exec.Command(
-		"kubectl", "--kubeconfig", srcKubeconfig, "-n", srcNS,
+	writeCmd := kubectlCmd(
+		srcKubeconfig, "-n", srcNS,
 		"exec", "deployment/het-app", "-c", "app", "--",
 		"/bin/sh", "-c", fmt.Sprintf("chmod 0755 /data && printf '%%s\\n' '%s' > /data/marker.txt && chmod 0644 /data/marker.txt && sync", markerValue),
 	)
@@ -1709,27 +1873,27 @@ spec:
 
 	options.PostApplyHook = failOnHookErr(t, func(o *testschematic.TestSchematicOptions) error {
 		// 1. Verify restored namespace exists on target ROKS cluster
-		if nsOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "get", "ns", restoredNS).CombinedOutput(); err != nil {
+		if nsOut, err := kubectlCmd(tgtKubeconfig, "get", "ns", restoredNS).CombinedOutput(); err != nil {
 			return fmt.Errorf("restored namespace %s not found on target ROKS cluster %s: %w (%s)", restoredNS, tgtClusterID, err, string(nsOut))
 		}
 
 		// 2. Verify restored PVC is Bound on expected VPC Block StorageClass
-		pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
+		pvcPhaseOut, err := kubectlCmd(tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhaseOut)) != "Bound" {
 			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
 			return fmt.Errorf("expected restored PVC het-data in %s to be Bound, got %q (err=%v)", restoredNS, strings.TrimSpace(string(pvcPhaseOut)), err)
 		}
-		pvcSCOut, _ := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
+		pvcSCOut, _ := kubectlCmd(tgtKubeconfig, "-n", restoredNS, "get", "pvc", "het-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
 		if strings.TrimSpace(string(pvcSCOut)) != workloadSC {
 			return fmt.Errorf("expected restored PVC het-data StorageClass %q, got %q", workloadSC, strings.TrimSpace(string(pvcSCOut)))
 		}
 
 		// 3. Wait for restored Deployment rollout and pod Ready on target ROKS
-		if rollOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "rollout", "status", "deployment/het-app", "--timeout=600s").CombinedOutput(); err != nil {
+		if rollOut, err := kubectlRunWithTimeout(11*time.Minute, tgtKubeconfig, "-n", restoredNS, "rollout", "status", "deployment/het-app", "--timeout=600s"); err != nil {
 			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
 			return fmt.Errorf("restored het-app deployment did not become ready in %s on target ROKS: %w (%s)", restoredNS, err, string(rollOut))
 		}
-		if waitOut, err := exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=het-app", "--timeout=300s").CombinedOutput(); err != nil {
+		if waitOut, err := kubectlRunWithTimeout(6*time.Minute, tgtKubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=het-app", "--timeout=300s"); err != nil {
 			dumpNamespaceDiagnostics(t, tgtKubeconfig, restoredNS)
 			return fmt.Errorf("restored het-app pod did not reach Ready in %s: %w (%s)", restoredNS, err, string(waitOut))
 		}
@@ -1738,7 +1902,7 @@ spec:
 		var catOut []byte
 		var catErr error
 		for attempt := 1; attempt <= 6; attempt++ {
-			catOut, catErr = exec.Command("kubectl", "--kubeconfig", tgtKubeconfig, "-n", restoredNS, "exec", "deployment/het-app", "-c", "app", "--", "cat", "/data/marker.txt").CombinedOutput()
+			catOut, catErr = kubectlCmd(tgtKubeconfig, "-n", restoredNS, "exec", "deployment/het-app", "-c", "app", "--", "cat", "/data/marker.txt").CombinedOutput()
 			if catErr == nil && strings.TrimSpace(string(catOut)) == markerValue {
 				break
 			}
@@ -1798,7 +1962,7 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		const dscNS = "ibm-brs-data-source-connector"
-		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		readyOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
 			return fmt.Errorf("expected dsc-0 Ready=True, got %q (err=%v)", string(readyOut), err)
 		}
@@ -1809,12 +1973,12 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 		if !strings.Contains(string(helmOut), "7.3.13-release-20261002-46146703") {
 			return fmt.Errorf("expected pinned Helm chart version 7.3.13-release-20261002-46146703 in %s, got: %s", dscNS, string(helmOut))
 		}
-		dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
 		dsNS := strings.TrimSpace(string(dsNSOut))
 		if err != nil || dsNS == "" {
 			return fmt.Errorf("cohesity-dm namespace not found: %q (err=%v)", dsNS, err)
 		}
-		imgOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "pods", "-o", "jsonpath={.items[*].spec.containers[*].image} {.items[*].spec.initContainers[*].image}").CombinedOutput() // #nosec G204
+		imgOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "pods", "-o", "jsonpath={.items[*].spec.containers[*].image} {.items[*].spec.initContainers[*].image}").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed listing pod images in %s: %w (%s)", dsNS, err, string(imgOut))
 		}
@@ -1939,94 +2103,10 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 		if err != nil {
 			return err
 		}
-
-		var policiesResp struct {
-			Policies []struct {
-				Name         string `json:"name"`
-				BackupPolicy *struct {
-					Regular *struct {
-						Incremental *struct {
-							Schedule *struct {
-								Unit         string `json:"unit"`
-								WeekSchedule *struct {
-									DayOfWeek []string `json:"dayOfWeek"`
-								} `json:"weekSchedule"`
-							} `json:"schedule"`
-						} `json:"incremental"`
-						Retention *struct {
-							Unit           string `json:"unit"`
-							Duration       int    `json:"duration"`
-							DataLockConfig *struct {
-								Mode     string `json:"mode"`
-								Unit     string `json:"unit"`
-								Duration int    `json:"duration"`
-							} `json:"dataLockConfig"`
-						} `json:"retention"`
-					} `json:"regular"`
-				} `json:"backupPolicy"`
-				BlackoutWindow []struct {
-					Day       string `json:"day"`
-					StartTime *struct {
-						Hour   int `json:"hour"`
-						Minute int `json:"minute"`
-					} `json:"startTime"`
-					EndTime *struct {
-						Hour   int `json:"hour"`
-						Minute int `json:"minute"`
-					} `json:"endTime"`
-				} `json:"blackoutWindow"`
-			} `json:"policies"`
+		if err := validateAdvancedPoliciesResponse(body, advPolicyName, brsGUID); err != nil {
+			return err
 		}
-		if err := json.Unmarshal(body, &policiesResp); err != nil {
-			return fmt.Errorf("parse BRS policies JSON: %w", err)
-		}
-
-		foundAdv := false
-		for _, p := range policiesResp.Policies {
-			if p.Name != advPolicyName {
-				continue
-			}
-			foundAdv = true
-			if p.BackupPolicy == nil || p.BackupPolicy.Regular == nil ||
-				p.BackupPolicy.Regular.Incremental == nil || p.BackupPolicy.Regular.Incremental.Schedule == nil {
-				return fmt.Errorf("policy %q missing backupPolicy.regular.incremental.schedule", advPolicyName)
-			}
-			sched := p.BackupPolicy.Regular.Incremental.Schedule
-			if sched.Unit != "Weeks" || sched.WeekSchedule == nil {
-				return fmt.Errorf("policy %q expected weekly schedule, got unit=%q weekSchedule=%v", advPolicyName, sched.Unit, sched.WeekSchedule)
-			}
-			days := map[string]bool{}
-			for _, d := range sched.WeekSchedule.DayOfWeek {
-				days[d] = true
-			}
-			if len(days) != 2 || !days["Monday"] || !days["Thursday"] {
-				return fmt.Errorf("policy %q expected Monday+Thursday weekSchedule, got %v", advPolicyName, sched.WeekSchedule.DayOfWeek)
-			}
-			ret := p.BackupPolicy.Regular.Retention
-			if ret == nil || ret.Unit != "Days" || ret.Duration != 2 {
-				return fmt.Errorf("policy %q expected 2-day retention, got %+v", advPolicyName, ret)
-			}
-			if ret.DataLockConfig == nil || ret.DataLockConfig.Mode != "Administrative" || ret.DataLockConfig.Unit != "Days" || ret.DataLockConfig.Duration != 1 {
-				return fmt.Errorf("policy %q expected 1-day Administrative dataLockConfig, got %+v", advPolicyName, ret.DataLockConfig)
-			}
-			matchedBlackout := false
-			for _, bw := range p.BlackoutWindow {
-				if bw.Day == "Sunday" && bw.StartTime != nil && bw.EndTime != nil &&
-					bw.StartTime.Hour == 2 && bw.StartTime.Minute == 0 &&
-					bw.EndTime.Hour == 4 && bw.EndTime.Minute == 0 {
-					matchedBlackout = true
-					break
-				}
-			}
-			if !matchedBlackout {
-				return fmt.Errorf("policy %q missing expected Sunday 02:00-04:00 blackoutWindow, got %+v", advPolicyName, p.BlackoutWindow)
-			}
-			t.Logf("Verified BRS policy %q: weekly (Monday, Thursday), 2-day retention, 1-day Administrative DataLock, Sunday 02:00-04:00 blackout", advPolicyName)
-			break
-		}
-		if !foundAdv {
-			return fmt.Errorf("advanced policy %q not found in BRS instance %s", advPolicyName, brsGUID)
-		}
+		t.Logf("Verified BRS policies %q (weekly Mon+Thu, 2d retention, 1d Administrative DataLock, Sun 02:00-04:00 UTC blackout) and \"Basic\"", advPolicyName)
 		return nil
 	})
 
@@ -2096,7 +2176,7 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 		if _, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, regID); err != nil {
 			return err
 		}
-		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		readyOut, err := kubectlCmd(kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
 			return fmt.Errorf("expected dsc-0 Ready=True on new BRS instance, got %q (err=%v)", string(readyOut), err)
 		}
@@ -2319,7 +2399,7 @@ func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
 			return fmt.Errorf("expected empty brs_vpe_ips when create_source_cluster_brs_vpe_gateway=false, got %v", vpeMap)
 		}
 		for label, kc := range map[string]string{"source": srcKC, "target": tgtKC} {
-			readyOut, err := exec.Command("kubectl", "--kubeconfig", kc, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+			readyOut, err := kubectlCmd(kc, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 			if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
 				return fmt.Errorf("expected %s dsc-0 Ready=True, got %q (err=%v)", label, string(readyOut), err)
 			}
@@ -2470,7 +2550,7 @@ data:
 `, ns)
 	applyManifestWithRetry(t, kubeconfig, manifest, fmt.Sprintf("seed namespace %s", ns), 6, 10*time.Second)
 	t.Cleanup(func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", ns, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", ns, "--ignore-not-found", "--wait=false").Run()
 	})
 }
 
@@ -2492,11 +2572,11 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	const conflictNS = "brs-backup-agent-test"
-	createCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", conflictNS) // #nosec G204
+	createCmd := kubectlCmd(kubeconfig, "create", "namespace", conflictNS)
 	out, err := createCmd.CombinedOutput()
 	require.NoError(t, err, "Failed to create conflict namespace %s: %s", conflictNS, string(out))
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", conflictNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
@@ -2601,7 +2681,7 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	// Step 1: Initial apply installs DSC cleanly and creates primary-vol-<dscName>-0.
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
-	pvcUIDOut1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDOut1, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read initial DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut1))
 	pvcUID1 := strings.TrimSpace(string(pvcUIDOut1))
 	require.NotEmpty(t, pvcUID1, "Expected non-empty initial DSC PVC UID")
@@ -2610,10 +2690,10 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	uninstallOut, err := exec.Command("helm", "uninstall", dscName, "-n", dscNS, "--kubeconfig", kubeconfig).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to uninstall DSC Helm release in %s: %s", dscNS, string(uninstallOut))
 
-	waitDelOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "wait", "--for=delete", "pod/"+dscPodName, "--timeout=180s").CombinedOutput() // #nosec G204
+	waitDelOut, err := kubectlRunWithTimeout(4*time.Minute, kubeconfig, "-n", dscNS, "wait", "--for=delete", "pod/"+dscPodName, "--timeout=180s")
 	require.NoError(t, err, "Timed out waiting for pod/%s deletion in %s: %s", dscPodName, dscNS, string(waitDelOut))
 
-	pvcUIDCheck, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDCheck, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Expected orphaned %s to remain after helm uninstall: %s", dscPVCName, string(pvcUIDCheck))
 	require.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDCheck)), "Expected orphaned PVC UID to match initial PVC UID")
 
@@ -2625,17 +2705,17 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	terraform.ApplyContext(t, context.Background(), tfOpts)
 	tfOpts.ExtraArgs.Apply = nil
 
-	pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+	pvcPhaseOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.status.phase}").CombinedOutput()
 	require.NoError(t, err, "Failed to read recreated DSC PVC phase in %s: %s", dscNS, string(pvcPhaseOut))
 	assert.Equal(t, "Bound", strings.TrimSpace(string(pvcPhaseOut)), "Expected recreated %s to be Bound", dscPVCName)
 
-	pvcUIDOut2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDOut2, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read recreated DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut2))
 	pvcUID2 := strings.TrimSpace(string(pvcUIDOut2))
 	require.NotEmpty(t, pvcUID2, "Expected non-empty recreated DSC PVC UID")
 	assert.NotEqual(t, pvcUID1, pvcUID2, "Expected purge-stale-dsc-pvc.sh to delete the stale PVC so a new PVC is provisioned")
 
-	readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", dscPodName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+	readyOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", dscPodName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 	require.NoError(t, err, "Failed to read DSC pod Ready condition in %s: %s", dscNS, string(readyOut))
 	assert.Equal(t, "True", strings.TrimSpace(string(readyOut)), "Expected recreated DSC pod %s to be Ready=True", dscPodName)
 }
@@ -2718,7 +2798,7 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 		if srcReg == "" || tgtReg == "" || snapID == "" {
 			return fmt.Errorf("expected non-empty source/target registration and snapshot outputs (src=%q, tgt=%q, snap=%q)", srcReg, tgtReg, snapID)
 		}
-		nsOut, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		nsOut, err := kubectlCmd(tgtKC, "get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed listing target namespaces: %w (%s)", err, string(nsOut))
 		}
@@ -2732,7 +2812,7 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 			return fmt.Errorf("expected at least one migrated-* namespace on target VPC cluster, got: %s", string(nsOut))
 		}
 		for _, ns := range migratedNS {
-			pvcOut, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "-n", ns, "get", "pvc", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.phase}:{.spec.storageClassName} {end}").CombinedOutput() // #nosec G204
+			pvcOut, err := kubectlCmd(tgtKC, "-n", ns, "get", "pvc", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.phase}:{.spec.storageClassName} {end}").CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("failed listing PVCs in %s: %w (%s)", ns, err, string(pvcOut))
 			}
@@ -2834,15 +2914,14 @@ volumes:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, clusterScopedManifest, "apply cluster-scoped CRD/SCC", 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "scc", sccName, "--ignore-not-found", "--wait=false").Run()          // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "crd", crdName, "--ignore-not-found", "--wait=false").Run()          // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "scc", sccName, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "crd", crdName, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	// Wait for the CRD to be established before creating the Widget CR.
-	waitCRDCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "wait", "--for=condition=Established", fmt.Sprintf("crd/%s", crdName), "--timeout=60s") // #nosec G204
-	out, err := waitCRDCmd.CombinedOutput()
+	out, err := kubectlRunWithTimeout(2*time.Minute, kubeconfig, "wait", "--for=condition=Established", fmt.Sprintf("crd/%s", crdName), "--timeout=60s")
 	require.NoError(t, err, "CRD %s did not become Established: %s", crdName, string(out))
 
 	// 2. Seed namespaced OpenShift-native workload (ServiceAccount + SCC Role/RoleBinding,
@@ -2965,11 +3044,10 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, namespacedManifest, fmt.Sprintf("seed OpenShift-native workload in %s", sourceNS), 15, 10*time.Second)
 
-	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/ocp-web", "--timeout=300s") // #nosec G204
-	out, err = rolloutCmd.CombinedOutput()
+	out, err = kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/ocp-web", "--timeout=300s")
 	require.NoError(t, err, "Source ocp-web deployment did not become ready: %s", string(out))
 
-	srcHostBytes, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+	srcHostBytes, err := kubectlCmd(kubeconfig, "-n", sourceNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput()
 	require.NoError(t, err, "Failed to read source Route host: %s", string(srcHostBytes))
 	sourceRouteHost := strings.TrimSpace(string(srcHostBytes))
 	require.NotEmpty(t, sourceRouteHost, "Expected source OpenShift Route to have an admitted ingress host")
@@ -3007,14 +3085,14 @@ spec:
 	// Verify restored OpenShift-native resources before Schematics destroys the stack.
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		// 1. Restored Pod reaches Ready (proves velero-plugin-for-openshift remapped SCC UID ranges).
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s"); err != nil { // #nosec G204
 			return fmt.Errorf("restored ocp-web pod did not become Ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
-		if sccAnn, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pod", "-l", "app=ocp-web", "-o", `jsonpath={.items[0].metadata.annotations.openshift\.io/scc}`).CombinedOutput(); err != nil || strings.TrimSpace(string(sccAnn)) == "" { // #nosec G204
+		if sccAnn, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pod", "-l", "app=ocp-web", "-o", `jsonpath={.items[0].metadata.annotations.openshift\.io/scc}`).CombinedOutput(); err != nil || strings.TrimSpace(string(sccAnn)) == "" {
 			return fmt.Errorf("expected openshift.io/scc annotation on restored pod in %s, got %q (err=%v)", restoredNS, string(sccAnn), err)
 		}
 		// 2. Restored Route is admitted with TLS edge termination and a distinct host (no HostAlreadyClaimed collision).
-		hostOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
+		hostOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("failed to get restored Route in %s: %w (%s)", restoredNS, err, string(hostOut))
 		}
@@ -3022,33 +3100,33 @@ spec:
 		if restoredHost == "" || restoredHost == sourceRouteHost {
 			return fmt.Errorf("expected restored Route host in %s to be non-empty and distinct from %q, got %q", restoredNS, sourceRouteHost, restoredHost)
 		}
-		tlsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.spec.tls.termination}").CombinedOutput() // #nosec G204
+		tlsOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.spec.tls.termination}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(tlsOut)) != "edge" {
 			return fmt.Errorf("expected restored Route TLS termination 'edge' in %s, got %q (err=%v)", restoredNS, string(tlsOut), err)
 		}
 		// 3. Restored ServiceAccount and Service exist.
-		if saOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "sa", "ocp-web-sa").CombinedOutput(); err != nil { // #nosec G204
+		if saOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "sa", "ocp-web-sa").CombinedOutput(); err != nil {
 			return fmt.Errorf("expected restored ServiceAccount ocp-web-sa in %s: %w (%s)", restoredNS, err, string(saOut))
 		}
-		if svcOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "svc", "ocp-web").CombinedOutput(); err != nil { // #nosec G204
+		if svcOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "svc", "ocp-web").CombinedOutput(); err != nil {
 			return fmt.Errorf("expected restored Service ocp-web in %s: %w (%s)", restoredNS, err, string(svcOut))
 		}
 		// 4. Restored ImageStream preserves tag name and source image reference.
-		isOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name} {.spec.tags[0].from.name}").CombinedOutput() // #nosec G204
+		isOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name} {.spec.tags[0].from.name}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(isOut)) != "latest "+busyboxTestImage {
 			return fmt.Errorf("expected restored ImageStream tag 'latest %s' in %s, got %q (err=%v)", busyboxTestImage, restoredNS, string(isOut), err)
 		}
 		// 5. Restored Role references custom SCC and RoleBinding binds to restoredNS ServiceAccount.
-		roleResOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "role", "use-custom-scc", "-o", "jsonpath={.rules[0].resourceNames[0]}").CombinedOutput() // #nosec G204
+		roleResOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "role", "use-custom-scc", "-o", "jsonpath={.rules[0].resourceNames[0]}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(roleResOut)) != sccName {
 			return fmt.Errorf("expected restored Role use-custom-scc resourceNames[0]=%q in %s, got %q (err=%v)", sccName, restoredNS, string(roleResOut), err)
 		}
-		rbSubjOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc", "-o", "jsonpath={.roleRef.name} {.subjects[0].namespace}").CombinedOutput() // #nosec G204
+		rbSubjOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc", "-o", "jsonpath={.roleRef.name} {.subjects[0].namespace}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(rbSubjOut)) != "use-custom-scc "+restoredNS {
 			return fmt.Errorf("expected restored RoleBinding use-custom-scc subject namespace %q, got %q (err=%v)", restoredNS, string(rbSubjOut), err)
 		}
 		// 6. Restored custom Widget CR preserves its spec.payload.
-		crOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "widget", "sample-widget", "-o", "jsonpath={.spec.payload}").CombinedOutput() // #nosec G204
+		crOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "widget", "sample-widget", "-o", "jsonpath={.spec.payload}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(crOut)) != "cov-23-preserved" {
 			return fmt.Errorf("expected restored Widget CR payload 'cov-23-preserved' in %s, got %q (err=%v)", restoredNS, string(crOut), err)
 		}
@@ -3078,7 +3156,7 @@ func TestRunFullyConfigurableRWXFileStorage(t *testing.T) {
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	// Detect an available RWX storage class (VPC File CSI or ODF/CephFS).
-	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+	scOut, err := kubectlCmd(kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput()
 	require.NoError(t, err, "Failed to list storage classes: %s", string(scOut))
 	installedSCs := map[string]bool{}
 	for _, sc := range strings.Fields(string(scOut)) {
@@ -3178,12 +3256,11 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rwxManifest, fmt.Sprintf("seed RWX File Storage workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
-	rolloutCmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s") // #nosec G204
-	out, err := rolloutCmd.CombinedOutput()
+	out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s")
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
@@ -3223,20 +3300,20 @@ spec:
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		// 1. Verify restored PVC is Bound with ReadWriteMany access mode.
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored RWX PVC rwx-shared-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
-		accessMode, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput() // #nosec G204
+		accessMode, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "rwx-shared-data", "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(accessMode)) != "ReadWriteMany" {
 			return fmt.Errorf("expected restored PVC accessMode ReadWriteMany in %s, got %q (err=%v)", restoredNS, string(accessMode), err)
 		}
 		// 2. Wait for restored 2-replica Deployment to become Ready.
-		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if rolloutOut, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s"); err != nil { // #nosec G204
 			return fmt.Errorf("restored rwx-writer deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
 		}
 		// 3. Verify both restored pods read the shared RWX marker file intact.
-		podNamesOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pods", "-l", "app=rwx-writer", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		podNamesOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pods", "-l", "app=rwx-writer", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput()
 		podNames := strings.Fields(string(podNamesOut))
 		if err != nil || len(podNames) < 2 {
 			return fmt.Errorf("expected 2 restored rwx-writer pods in %s, got %v (err=%v)", restoredNS, podNames, err)
@@ -3282,11 +3359,11 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	nsA := fmt.Sprintf("%s-day2-a", prefix)
 	nsB := fmt.Sprintf("%s-day2-b", prefix)
 	for _, ns := range []string{nsA, nsB} {
-		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "create", "namespace", ns).CombinedOutput() // #nosec G204
+		out, err := kubectlCmd(kubeconfig, "create", "namespace", ns).CombinedOutput()
 		require.NoError(t, err, "Failed to create namespace %s: %s", ns, string(out))
 		nsCopy := ns
 		defer func() {
-			_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+			_ = kubectlCmd(kubeconfig, "delete", "namespace", nsCopy, "--ignore-not-found", "--wait=false").Run()
 		}()
 	}
 
@@ -3372,7 +3449,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 
 	verifyDay2State := func(stepLabel, wantChartVer string, wantReplicas int, wantPaused bool, wantNS []string, absentNS []string) {
 		const dscNS = "ibm-brs-data-source-connector"
-		repOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput() // #nosec G204
+		repOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput()
 		require.NoError(t, err, "[%s] Failed reading statefulset/dsc readyReplicas: %s", stepLabel, string(repOut))
 		assert.Equal(t, fmt.Sprintf("%d", wantReplicas), strings.TrimSpace(string(repOut)), "[%s] Expected statefulset/dsc readyReplicas=%d", stepLabel, wantReplicas)
 
@@ -3383,9 +3460,9 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		if wantReplicas >= 3 {
 			zones := map[string]bool{}
 			for i := 0; i < wantReplicas; i++ {
-				nodeOut, nErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", fmt.Sprintf("dsc-%d", i), "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+				nodeOut, nErr := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", fmt.Sprintf("dsc-%d", i), "-o", "jsonpath={.spec.nodeName}").CombinedOutput()
 				require.NoError(t, nErr, "[%s] Failed reading nodeName for dsc-%d: %s", stepLabel, i, string(nodeOut))
-				zOut, zErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", strings.TrimSpace(string(nodeOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput() // #nosec G204
+				zOut, zErr := kubectlCmd(kubeconfig, "get", "node", strings.TrimSpace(string(nodeOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput()
 				require.NoError(t, zErr, "[%s] Failed reading zone for node %s: %s", stepLabel, string(nodeOut), string(zOut))
 				zones[strings.TrimSpace(string(zOut))] = true
 			}
@@ -3408,7 +3485,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		}
 	}
 
-	pvcUIDBytes1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDBytes1, err := kubectlCmd(kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 1: %s", string(pvcUIDBytes1))
 	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
 	require.NotEmpty(t, pvcUID1, "Expected non-empty primary-vol-dsc-0 UID after Step 1")
@@ -3421,7 +3498,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	pgIDsStep2 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	assert.Equal(t, pgID1, pgIDsStep2[pgName], "Expected PG ID to remain unchanged (in-place update) after pausing and adding namespace")
 
-	pvcUIDBytes2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDBytes2, err := kubectlCmd(kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 2: %s", string(pvcUIDBytes2))
 	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected primary-vol-dsc-0 UID to survive in-place Helm upgrade without PVC loss")
 	verifyDay2State("step-2-scale-upgrade-pause", "7.3.13-release-20261002-46146703", 3, true, []string{nsA, nsB}, nil)
@@ -3523,11 +3600,11 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, pitManifest, fmt.Sprintf("seed point-in-time workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
-	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	out, err := kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s")
 	require.NoError(t, err, "Source pit-app deployment did not become ready: %s", string(out))
 	seedPodFile(t, kubeconfig, sourceNS, "pit-app", "app", "/data/version.txt", v1Marker)
 
@@ -3626,7 +3703,7 @@ spec:
 	snapshotID1 := runBackupAndGetSnapshot("")
 
 	// Mutate data on the live PVC to v2-mutated-state
-	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/version.txt && sync", v2Marker)).CombinedOutput() // #nosec G204
+	mutOut, err := kubectlCmd(kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/version.txt && sync", v2Marker)).CombinedOutput()
 	require.NoError(t, err, "Failed to mutate data before incremental backup #2: %s", string(mutOut))
 
 	// Backup #2 (incremental backup capturing v2-mutated-state)
@@ -3648,10 +3725,10 @@ spec:
 	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
 
 	// Verify restored pod in pit-v1-<sourceNS> contains v1-initial-state (NOT v2-mutated-state)
-	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	out, err = kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/pit-app", "--timeout=300s")
 	require.NoError(t, err, "Restored pit-app deployment did not become ready in %s: %s", restoredNS, string(out))
 
-	restoredData, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/pit-app", "--", "cat", "/data/version.txt").CombinedOutput() // #nosec G204
+	restoredData, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/pit-app", "--", "cat", "/data/version.txt").CombinedOutput()
 	require.NoError(t, err, "Failed to read /data/version.txt from restored pod: %s", string(restoredData))
 	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected point-in-time restore from snapshot #1 to contain v1-initial-state, not v2-mutated-state")
 }
@@ -3757,12 +3834,12 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, kmsManifest, fmt.Sprintf("seed KMS-encrypted workload in %s", sourceNS), 25, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", scName, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "storageclass", scName, "--ignore-not-found", "--wait=false").Run()
 	}()
 
-	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/kms-app", "--timeout=360s")
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
@@ -3801,19 +3878,19 @@ spec:
 	options.TerraformVars = vars
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored KMS PVC kms-secret-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
-		pvcSC, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+		pvcSC, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcSC)) != scName {
 			return fmt.Errorf("expected restored PVC storageClassName %q in %s, got %q (err=%v)", scName, restoredNS, string(pvcSC), err)
 		}
-		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/kms-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if rolloutOut, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/kms-app", "--timeout=360s"); err != nil { // #nosec G204
 			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 			return fmt.Errorf("restored kms-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
 		}
-		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/kms-app", "--", "cat", "/data/secret.txt").CombinedOutput() // #nosec G204
+		dataOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/kms-app", "--", "cat", "/data/secret.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(dataOut), markerValue) {
 			return fmt.Errorf("expected restored KMS marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
 		}
@@ -3950,16 +4027,16 @@ data:
 	assertProtectableNamespace(t, excNS)
 	applyManifestWithRetry(t, kubeconfig, nsManifest, "seed labeled namespaces and workload", 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", inc2NS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", incNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", inc2NS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", excNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
-	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	out, err := kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s")
 	require.NoError(t, err, "Source lbl-app deployment did not become ready in %s: %s", incNS, string(out))
 	seedPodFile(t, kubeconfig, incNS, "lbl-app", "app", "/data/marker.txt", v1Marker)
 
-	origUIDOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	origUIDOut, err := kubectlCmd(kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read original UID of %s: %s", incNS, string(origUIDOut))
 	origUID := strings.TrimSpace(string(origUIDOut))
 	require.NotEmpty(t, origUID, "Expected non-empty original namespace UID")
@@ -4153,7 +4230,7 @@ data:
 	snapshotID1 := runBackupAndVerify("backup-1-initial", "")
 
 	// Phase 2 — Delete incNS completely, then restore it in-place (same name, brand-new UID)
-	delOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--wait=true", "--timeout=300s").CombinedOutput() // #nosec G204
+	delOut, err := kubectlRunWithTimeout(6*time.Minute, kubeconfig, "delete", "namespace", incNS, "--wait=true", "--timeout=300s")
 	require.NoError(t, err, "Failed to delete namespace %s before restore: %s", incNS, string(delOut))
 
 	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID, snapshotID1, fmt.Sprintf("lbl-inplace-%s", prefix), "", "") // #nosec G204
@@ -4170,20 +4247,20 @@ data:
 	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
 
 	// Verify restored namespace has a NEW Kubernetes UID and preserves v1 data
-	out, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
+	out, err = kubectlRunWithTimeout(6*time.Minute, kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s")
 	require.NoError(t, err, "Restored lbl-app deployment did not become ready in %s: %s", incNS, string(out))
 
-	restoredUIDOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	restoredUIDOut, err := kubectlCmd(kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read restored UID of %s: %s", incNS, string(restoredUIDOut))
 	restoredUID := strings.TrimSpace(string(restoredUIDOut))
 	assert.NotEqual(t, origUID, restoredUID, "Expected restored namespace %s to have a new Kubernetes UID", incNS)
 
-	restoredData, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "cat", "/data/marker.txt").CombinedOutput() // #nosec G204
+	restoredData, err := kubectlCmd(kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "cat", "/data/marker.txt").CombinedOutput()
 	require.NoError(t, err, "Failed to read /data/marker.txt from restored pod: %s", string(restoredData))
 	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected restored PVC to preserve v1-before-delete marker")
 
 	// Mutate data post-restore before running Backup #2
-	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/marker.txt && sync", v2Marker)).CombinedOutput() // #nosec G204
+	mutOut, err := kubectlCmd(kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/marker.txt && sync", v2Marker)).CombinedOutput()
 	require.NoError(t, err, "Failed to mutate data after restore: %s", string(mutOut))
 
 	// Phase 3 — Re-backup on the SAME unchanged label-based PG (no manual repoint!)
@@ -4205,8 +4282,7 @@ func dumpNamespaceDiagnostics(t *testing.T, kubeconfig, ns string) {
 		{"-n", ns, "logs", "--all-containers=true", "--tail=50", "--prefix=true", "-l", "app"},
 	}
 	for _, args := range cmds {
-		full := append([]string{"--kubeconfig", kubeconfig}, args...)
-		out, err := exec.Command("kubectl", full...).CombinedOutput() // #nosec G204
+		out, err := kubectlCmd(kubeconfig, args...).CombinedOutput()
 		t.Logf("[diag] kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, string(out))
 	}
 }
@@ -4237,8 +4313,7 @@ func dumpDSCDiagnostics(t *testing.T, kubeconfig, dscNS string) {
 		{"-n", "kube-system", "get", "pods", "-l", "app=ibm-vpc-file-csi-node", "-o", "wide"},
 	}
 	for _, args := range cmds {
-		full := append([]string{"--kubeconfig", kubeconfig}, args...)
-		out, err := exec.Command("kubectl", full...).CombinedOutput() // #nosec G204
+		out, err := kubectlCmd(kubeconfig, args...).CombinedOutput()
 		t.Logf("[dsc-diag] kubectl %s (err=%v):\n%s", strings.Join(args, " "), err, string(out))
 	}
 }
@@ -4248,12 +4323,12 @@ func dumpDSCDiagnostics(t *testing.T, kubeconfig, dscNS string) {
 func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSIDriver string) error {
 	t.Helper()
 
-	phaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+	phaseOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(phaseOut)) != "Bound" {
 		return fmt.Errorf("expected DSC PVC primary-vol-dsc-0 in %s to be Bound, got %q (err=%v)", dscNS, string(phaseOut), err)
 	}
 
-	pvNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.volumeName}").CombinedOutput() // #nosec G204
+	pvNameOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.volumeName}").CombinedOutput()
 	pvName := strings.TrimSpace(string(pvNameOut))
 	if err != nil || pvName == "" {
 		return fmt.Errorf("expected non-empty volumeName for primary-vol-dsc-0 in %s, got %q (err=%v)", dscNS, pvName, err)
@@ -4261,22 +4336,22 @@ func verifyDSCPVCAndPod(t *testing.T, kubeconfig, dscNS, expectedSC, expectedCSI
 
 	// The DSC Helm chart sets legacy annotation volume.beta.kubernetes.io/storage-class
 	// instead of pvc.spec.storageClassName, so fall back to pv.spec.storageClassName.
-	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+	scOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
 	actualSC := strings.TrimSpace(string(scOut))
 	if err == nil && actualSC == "" {
-		scOut, err = exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+		scOut, err = kubectlCmd(kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
 		actualSC = strings.TrimSpace(string(scOut))
 	}
 	if err != nil || actualSC != expectedSC {
 		return fmt.Errorf("expected DSC PVC storageClassName %q in %s (PV %s), got %q (err=%v)", expectedSC, dscNS, pvName, actualSC, err)
 	}
 
-	driverOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.csi.driver}").CombinedOutput() // #nosec G204
+	driverOut, err := kubectlCmd(kubeconfig, "get", "pv", pvName, "-o", "jsonpath={.spec.csi.driver}").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(driverOut)) != expectedCSIDriver {
 		return fmt.Errorf("expected PV %s CSI driver %q, got %q (err=%v)", pvName, expectedCSIDriver, string(driverOut), err)
 	}
 
-	readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+	readyOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
 		return fmt.Errorf("expected DSC pod dsc-0 in %s Ready=True, got %q (err=%v)", dscNS, string(readyOut), err)
 	}
@@ -4327,7 +4402,7 @@ parameters:
 
 	applyManifestWithRetry(t, kubeconfig, scManifest, fmt.Sprintf("create DSC VPC File StorageClass %s", dscFileSC), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	workloadManifest := fmt.Sprintf(`apiVersion: v1
@@ -4402,11 +4477,11 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed VPC File workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
-	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/file-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	rolloutOut, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/file-app", "--timeout=360s")
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
@@ -4449,15 +4524,15 @@ spec:
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", dscFileSC, "vpc.file.csi.ibm.io"); err != nil {
 			return err
 		}
-		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "dscf-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		pvcPhase, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", "dscf-shared-data", "-o", "jsonpath={.status.phase}").CombinedOutput()
 		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
 			return fmt.Errorf("expected restored PVC dscf-shared-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
 		}
-		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/file-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+		if out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/file-app", "--timeout=360s"); err != nil { // #nosec G204
 			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 			return fmt.Errorf("restored file-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
-		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/file-app", "--", "cat", "/data/marker.txt").CombinedOutput() // #nosec G204
+		dataOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/file-app", "--", "cat", "/data/marker.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(dataOut), markerValue) {
 			return fmt.Errorf("expected restored marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
 		}
@@ -4612,12 +4687,12 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, odfManifest, fmt.Sprintf("seed ODF RBD and CephFS workloads in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	for _, deploy := range []string{"odf-rbd-app", "odf-cephfs-app"} {
-		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput() // #nosec G204
+		out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s")
 		if err != nil {
 			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 		}
@@ -4673,32 +4748,32 @@ spec:
 			{name: "cephfs-data", accessMode: "ReadWriteMany", sc: odfCephFSSC},
 		}
 		for _, c := range pvcChecks {
-			phaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+			phaseOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.status.phase}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(phaseOut)) != "Bound" {
 				return fmt.Errorf("expected restored PVC %s in %s to be Bound, got %q (err=%v)", c.name, restoredNS, string(phaseOut), err)
 			}
-			amOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput() // #nosec G204
+			amOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.spec.accessModes[0]}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(amOut)) != c.accessMode {
 				return fmt.Errorf("expected restored PVC %s accessMode %s in %s, got %q (err=%v)", c.name, c.accessMode, restoredNS, string(amOut), err)
 			}
-			scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.spec.storageClassName}").CombinedOutput() // #nosec G204
+			scOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", c.name, "-o", "jsonpath={.spec.storageClassName}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(scOut)) != c.sc {
 				return fmt.Errorf("expected restored PVC %s storageClassName %s in %s, got %q (err=%v)", c.name, c.sc, restoredNS, string(scOut), err)
 			}
 		}
 
 		for _, deploy := range []string{"odf-rbd-app", "odf-cephfs-app"} {
-			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			if out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=360s"); err != nil { // #nosec G204
 				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 				return fmt.Errorf("restored %s deployment did not become ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
 			}
 		}
 
-		rbdOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/odf-rbd-app", "--", "cat", "/data/rbd.txt").CombinedOutput() // #nosec G204
+		rbdOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/odf-rbd-app", "--", "cat", "/data/rbd.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(rbdOut), rbdMarker) {
 			return fmt.Errorf("expected restored RBD marker %q in %s, got %q (err=%v)", rbdMarker, restoredNS, string(rbdOut), err)
 		}
-		cephfsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/odf-cephfs-app", "--", "cat", "/shared/cephfs.txt").CombinedOutput() // #nosec G204
+		cephfsOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/odf-cephfs-app", "--", "cat", "/shared/cephfs.txt").CombinedOutput()
 		if err != nil || !strings.Contains(string(cephfsOut), cephfsMarker) {
 			return fmt.Errorf("expected restored CephFS marker %q in %s, got %q (err=%v)", cephfsMarker, restoredNS, string(cephfsOut), err)
 		}
@@ -4742,7 +4817,7 @@ func TestRunFullyConfigurableIKSDSCFileAndBlock(t *testing.T) {
 	// Prefer fast-provisioning zoned VPC File (dp2) SCs for the workload PVC so
 	// Velero's temporary restore pod does not exceed BRS's ~9.5m timeout while
 	// still validating vpc.file.csi.ibm.io RWX backup/restore with the rfs DSC.
-	scOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+	scOut, err := kubectlCmd(kubeconfig, "get", "storageclass", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput()
 	require.NoError(t, err, "Failed to list storage classes: %s", string(scOut))
 	installedSCs := map[string]bool{}
 	for _, sc := range strings.Fields(string(scOut)) {
@@ -4781,7 +4856,7 @@ parameters:
 
 	applyManifestWithRetry(t, kubeconfig, scManifest, fmt.Sprintf("create DSC VPC File StorageClass %s", dscFileSC), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "storageclass", dscFileSC, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	workloadManifest := fmt.Sprintf(`apiVersion: v1
@@ -4898,12 +4973,12 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed IKS block and file workloads in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
 
 	for _, deploy := range []string{"iks-block-app", "iks-file-app"} {
-		out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s").CombinedOutput() // #nosec G204
+		out, err := kubectlRunWithTimeout(11*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s")
 		if err != nil {
 			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 		}
@@ -4920,7 +4995,7 @@ spec:
 		{deploy: "iks-block-app", path: "/data/block.txt", marker: blockMarker},
 		{deploy: "iks-file-app", path: "/shared/file.txt", marker: fileMarker},
 	} {
-		seedOut, seedErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/"+seed.deploy, "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > %s", seed.marker, seed.path)).CombinedOutput() // #nosec G204
+		seedOut, seedErr := kubectlCmd(kubeconfig, "-n", sourceNS, "exec", "deployment/"+seed.deploy, "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > %s", seed.marker, seed.path)).CombinedOutput()
 		if seedErr != nil {
 			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 		}
@@ -4969,17 +5044,17 @@ spec:
 			return err
 		}
 		for _, pvc := range []string{"iks-block-data", "iks-file-data"} {
-			phaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", pvc, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+			phaseOut, err := kubectlCmd(kubeconfig, "-n", restoredNS, "get", "pvc", pvc, "-o", "jsonpath={.status.phase}").CombinedOutput()
 			if err != nil || strings.TrimSpace(string(phaseOut)) != "Bound" {
 				return fmt.Errorf("expected restored PVC %s in %s to be Bound, got %q (err=%v)", pvc, restoredNS, string(phaseOut), err)
 			}
 		}
 		for _, deploy := range []string{"iks-block-app", "iks-file-app"} {
-			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s").CombinedOutput(); err != nil { // #nosec G204
+			if out, err := kubectlRunWithTimeout(11*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/"+deploy, "--timeout=600s"); err != nil { // #nosec G204
 				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 				return fmt.Errorf("restored %s deployment did not become ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
 			}
-			if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app="+deploy, "--timeout=600s").CombinedOutput(); err != nil { // #nosec G204
+			if out, err := kubectlRunWithTimeout(11*time.Minute, kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app="+deploy, "--timeout=600s"); err != nil { // #nosec G204
 				dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 				return fmt.Errorf("restored %s pod did not become Ready in %s: %w (%s)", deploy, restoredNS, err, string(out))
 			}
@@ -4988,7 +5063,7 @@ spec:
 			var lastOut []byte
 			var lastErr error
 			for attempt := 1; attempt <= 6; attempt++ {
-				lastOut, lastErr = exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/"+deploy, "-c", "app", "--", "cat", filePath).CombinedOutput() // #nosec G204
+				lastOut, lastErr = kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/"+deploy, "-c", "app", "--", "cat", filePath).CombinedOutput()
 				if lastErr == nil && strings.Contains(string(lastOut), expectedMarker) {
 					return nil
 				}
@@ -5103,17 +5178,17 @@ spec:
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rhManifest, fmt.Sprintf("seed restore_hooks workload in %s", sourceNS), 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run()
+		_ = kubectlCmd(kubeconfig, "delete", "namespace", sourceNS, "--ignore-not-found", "--wait=false").Run()
 	}()
-	rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/hook-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	rolloutOut, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/hook-app", "--timeout=360s")
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
 	require.NoError(t, err, "Source hook-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
 
 	// Write base.txt out-of-band after rollout so an empty restored PVC cannot re-create it on boot.
-	seedOut, seedErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/hook-app", "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/base.txt", baseMarker)).CombinedOutput() // #nosec G204
+	seedOut, seedErr := kubectlCmd(kubeconfig, "-n", sourceNS, "exec", "deployment/hook-app", "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/base.txt", baseMarker)).CombinedOutput()
 	if seedErr != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
@@ -5248,7 +5323,7 @@ spec:
 	waitRecOut, err := waitRecCmd.CombinedOutput()
 	require.NoError(t, err, "wait_for_recovery_completion.sh failed: %s", string(waitRecOut))
 
-	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/hook-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	out, err := kubectlRunWithTimeout(7*time.Minute, kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/hook-app", "--timeout=360s")
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
 	}
@@ -5264,7 +5339,7 @@ spec:
 	} {
 		// -c app: the restored pod also has the pre-hook-init container, so without it kubectl
 		// prints a "Defaulted container" line on stderr that CombinedOutput mixes into the file contents.
-		gotBytes, readErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/hook-app", "-c", "app", "--", "cat", check.path).CombinedOutput() // #nosec G204
+		gotBytes, readErr := kubectlCmd(kubeconfig, "-n", restoredNS, "exec", "deployment/hook-app", "-c", "app", "--", "cat", check.path).CombinedOutput()
 		require.NoError(t, readErr, "Failed reading %s in restored pod (%s): %s", check.path, restoredNS, string(gotBytes))
 		assert.Equal(t, check.want, strings.TrimSpace(string(gotBytes)), "Unexpected content in %s", check.path)
 	}

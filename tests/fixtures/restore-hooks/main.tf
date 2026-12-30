@@ -38,13 +38,16 @@ module "brs_instance" {
 }
 
 module "backup_recovery" {
-  source                       = "../../.."
-  ibmcloud_api_key             = var.ibmcloud_api_key # pragma: allowlist secret
-  cluster_id                   = var.cluster_id
-  cluster_crn                  = var.cluster_crn
-  cluster_resource_group_id    = var.cluster_resource_group_id
-  kube_type                    = "openshift"
-  add_cluster_tags             = false
+  source                    = "../../.."
+  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
+  cluster_id                = var.cluster_id
+  cluster_crn               = var.cluster_crn
+  cluster_resource_group_id = var.cluster_resource_group_id
+  kube_type                 = "openshift"
+  add_cluster_tags          = false
+  # Intentionally pins the private cluster API endpoint for BRS registration
+  # (the default public-with-private-fallback path is tested by local DA E2E
+  # tests in tests/other_test.go and da_validations.tftest.hcl).
   use_private_cluster_endpoint = true
   connection_env_type          = "kRoksVpc"
   brs_endpoint_type            = "public"

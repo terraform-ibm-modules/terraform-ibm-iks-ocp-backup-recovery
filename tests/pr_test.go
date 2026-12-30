@@ -420,6 +420,9 @@ func getSchematicTerraformVars(t *testing.T, prefix string, options *testschemat
 		{Name: "existing_brs_instance_crn", Value: existing_brs_instance_crn, DataType: "string"},
 		{Name: "source_brs_connection_name", Value: fmt.Sprintf("%s-conn", prefix), DataType: "string"},
 		{Name: "brs_endpoint_type", Value: "public", DataType: "string"},
+		// Schematics workers reach VPC private endpoints directly; the "default"
+		// public-with-private-fallback path is exercised by the 5 local-Terraform DA
+		// E2E tests in tests/other_test.go and da_validations.tftest.hcl.
 		{Name: "source_cluster_config_endpoint_type", Value: "private", DataType: "string"},
 		{Name: "dsc_replicas", Value: "1", DataType: "number"},
 		{Name: "source_brs_create_new_connection", Value: "true", DataType: "bool"},
