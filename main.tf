@@ -1647,7 +1647,7 @@ resource "terraform_data" "cancel_pg_runs" {
 # Adds BRS tags to identify which instance is protecting this cluster.
 # Set add_cluster_tags = false to prevent tag drift when cluster tags are managed externally.
 resource "ibm_resource_tag" "cluster_brs_tag" {
-  count = local.stage_protection_groups && var.add_cluster_tags && local.cluster_crn != null ? 1 : 0
+  count = local.stage_protection_groups && var.add_cluster_tags ? 1 : 0
 
   resource_id = local.cluster_crn
   tag_type    = "user"
@@ -1656,6 +1656,13 @@ resource "ibm_resource_tag" "cluster_brs_tag" {
     var.brs_instance_guid != null ? "brs-guid:${var.brs_instance_guid}" : "",
     try(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1], "") != "" ? "brs-source-id:${split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]}" : "",
   ])
+
+  lifecycle {
+    precondition {
+      condition     = local.cluster_crn != null
+      error_message = "cluster_crn must be provided when add_cluster_tags = true and cluster infrastructure prep is disabled (e.g. execution_stage = \"brs_management\" or \"custom\"), or set add_cluster_tags = false."
+    }
+  }
 }
 
 ##############################################################################

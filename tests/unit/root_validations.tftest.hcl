@@ -483,3 +483,17 @@ run "classic_ha_multizone_default_storage_class_fails" {
 
   expect_failures = [var.dsc_worker_pool_zones]
 }
+
+run "brs_management_add_cluster_tags_without_crn_fails_precondition" {
+  command = plan
+
+  variables {
+    execution_stage  = "brs_management"
+    cluster_endpoint = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    brsagent_token   = "test"
+    cluster_crn      = null
+    add_cluster_tags = true
+  }
+
+  expect_failures = [ibm_resource_tag.cluster_brs_tag]
+}
