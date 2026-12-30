@@ -26,7 +26,20 @@ import (
 )
 
 const resourceGroup = "E2E Test"
-const existing_brs_instance_crn = "crn:v1:bluemix:public:backup-recovery:au-syd:a/0f628e88c6594675bbefa097a63b9293:e0c89382-56e2-453f-906e-a2b91a60f19a::"
+const defaultExistingBRSInstanceCRN = "crn:v1:bluemix:public:backup-recovery:au-syd:a/0f628e88c6594675bbefa097a63b9293:e0c89382-56e2-453f-906e-a2b91a60f19a::"
+
+// existing_brs_instance_crn defaults to the shared au-syd E2E BRS instance and
+// can be overridden via EXISTING_BRS_INSTANCE_CRN or TF_VAR_existing_brs_instance_crn
+// when running the test suite in another IBM Cloud account.
+var existing_brs_instance_crn = func() string {
+	for _, envKey := range []string{"EXISTING_BRS_INSTANCE_CRN", "TF_VAR_existing_brs_instance_crn"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			return v
+		}
+	}
+	return defaultExistingBRSInstanceCRN
+}()
+
 const fullyConfigurableTerraformDir = "solutions/fully-configurable"
 const iksExampleDir = "examples/kubernetes"
 const ocpExampleDir = "examples/openshift"

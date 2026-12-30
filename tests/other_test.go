@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +32,55 @@ import (
 const ocpClassicExampleDir = "examples/openshift"
 const iksClassicExampleDir = "examples/kubernetes"
 const crossAccountVPEExampleDir = "examples/backup-recovery-with-vpe-cross-account"
+
+// Single centralized BusyBox test image constant used across E2E workload manifests.
+const busyboxTestImage = "icr.io/ext/cohesity/busybox:latest"
+
+// destroyTerraformUnlessKeepOnFail destroys local-Terraform test stacks unless
+// the test failed and DO_NOT_DESTROY_ON_FAILURE=true is set for debugging.
+func destroyTerraformUnlessKeepOnFail(t *testing.T, tfOpts *terraform.Options) {
+	if t.Failed() && strings.ToLower(os.Getenv("DO_NOT_DESTROY_ON_FAILURE")) == "true" {
+		t.Log("DO_NOT_DESTROY_ON_FAILURE=true and test failed — skipping terraform destroy")
+		return
+	}
+	terraform.DestroyContext(t, context.Background(), tfOpts)
+}
+
+// fetchBRSIAMToken exchanges an IBM Cloud API key for an IAM bearer token.
+func fetchBRSIAMToken(apiKey string) (string, error) {
+	form := url.Values{}
+	form.Set("grant_type", "urn:ibm:params:oauth:grant-type:apikey") // pragma: allowlist secret
+	form.Set("apikey", apiKey)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://iam.cloud.ibm.com/identity/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("IAM token request returned HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var tokenResp struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return "", fmt.Errorf("parse IAM token JSON: %w", err)
+	}
+	if tokenResp.AccessToken == "" {
+		return "", errors.New("IAM token response had empty access_token")
+	}
+	return tokenResp.AccessToken, nil
+}
 
 func TestRunIKSClassicExample(t *testing.T) {
 	t.Parallel()
@@ -225,7 +277,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -483,7 +535,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: test-app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command: ["/bin/sh", "-c", "sleep infinity"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -1090,7 +1142,7 @@ spec:
     spec:
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -1426,9 +1478,144 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
 			// ibm v2.12.0 reports drift on blackout_window.config_id (non-empty -> null)
 			// and start_time/end_time.time_zone (+ "UTC") during the consistency plan.
+			// testhelper.Exemptions only supports whole-resource addresses, so PostApplyHook
+			// below reads the live policy back from the BRS API to verify schedule, WORM
+			// DataLock, and blackout_window fields directly.
 			fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s"]`, advPolicyName),
 		},
 	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+		if apiKey == "" {
+			return errors.New("TF_VAR_ibmcloud_api_key is empty in PostApplyHook")
+		}
+		brsGUID, _ := opts.LastTestTerraformOutputs["brs_instance_guid"].(string)
+		brsTenant, _ := opts.LastTestTerraformOutputs["brs_tenant_id"].(string)
+		brsCRN, _ := opts.LastTestTerraformOutputs["brs_instance_crn"].(string)
+		if brsGUID == "" || brsTenant == "" || brsCRN == "" {
+			return fmt.Errorf("missing BRS outputs in workspace (guid=%q tenant=%q crn=%q)", brsGUID, brsTenant, brsCRN)
+		}
+		crnParts := strings.Split(brsCRN, ":")
+		if len(crnParts) < 6 {
+			return fmt.Errorf("unexpected brs_instance_crn format: %q", brsCRN)
+		}
+		brsRegion := crnParts[5]
+		token, err := fetchBRSIAMToken(apiKey)
+		if err != nil {
+			return fmt.Errorf("fetch IAM token: %w", err)
+		}
+		policiesURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com/v2/data-protect/policies", brsGUID, brsRegion)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, policiesURL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-IBM-Tenant-Id", brsTenant)
+		req.Header.Set("Accept", "application/json")
+		client := &http.Client{Timeout: 30 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("GET BRS policies failed: %w", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("GET BRS policies returned HTTP %d: %s", resp.StatusCode, string(body))
+		}
+
+		var policiesResp struct {
+			Policies []struct {
+				Name         string `json:"name"`
+				BackupPolicy *struct {
+					Regular *struct {
+						Incremental *struct {
+							Schedule *struct {
+								Unit         string `json:"unit"`
+								WeekSchedule *struct {
+									DayOfWeek []string `json:"dayOfWeek"`
+								} `json:"weekSchedule"`
+							} `json:"schedule"`
+						} `json:"incremental"`
+						Retention *struct {
+							Unit           string `json:"unit"`
+							Duration       int    `json:"duration"`
+							DataLockConfig *struct {
+								Mode     string `json:"mode"`
+								Unit     string `json:"unit"`
+								Duration int    `json:"duration"`
+							} `json:"dataLockConfig"`
+						} `json:"retention"`
+					} `json:"regular"`
+				} `json:"backupPolicy"`
+				BlackoutWindow []struct {
+					Day       string `json:"day"`
+					StartTime *struct {
+						Hour   int `json:"hour"`
+						Minute int `json:"minute"`
+					} `json:"startTime"`
+					EndTime *struct {
+						Hour   int `json:"hour"`
+						Minute int `json:"minute"`
+					} `json:"endTime"`
+				} `json:"blackoutWindow"`
+			} `json:"policies"`
+		}
+		if err := json.Unmarshal(body, &policiesResp); err != nil {
+			return fmt.Errorf("parse BRS policies JSON: %w", err)
+		}
+
+		foundAdv := false
+		for _, p := range policiesResp.Policies {
+			if p.Name != advPolicyName {
+				continue
+			}
+			foundAdv = true
+			if p.BackupPolicy == nil || p.BackupPolicy.Regular == nil ||
+				p.BackupPolicy.Regular.Incremental == nil || p.BackupPolicy.Regular.Incremental.Schedule == nil {
+				return fmt.Errorf("policy %q missing backupPolicy.regular.incremental.schedule", advPolicyName)
+			}
+			sched := p.BackupPolicy.Regular.Incremental.Schedule
+			if sched.Unit != "Weeks" || sched.WeekSchedule == nil {
+				return fmt.Errorf("policy %q expected weekly schedule, got unit=%q weekSchedule=%v", advPolicyName, sched.Unit, sched.WeekSchedule)
+			}
+			days := map[string]bool{}
+			for _, d := range sched.WeekSchedule.DayOfWeek {
+				days[d] = true
+			}
+			if len(days) != 2 || !days["Monday"] || !days["Thursday"] {
+				return fmt.Errorf("policy %q expected Monday+Thursday weekSchedule, got %v", advPolicyName, sched.WeekSchedule.DayOfWeek)
+			}
+			ret := p.BackupPolicy.Regular.Retention
+			if ret == nil || ret.Unit != "Days" || ret.Duration != 2 {
+				return fmt.Errorf("policy %q expected 2-day retention, got %+v", advPolicyName, ret)
+			}
+			if ret.DataLockConfig == nil || ret.DataLockConfig.Mode != "Administrative" || ret.DataLockConfig.Unit != "Days" || ret.DataLockConfig.Duration != 1 {
+				return fmt.Errorf("policy %q expected 1-day Administrative dataLockConfig, got %+v", advPolicyName, ret.DataLockConfig)
+			}
+			matchedBlackout := false
+			for _, bw := range p.BlackoutWindow {
+				if bw.Day == "Sunday" && bw.StartTime != nil && bw.EndTime != nil &&
+					bw.StartTime.Hour == 2 && bw.StartTime.Minute == 0 &&
+					bw.EndTime.Hour == 4 && bw.EndTime.Minute == 0 {
+					matchedBlackout = true
+					break
+				}
+			}
+			if !matchedBlackout {
+				return fmt.Errorf("policy %q missing expected Sunday 02:00-04:00 blackoutWindow, got %+v", advPolicyName, p.BlackoutWindow)
+			}
+			t.Logf("Verified BRS policy %q: weekly (Monday, Thursday), 2-day retention, 1-day Administrative DataLock, Sunday 02:00-04:00 blackout", advPolicyName)
+			break
+		}
+		if !foundAdv {
+			return fmt.Errorf("advanced policy %q not found in BRS instance %s", advPolicyName, brsGUID)
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -1803,8 +1990,7 @@ data:
 func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	t.Parallel()
 
-	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
-	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+	require.NotEmpty(t, os.Getenv("TF_VAR_ibmcloud_api_key"), "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-grd-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
@@ -1830,7 +2016,8 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
-			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key
+			// so Terratest does not print the raw key in -var CLI logs.
 			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
@@ -1847,15 +2034,15 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 			"deployment_mode":                     "backup_only",
 		},
 	})
-	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	applyOut, applyErr := terraform.InitAndApplyContextE(t, context.Background(), tfOpts)
 	require.Error(t, applyErr, "Expected apply to fail fast when a conflicting brs-backup-agent-* namespace exists")
 	combined := applyOut + "\n" + applyErr.Error()
-	assert.True(t,
-		strings.Contains(combined, "brs-backup-agent") || strings.Contains(combined, "check-existing-registration"),
-		"Expected error output to mention brs-backup-agent conflict or check-existing-registration, got: %s", combined,
-	)
+	assert.Contains(t, combined, "Cluster is already registered to a BRS instance",
+		"Expected check-existing-registration.sh guard message in apply output, got: %s", combined)
+	assert.Contains(t, combined, conflictNS,
+		"Expected guard error to identify conflicting namespace %s, got: %s", conflictNS, combined)
 }
 
 // TestRunStaleDSCPVCRecoveryE2E installs the DSC, uninstalls the Helm release
@@ -1865,8 +2052,7 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	t.Parallel()
 
-	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
-	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+	require.NotEmpty(t, os.Getenv("TF_VAR_ibmcloud_api_key"), "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-pvc-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
@@ -1882,11 +2068,15 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 
 	const dscNS = "ibm-brs-data-source-connector"
+	const dscName = "dsc"
+	dscPodName := fmt.Sprintf("%s-0", dscName)
+	dscPVCName := fmt.Sprintf("primary-vol-%s", dscPodName)
 	policyName := fmt.Sprintf("%s-pvc-policy", prefix)
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
-			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key
+			// so Terratest does not print the raw key in -var CLI logs.
 			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
@@ -1898,6 +2088,7 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 			"source_connection_env_type":          "kRoksVpc",
 			"brs_endpoint_type":                   "public",
 			"source_cluster_config_endpoint_type": "default",
+			"dsc_name":                            dscName,
 			"enable_auto_protect":                 false,
 			"policies": []map[string]interface{}{
 				{
@@ -1915,45 +2106,48 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 			},
 		},
 	})
-	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
-	// Step 1: Initial apply installs DSC cleanly and creates primary-vol-dsc-0.
+	// Step 1: Initial apply installs DSC cleanly and creates primary-vol-<dscName>-0.
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
-	pvcUIDOut1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDOut1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to read initial DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut1))
 	pvcUID1 := strings.TrimSpace(string(pvcUIDOut1))
 	require.NotEmpty(t, pvcUID1, "Expected non-empty initial DSC PVC UID")
 
-	// Step 2: Uninstall Helm release so primary-vol-dsc-0 is orphaned with no live pod.
-	uninstallOut, err := exec.Command("helm", "uninstall", "dsc", "-n", dscNS, "--kubeconfig", kubeconfig).CombinedOutput() // #nosec G204
+	// Step 2: Uninstall Helm release so primary-vol-<dscName>-0 is orphaned with no live pod.
+	uninstallOut, err := exec.Command("helm", "uninstall", dscName, "-n", dscNS, "--kubeconfig", kubeconfig).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to uninstall DSC Helm release in %s: %s", dscNS, string(uninstallOut))
 
-	waitDelOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "wait", "--for=delete", "pod/dsc-0", "--timeout=180s").CombinedOutput() // #nosec G204
-	require.NoError(t, err, "Timed out waiting for pod/dsc-0 deletion in %s: %s", dscNS, string(waitDelOut))
+	waitDelOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "wait", "--for=delete", "pod/"+dscPodName, "--timeout=180s").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Timed out waiting for pod/%s deletion in %s: %s", dscPodName, dscNS, string(waitDelOut))
 
-	pvcUIDCheck, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
-	require.NoError(t, err, "Expected orphaned primary-vol-dsc-0 to remain after helm uninstall: %s", string(pvcUIDCheck))
+	pvcUIDCheck, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Expected orphaned %s to remain after helm uninstall: %s", dscPVCName, string(pvcUIDCheck))
 	require.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDCheck)), "Expected orphaned PVC UID to match initial PVC UID")
 
 	// Step 3: Force purge_stale_dsc_pvc[0] to run on re-apply before recreating the Helm release.
+	// -replace is required because the out-of-band `helm uninstall` above does not change
+	// terraform_data's inputs/triggers; purge-stale-dsc-pvc.sh only deletes the PVC when no
+	// live DSC pod exists, which matches the real recovery scenario (re-apply after a failed install).
 	tfOpts.ExtraArgs.Apply = []string{"-replace=module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]"}
 	terraform.ApplyContext(t, context.Background(), tfOpts)
 	tfOpts.ExtraArgs.Apply = nil
 
-	pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+	pvcPhaseOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to read recreated DSC PVC phase in %s: %s", dscNS, string(pvcPhaseOut))
-	assert.Equal(t, "Bound", strings.TrimSpace(string(pvcPhaseOut)), "Expected recreated primary-vol-dsc-0 to be Bound")
+	assert.Equal(t, "Bound", strings.TrimSpace(string(pvcPhaseOut)), "Expected recreated %s to be Bound", dscPVCName)
 
-	pvcUIDOut2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	pvcUIDOut2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", dscPVCName, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to read recreated DSC PVC UID in %s: %s", dscNS, string(pvcUIDOut2))
 	pvcUID2 := strings.TrimSpace(string(pvcUIDOut2))
 	require.NotEmpty(t, pvcUID2, "Expected non-empty recreated DSC PVC UID")
 	assert.NotEqual(t, pvcUID1, pvcUID2, "Expected purge-stale-dsc-pvc.sh to delete the stale PVC so a new PVC is provisioned")
 
-	readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+	readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", dscPodName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to read DSC pod Ready condition in %s: %s", dscNS, string(readyOut))
-	assert.Equal(t, "True", strings.TrimSpace(string(readyOut)), "Expected recreated DSC pod dsc-0 to be Ready=True")
+	assert.Equal(t, "True", strings.TrimSpace(string(readyOut)), "Expected recreated DSC pod %s to be Ready=True", dscPodName)
 }
 
 // TestRunFullyConfigurableClassicToVPCStorageClassMapping exercises Classic-to-VPC
@@ -2212,7 +2406,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command: ["/bin/sh", "-c", "sleep infinity"]
           ports:
             - containerPort: 8080
@@ -2258,7 +2452,7 @@ spec:
     - name: latest
       from:
         kind: DockerImage
-        name: icr.io/ext/cohesity/busybox:latest
+        name: `+busyboxTestImage+`
 ---
 apiVersion: test.brs.ibm.com/v1alpha1
 kind: Widget
@@ -2464,7 +2658,7 @@ spec:
         runAsUser: 0
       containers:
         - name: writer
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -2584,8 +2778,7 @@ spec:
 func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	t.Parallel()
 
-	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
-	require.NotEmpty(t, apiKey, "TF_VAR_ibmcloud_api_key must be set")
+	require.NotEmpty(t, os.Getenv("TF_VAR_ibmcloud_api_key"), "TF_VAR_ibmcloud_api_key must be set")
 
 	prefix := fmt.Sprintf("ocp-d2-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
@@ -2626,7 +2819,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 			objs = append(objs, map[string]interface{}{"name": ns})
 		}
 		return map[string]interface{}{
-			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key.
 			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
@@ -2672,7 +2865,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		TerraformDir: daDir,
 		Vars:         buildVars(chartOld, 1, 1, false, []string{nsA}),
 	})
-	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	// Step 1: Baseline apply (dsc_replicas=1, older chart, [nsA], is_paused=false)
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
@@ -2771,7 +2964,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -2811,7 +3004,7 @@ spec:
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
-			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key.
 			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
@@ -2852,7 +3045,7 @@ spec:
 			},
 		},
 	})
-	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
@@ -3006,7 +3199,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -3184,7 +3377,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -3238,7 +3431,7 @@ metadata:
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
-			"ibmcloud_api_key":                    apiKey, // pragma: allowlist secret
+			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key.
 			"provider_visibility":                 "public",
 			"source_cluster_id":                   clusterID,
 			"source_cluster_resource_group_id":    rgID,
@@ -3284,7 +3477,7 @@ metadata:
 			},
 		},
 	})
-	defer terraform.DestroyContext(t, context.Background(), tfOpts)
+	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
@@ -3637,7 +3830,7 @@ spec:
         runAsUser: 0
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -3814,7 +4007,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -3866,7 +4059,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
@@ -4119,11 +4312,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
-            - "echo '%[4]s' > /data/block.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -4169,11 +4362,11 @@ spec:
         runAsUser: 0
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
-            - "echo '%[5]s' > /shared/file.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -4186,7 +4379,7 @@ spec:
         - name: shared
           persistentVolumeClaim:
             claimName: iks-file-data
-`, sourceNS, blockSC, workloadFileSC, blockMarker, fileMarker)
+`, sourceNS, blockSC, workloadFileSC)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed IKS block and file workloads in %s", sourceNS), 15, 10*time.Second)
@@ -4201,6 +4394,23 @@ spec:
 			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 		}
 		require.NoError(t, err, "Source %s deployment did not become ready in %s: %s", deploy, sourceNS, string(out))
+	}
+
+	// Write marker files out-of-band via kubectl exec after rollout (instead of container
+	// startup commands) so an empty restored PVC cannot falsely pass by re-creating them.
+	for _, seed := range []struct {
+		deploy string
+		path   string
+		marker string
+	}{
+		{deploy: "iks-block-app", path: "/data/block.txt", marker: blockMarker},
+		{deploy: "iks-file-app", path: "/shared/file.txt", marker: fileMarker},
+	} {
+		seedOut, seedErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/"+seed.deploy, "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > %s", seed.marker, seed.path)).CombinedOutput() // #nosec G204
+		if seedErr != nil {
+			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+		}
+		require.NoError(t, seedErr, "Failed seeding %s in %s/%s: %s", seed.path, sourceNS, seed.deploy, string(seedOut))
 	}
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
@@ -4375,11 +4585,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: icr.io/ext/cohesity/busybox:latest
+          image: `+busyboxTestImage+`
           command:
             - /bin/sh
             - -c
-            - "if [ ! -f /data/base.txt ]; then echo '%[2]s' > /data/base.txt; fi && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -4392,7 +4602,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: hook-data
-`, sourceNS, baseMarker)
+`, sourceNS)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rhManifest, fmt.Sprintf("seed restore_hooks workload in %s", sourceNS), 15, 10*time.Second)
@@ -4406,13 +4616,21 @@ spec:
 	}
 	require.NoError(t, err, "Source hook-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
 
+	// Write base.txt out-of-band after rollout so an empty restored PVC cannot re-create it on boot.
+	seedOut, seedErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/hook-app", "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/base.txt", baseMarker)).CombinedOutput() // #nosec G204
+	if seedErr != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
+	}
+	require.NoError(t, seedErr, "Failed seeding /data/base.txt in %s/hook-app: %s", sourceNS, string(seedOut))
+
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
 	scriptsDir := filepath.Join(tempRepoDir, "scripts")
 	harnessDir := filepath.Join(tempRepoDir, "tests", "fixtures", "restore-hooks")
 
 	baseVars := map[string]interface{}{
-		"ibmcloud_api_key":          apiKey, // pragma: allowlist secret
+		// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key
+		// so Terratest does not print the raw key in -var CLI logs.
 		"region":                    region,
 		"prefix":                    prefix,
 		"cluster_id":                clusterID,
@@ -4434,7 +4652,9 @@ spec:
 			return
 		}
 		// BRS recovery audit records are immutable and reject DELETE; drop from state before destroy.
-		_, _ = terraform.RunTerraformCommandContextE(t, context.Background(), tfOpts, "state", "rm", fmt.Sprintf("module.backup_recovery.ibm_backup_recovery.recover_snapshot[%q]", recoveryName))
+		if rmOut, rmErr := terraform.RunTerraformCommandContextE(t, context.Background(), tfOpts, "state", "rm", fmt.Sprintf("module.backup_recovery.ibm_backup_recovery.recover_snapshot[%q]", recoveryName)); rmErr != nil {
+			t.Logf("Note: terraform state rm for recover_snapshot[%q] returned %v (output: %s)", recoveryName, rmErr, rmOut)
+		}
 		terraform.DestroyContext(t, context.Background(), tfOpts)
 	}()
 
@@ -4501,7 +4721,7 @@ spec:
 										"pre_recovery_hooks": []map[string]interface{}{
 											{
 												"command":         fmt.Sprintf("/bin/sh -c 'echo %s > /data/pre-restore-hook.txt'", preHookMarker),
-												"container_image": "icr.io/ext/cohesity/busybox:latest",
+												"container_image": busyboxTestImage,
 												"container_name":  "pre-hook-init",
 												"volume_mounts": []map[string]interface{}{
 													{"name": "data", "mount_path": "/data"},
@@ -4510,7 +4730,9 @@ spec:
 										},
 										"post_recovery_hooks": []map[string]interface{}{
 											{
-												"command":              fmt.Sprintf("/bin/sh -c 'echo %s > /data/post-restore-hook.txt'", postHookMarker),
+												// Verify pre-restore-hook.txt already exists before writing post-restore-hook.txt
+												// so post_hook_error_policy=kFail enforces pre-hook -> post-hook ordering.
+												"command":              fmt.Sprintf("/bin/sh -c 'test -f /data/pre-restore-hook.txt && echo %s > /data/post-restore-hook.txt'", postHookMarker),
 												"command_timeout_secs": 120,
 												"container_name":       "app",
 												"wait_for_ready":       true,
