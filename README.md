@@ -7,15 +7,15 @@
 [![semantic-release](https://img.shields.io/badge/%20%20%F0%9F%93%A6%F0%9F%9A%80-semantic--release-e10079.svg)](https://github.com/semantic-release/semantic-release)
 [![Terraform Registry](https://img.shields.io/badge/terraform-registry-623CE4?logo=terraform)](https://registry.terraform.io/modules/terraform-ibm-modules/iks-ocp-backup-recovery/ibm/latest)
 
-This module deploys the **Data Source Connector (DSC)** via Helm into an **IBM Kubernetes Service (IKS) or Red Hat OpenShift on IBM Cloud** cluster, registers the cluster with **[IBM Backup & Recovery Service](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-data-source-connector-iks-roks)**, and creates a **configurable protection policy**.
+This module deploys the **Data Source Connector (DSC)** via Helm into an **IBM Kubernetes Service (IKS) or Red Hat OpenShift on IBM Cloud** cluster, registers the cluster with **[IBM Backup & Recovery Service](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-data-source-connector-iks-roks)**, and configures **Kubernetes protection groups and recovery operations** (against a BRS instance and policies provisioned via `terraform-ibm-modules/backup-recovery/ibm`).
 
 It automates:
 
-- Security group rules for DSC-to-BRS communication
-- Helm deployment of the DSC chart
-- ServiceAccount + token generation
-- Cluster registration with IBM B&R
-- Flexible backup policy with incremental schedules, retention, and optional data lock (WORM)
+- Dedicated (or shared) DSC worker pool provisioning and zone-aware StorageClass setup
+- Helm v3 deployment of the DSC chart (with dynamic BRS connector metadata discovery)
+- `brsagent` ServiceAccount, RBAC, and token generation
+- Cluster registration with IBM Backup & Recovery Service (including BaaS 7.3.13 `upgrade_mode`, `datamover_service_type`, and DataMover tolerations)
+- Protection groups (namespace `label_names` / `label_ids`, `cluster_scoped_resource_inclusion_policy`, quiesce hooks) and optional automated recovery (`restore_hooks`, cross-cluster restore)
 
 ## 📖 Protection Group Configuration Guide
 
@@ -67,138 +67,138 @@ For detailed guidance on configuring Kubernetes Protection Groups, including lim
 
 ```hcl
 # ############################################################################
-# Init cluster config for helm
+# Init cluster config for helm and kubernetes providers
 # ############################################################################
 
 data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id = "xxxxxxxxx" # replace with cluster ID or name
+  admin           = true
 }
 
 # ############################################################################
-# Config providers
+# Configure providers (Helm v3 syntax)
 # ############################################################################
 
 provider "ibm" {
-  ibmcloud_api_key = "xxxxxxxxxxxx"  # pragma: allowlist secret
+  ibmcloud_api_key = var.ibmcloud_api_key # pragma: allowlist secret
+  region           = var.region
 }
 
 provider "helm" {
-  kubernetes {
+  kubernetes = {
     host                   = data.ibm_container_cluster_config.cluster_config.host
-    token                  = data.ibm_container_cluster_config.cluster_config.token
-    cluster_ca_certificate = data.ibm_container_cluster_config.cluster_config.ca_certificate
+    client_certificate     = base64decode(data.ibm_container_cluster_config.cluster_config.admin_certificate)
+    client_key             = base64decode(data.ibm_container_cluster_config.cluster_config.admin_key)
+    cluster_ca_certificate = base64decode(data.ibm_container_cluster_config.cluster_config.ca_certificate)
   }
 }
 
 provider "kubernetes" {
   host                   = data.ibm_container_cluster_config.cluster_config.host
-  token                  = data.ibm_container_cluster_config.cluster_config.token
-  cluster_ca_certificate = data.ibm_container_cluster_config.cluster_config.ca_certificate
+  client_certificate     = base64decode(data.ibm_container_cluster_config.cluster_config.admin_certificate)
+  client_key             = base64decode(data.ibm_container_cluster_config.cluster_config.admin_key)
+  cluster_ca_certificate = base64decode(data.ibm_container_cluster_config.cluster_config.ca_certificate)
 }
 
 # ############################################################################
-# Install DSC
+# Create or reference BRS instance, connection, and policies
 # ############################################################################
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"  # Replace "X.Y.Z" with a release version to lock into a specific release
-  cluster_id                    = "xxxxxxx" # replace with ID of the cluster
-  cluster_resource_group_id     = "xxxxxxx" # replace with ID of the cluster resource group
-  dsc_registration_token        = "xxxxxxx" # replace with Registration_token
-  connection_id                 = "xxxxxxx" # replace with connection ID
-  # --- B&R Instance ---
-  brs_instance_guid   = "xxxxxxx" # replace with ID of the BRS instance
-  brs_instance_region = var.region
-  brs_endpoint_type   = "public"
-  brs_tenant_id       = "xxxxxxx" # replace with tenant ID of the BRS instance
-  # --- Backup Policy ---
-  policy = {
-    name = "daily-with-monthly-retention"
+
+module "brs_instance" {
+  source  = "terraform-ibm-modules/backup-recovery/ibm"
+  version = "2.0.1"
+
+  region                    = var.region
+  resource_group_id         = var.resource_group_id
+  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
+  existing_brs_instance_crn = var.existing_brs_instance_crn
+  create_new_instance       = false
+  connection_name           = "my-cluster-connection"
+  connection_env_type       = "kRoksVpc"
+  endpoint_type             = "public"
+  policies = [{
+    name              = "daily-with-monthly-retention"
+    create_new_policy = true
     schedule = {
-      unit      = "Hours"
-      frequency = 24
+      unit          = "Hours"
+      hour_schedule = { frequency = 24 }
     }
     retention = {
       duration = 4
       unit     = "Weeks"
     }
-    use_default_backup_target = true
-  }
+  }]
+}
+
+# ############################################################################
+# Deploy DSC, register cluster, and protect workloads
+# ############################################################################
+
+module "backup_recovery" {
+  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
+  version = "X.Y.Z" # Replace "X.Y.Z" with a release version to lock into a specific release
+
+  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
+  cluster_id                = "xxxxxxx" # replace with ID of the cluster
+  cluster_resource_group_id = var.resource_group_id
+  kube_type                 = "openshift" # or "kubernetes" for IKS
+  connection_env_type       = "kRoksVpc"  # or "kIksVpc" / "kRoksClassic" / "kIksClassic"
+
+  # --- BRS Prerequisite Inputs (from module.brs_instance) ---
+  brs_endpoint_type        = "public" # or "private"
+  brs_instance_guid        = module.brs_instance.brs_instance_guid
+  brs_instance_crn         = module.brs_instance.brs_instance_crn
+  brs_tenant_id            = module.brs_instance.tenant_id
+  brs_connection_id        = module.brs_instance.connection_id
+  brs_registration_token   = module.brs_instance.registration_token
+  brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+
+  # --- Protection Groups ---
+  enable_auto_protect = false
+  protection_groups = [{
+    name        = "production-backup"
+    policy_name = "daily-with-monthly-retention"
+    objects     = [{ name = "production-namespace" }]
+  }]
 }
 ```
 
 #### Single-Shot Backup and Recovery Example
 
-This module supports **automatic recovery** that runs in the same `terraform apply` as the backup, with no manual intervention required:
+This module supports **automatic recovery** (`deployment_mode = "full_backup_recovery"`) that triggers a backup, polls for completion, and runs configured `recoveries` in the same `terraform apply`:
 
 ```hcl
 module "backup_recovery" {
   source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
   version = "X.Y.Z"
 
-  # ... cluster and BRS configuration ...
+  # ... cluster and BRS prerequisite inputs (see Usage above) ...
 
-  # Protection groups define what to backup
+  # Protection groups define what to back up
+  enable_auto_protect = false
   protection_groups = [{
     name        = "production-backup"
-    policy_name = "daily-retention"
-    objects = [{
-      name = "production-namespace"
-    }]
+    policy_name = "daily-with-monthly-retention"
+    objects     = [{ name = "production-namespace" }]
   }]
 
-  # Enable automatic recovery after backup completes
-  enable_recovery            = true
-  recovery_mode              = "same-cluster"  # or "cross-cluster"
-  wait_for_backup_completion = 30  # minutes to wait for initial backup
+  # Enable automatic backup + recovery
+  deployment_mode                 = "full_backup_recovery"
+  recovery_mode                   = "same-cluster" # or "cross-cluster"
+  backup_run_poll_timeout_minutes = 30             # minutes to wait for initial backup
 
-  # Recovery operations (triggered automatically after backup)
+  # Recovery operations (triggered automatically after backup completes)
   recoveries = [{
     name                 = "restore-production-namespace"
     snapshot_environment = "kKubernetes"
     kubernetes_params = {
       recovery_action = "RecoverNamespaces"
       objects = [{
-        snapshot_id           = "latest"  # Uses latest snapshot automatically
+        snapshot_id           = "latest" # Uses latest snapshot automatically
         protection_group_name = "production-backup"
-      }]
-    }
-  }]
-}
-```
-
-#### Same-Cluster Recovery
-
-Restore backups within the same cluster (default mode):
-
-```hcl
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"
-
-  cluster_id                    = "my-cluster"
-  cluster_resource_group_id     = "xxxx"
-  # ... other required variables ...
-
-  # Same-cluster recovery configuration
-  enable_recovery            = true
-  recovery_mode              = "same-cluster"
-  wait_for_backup_completion = 30
-
-  protection_groups = [{
-    name        = "app-backup"
-    policy_name = "daily-retention"
-    objects     = [{ name = "app-namespace" }]
-  }]
-
-  recoveries = [{
-    name                 = "restore-app"
-    snapshot_environment = "kKubernetes"
-    kubernetes_params = {
-      recovery_action = "RecoverNamespaces"
-      objects = [{
-        protection_group_name = "app-backup"
-        snapshot_id           = "latest"
       }]
     }
   }]
@@ -207,28 +207,25 @@ module "backup_recovery" {
 
 #### Cross-Cluster Recovery
 
-Restore backups from a source cluster to a different target cluster:
+To restore backups from a source cluster to a different pre-registered target cluster, set `recovery_mode = "cross-cluster"` along with `target_cluster_id`, `target_cluster_resource_group_id`, and `recover_to_new_source = true` (or use `solutions/fully-configurable` / `examples/backup-recovery-cross-cluster` for full end-to-end two-cluster orchestration):
 
 ```hcl
 module "backup_recovery" {
   source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
   version = "X.Y.Z"
 
-  # Source cluster (where backups are taken)
-  cluster_id                = "source-cluster"
-  cluster_resource_group_id = "source-rg-id"
-  # ... other required variables ...
+  # ... source cluster and BRS prerequisite inputs ...
 
-  # Cross-cluster recovery configuration
-  enable_recovery                    = true
-  recovery_mode                      = "cross-cluster"
-  target_cluster_id                  = "target-cluster"
-  target_cluster_resource_group_id   = "target-rg-id"
-  wait_for_backup_completion         = 45  # May need more time for cross-cluster
+  deployment_mode                  = "full_backup_recovery"
+  recovery_mode                    = "cross-cluster"
+  target_cluster_id                = "target-cluster-id"
+  target_cluster_resource_group_id = "target-rg-id"
+  backup_run_poll_timeout_minutes  = 45
 
+  enable_auto_protect = false
   protection_groups = [{
     name        = "production-backup"
-    policy_name = "daily-retention"
+    policy_name = "daily-with-monthly-retention"
     objects     = [{ name = "production-namespace" }]
   }]
 
@@ -241,6 +238,12 @@ module "backup_recovery" {
         protection_group_name = "production-backup"
         snapshot_id           = "latest"
       }]
+      recover_namespace_params = {
+        kubernetes_target_params = {
+          recover_to_new_source = true
+          new_source_id         = 123456 # numeric BRS source ID of the target cluster
+        }
+      }
     }
   }]
 }
@@ -250,54 +253,20 @@ module "backup_recovery" {
 
 - Target cluster must be pre-registered with the same BRS instance
 - Target cluster must have the Data Source Connector installed
-- Network connectivity must exist between source and target clusters
-- Ensure target cluster has sufficient resources for the restored workloads
+- Ensure target cluster has sufficient resources and compatible StorageClasses for the restored workloads
 
-#### Manual Recovery (Without Automatic Triggering)
+#### Backup-Only Mode (Default)
 
-To perform recovery manually without automatic triggering after backup:
-
-```hcl
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"
-
-  # ... cluster configuration ...
-
-  # Disable automatic recovery
-  enable_recovery = false
-
-  # Define recovery operations (will not execute automatically)
-  recoveries = [{
-    name                 = "manual-restore"
-    snapshot_environment = "kKubernetes"
-    kubernetes_params = {
-      recovery_action = "RecoverNamespaces"
-      objects = [{
-        snapshot_id         = "specific-snapshot-id-here"
-        protection_group_id = "pg-456"
-      }]
-    }
-  }]
-}
-```
-
-Then enable recovery when needed:
-
-```bash
-# Enable recovery in your terraform.tfvars
-echo 'enable_recovery = true' >> terraform.tfvars
-terraform apply
-```
+By default, `deployment_mode = "backup_only"` deploys the DSC, registers the cluster, and creates protection groups without triggering automatic recovery. To run recovery later, switch `deployment_mode = "full_backup_recovery"` and provide `recoveries`.
 
 ### Required IAM Access Policies
 
 You need the following permissions to run this module:
 
 - **Backup & Recovery** service
-  - `Editor` platform access
-- **VPC Infrastructure**
-  - `Editor` on security groups (for DSC outbound rules)
+  - `Editor` / `Administrator` platform access (and `Manager` service access for BRS data-plane operations)
+- **Kubernetes Service**
+  - `Editor` / `Administrator` platform access and `Manager` service access on the target cluster(s)
 - **Kubernetes Service**
   - `Editor` platform access
 

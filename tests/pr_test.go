@@ -459,6 +459,7 @@ func defaultDAIgnoreUpdates(includeTarget, includeDSCWorkerPool bool) []string {
 		"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
 		"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 		"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+		"module.source_cluster_prep.terraform_data.purge_dsc_pvc_on_destroy[0]",
 		"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
 		"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
 	}
@@ -471,6 +472,7 @@ func defaultDAIgnoreUpdates(includeTarget, includeDSCWorkerPool bool) []string {
 			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
 			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
 			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_dsc_pvc_on_destroy[0]",
 			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
 			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
 		)
@@ -697,13 +699,15 @@ func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOu
 	// Retry up to 60s to allow VPC private DNS propagation after VPEG creation.
 	var lastOut string
 	for attempt := 1; attempt <= 6; attempt++ {
+		execCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cmd := exec.CommandContext(
-			context.Background(),
+			execCtx,
 			"kubectl", "--request-timeout=15s", "--kubeconfig", kubeconfigPath,
 			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
 			"getent", "hosts", brsPrivateHost,
 		) // #nosec G204 -- arguments are test-controlled Terraform outputs and static constants
 		outBytes, execErr := cmd.CombinedOutput()
+		cancel()
 		lastOut = strings.TrimSpace(string(outBytes))
 		if execErr == nil {
 			for _, line := range strings.Split(lastOut, "\n") {

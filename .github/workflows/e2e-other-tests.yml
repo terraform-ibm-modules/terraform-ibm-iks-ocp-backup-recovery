@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_new_brs_instance:
+        description: "Opt in to COV-19 (TestRunFullyConfigurableNewBRSInstance)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   run-e2e-other-test:
@@ -67,7 +72,21 @@ jobs:
           IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
           DO_NOT_DESTROY_ON_FAILURE: ${{ inputs.do_not_destroy_on_failure }}
           RUN_ROKS_FILE_DSC: ${{ inputs.run_roks_file_dsc }}
+          RUN_NEW_BRS_INSTANCE: ${{ inputs.run_new_brs_instance }}
           TEST_REGEX: ${{ inputs.test_regex }}
           TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
         run: |
-          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_MINS:-240}m" .
+          set -euo pipefail
+          TIMEOUT_VAL="${TIMEOUT_MINS:-240}"
+          if ! [[ "${TIMEOUT_VAL}" =~ ^[0-9]+$ ]] || (( TIMEOUT_VAL < 1 || TIMEOUT_VAL > 300 )); then
+            echo "ERROR: timeout_minutes must be an integer between 1 and 300 (leaving >=60m headroom below the 360m job limit for teardown); got '${TIMEOUT_VAL}'" >&2
+            exit 1
+          fi
+          matched_tests=$(go test -list "${TEST_REGEX}" . | grep '^Test' || true)
+          if [[ -z "${matched_tests}" ]]; then
+            echo "ERROR: test_regex '${TEST_REGEX}' matched zero tests — refusing silent green exit" >&2
+            exit 1
+          fi
+          echo "Matched test(s):"
+          printf '%s\n' "${matched_tests}"
+          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_VAL}m" .

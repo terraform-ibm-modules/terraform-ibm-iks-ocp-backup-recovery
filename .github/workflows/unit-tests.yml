@@ -10,6 +10,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   terraform-unit-tests:
     name: Terraform Unit Tests
@@ -78,8 +82,10 @@ jobs:
           go-version-file: tests/go.mod
           cache-dependency-path: tests/go.sum
 
-      - name: Run go vet and pure Go unit tests
+      - name: Run go vet, standalone pr_test compile check, and pure Go unit tests
         working-directory: tests
         run: |
           go vet ./...
-          go test -v -run '^(TestExtractSchematic.*|TestBRSAPIGetWithRetry|TestValidateAdvancedPoliciesResponse)$' ./...
+          # Verify pr_test.go compiles standalone (common-dev-assets runs `go test pr_test.go`)
+          go test -run '^$' pr_test.go
+          go test -v -run '^TestUnit' ./...

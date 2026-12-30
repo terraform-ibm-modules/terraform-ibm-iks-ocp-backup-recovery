@@ -6,18 +6,23 @@ The `policies` variable is a `list(object({...}))` that defines the protection p
 
 | Policy Mode | `create_new_policy` | `schedule` | `retention` | Description |
 |---|---|---|---|---|
-| **Existing** | `false` (default) | **must be omitted / `null`** | **must be omitted / `null`** | Look up a pre-existing policy on the BRS instance by `name` (for example, `"Basic"`). |
+| **Existing** | `false` (default) | optional (ignored) | optional (ignored) | Look up a pre-existing policy on the BRS instance by `name` (for example, `"Basic"`). |
 | **Custom** | `true` | **required** | **required** | Create a new custom policy with the specified schedule, retention, and optional advanced blocks. |
 
 ### Validation Rules (Enforced at Plan Time)
 
-1. **Non-empty unique names:** Every policy must have a non-empty `name`, and policy names must be unique within `policies`.
-2. **Existing vs. Custom (`create_new_policy`):**
-   - When `create_new_policy = false` (default), both `schedule` and `retention` must be omitted/`null`.
-   - When `create_new_policy = true`, both `schedule` and `retention` must be provided.
-3. **Matching schedule sub-block:** When `schedule` is set, its sub-block must match `schedule.unit` (`Minutes` -> `minute_schedule`, `Hours` -> `hour_schedule`, `Days` -> `day_schedule`, `Weeks` -> `week_schedule`, `Months` -> `month_schedule`, `Years` -> `year_schedule`).
-4. **WORM / DataLock consistency (Rule 4b):** If `retention.data_lock_config` (WORM) is enabled on a policy, every entry in `extended_retention` on that same policy must also specify `retention.data_lock_config`.
-5. **Auto-Protect linkage:** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match the `name` of an entry in `policies`.
+1. **Custom policy requirements (`create_new_policy = true`):** Both `schedule` and `retention` must be provided.
+2. **Retention unit & schedule bounds:**
+   - `retention.unit` (and `extended_retention[*].retention.unit`) must be one of `Days`, `Weeks`, `Months`, or `Years`.
+   - When `schedule.unit == "Minutes"`, `schedule.minute_schedule.frequency` must be `>= 7`.
+3. **WORM / DataLock modes & consistency (Rule 4b):**
+   - `data_lock_config.mode` must be `"Compliance"` or `"Administrative"`.
+   - If `retention.data_lock_config` (WORM) is enabled on a policy, every entry in `extended_retention` on that same policy must also specify `retention.data_lock_config`.
+4. **Blackout window weekdays:** `blackout_window[*].day` must be a valid weekday name (`Sunday` through `Saturday`).
+5. **Run timeouts & cloud tiering cross-checks:**
+   - `run_timeouts[*].backup_type` must be one of `kRegular`, `kFull`, `kLog`, or `kSystem`.
+   - In `cascaded_targets_config.archival_targets[*].tier_settings`, `cloud_platform` must match the corresponding tiering block (`AWS` -> `aws_tiering`, `Azure` -> `azure_tiering`, `Google` -> `google_tiering`, `Oracle` -> `oracle_tiering`).
+6. **Auto-Protect linkage:** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match the `name` of an entry in `policies`.
 
 ---
 

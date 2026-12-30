@@ -692,10 +692,9 @@ module "source_backup_recovery" {
 
     enable_indexing = true
     # CSI snapshot mode requires a VolumeSnapshotClass with driver=vpc.block.csi.ibm.io
-    # to be present in the cluster before the backup runs.  If the VolumeSnapshotClass
-    # is absent the snapshot stays Pending and BRS times out with kTimeout.
-    # The resource "kubernetes_manifest" "source_vpc_block_snapshot_class" below creates
-    # that class; both levers must be set to true together for CSI snapshots to work.
+    # to be present in the cluster before the backup runs (provided by the
+    # vpc-block-csi-driver 5.2 addon enabled above). If the VolumeSnapshotClass
+    # is absent, the snapshot stays Pending and BRS times out with kTimeout.
     leverage_csi_snapshot = true
     non_snapshot_backup   = false
     volume_backup_failure = false

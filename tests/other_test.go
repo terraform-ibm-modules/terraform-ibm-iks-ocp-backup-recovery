@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,6 +50,21 @@ func destroyTerraformUnlessKeepOnFail(t *testing.T, tfOpts *terraform.Options) {
 	terraform.DestroyContext(t, context.Background(), tfOpts)
 }
 
+// cleanupTempDirUnlessKeepOnFail removes a temporary repo copy created by
+// files.CopyTerraformFolderToTemp unless preserving resources for debugging.
+func cleanupTempDirUnlessKeepOnFail(t *testing.T, dir string) {
+	if dir == "" {
+		return
+	}
+	if t.Failed() && common.DoNotDestroyOnFailure() {
+		t.Logf("DO_NOT_DESTROY_ON_FAILURE is set and test failed — preserving temp repo dir %s", dir)
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Logf("WARNING: failed to remove temp repo dir %s: %v", dir, err)
+	}
+}
+
 // runCommandCaptureStdout executes cmd while separating stdout and stderr so
 // JSON/ID stdout parsing is never polluted by CLI notices and stderr is always
 // available for diagnostics on failure.
@@ -83,13 +99,17 @@ func kubectlRunWithTimeout(timeout time.Duration, kubeconfig string, args ...str
 
 // seedPodShell runs an out-of-band shell command inside a running Deployment
 // pod after rollout (avoiding self-seeding startup commands that mask empty
-// restored PVCs).
+// restored PVCs). Bounded by an outer 60s context deadline because kubectl
+// --request-timeout only covers the initial SPDY/WebSocket upgrade.
 func seedPodShell(t *testing.T, kubeconfig, ns, deploy, container, shCmd string) {
 	t.Helper()
-	cmd := kubectlCmd(
-		kubeconfig, "-n", ns, "exec", "deployment/"+deploy, "-c", container, "--",
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(
+		ctx, "kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig,
+		"-n", ns, "exec", "deployment/"+deploy, "-c", container, "--",
 		"/bin/sh", "-c", shCmd,
-	)
+	) // #nosec G204
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		dumpNamespaceDiagnostics(t, kubeconfig, ns)
@@ -110,12 +130,14 @@ func kubectlExecReadRetry(t *testing.T, kubeconfig, ns, target, container, fileP
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		args := []string{"-n", ns, "exec", target}
+		args := []string{"--request-timeout=30s", "--kubeconfig", kubeconfig, "-n", ns, "exec", target}
 		if container != "" {
 			args = append(args, "-c", container)
 		}
 		args = append(args, "--", "cat", filePath)
-		out, err := kubectlCmd(kubeconfig, args...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		out, err := exec.CommandContext(ctx, "kubectl", args...).CombinedOutput() // #nosec G204
+		cancel()
 		lastOut = strings.TrimSpace(string(out))
 		lastErr = err
 		if err == nil {
@@ -390,18 +412,22 @@ func verifyDSCPodResolvesBRSPrivateDNS(t *testing.T, kubeconfig, brsGUID, brsReg
 	host := fmt.Sprintf("%s.private.%s.backup-recovery.cloud.ibm.com", brsGUID, brsRegion)
 	var lastOut string
 	for attempt := 1; attempt <= 6; attempt++ {
-		out, err := exec.Command(
-			"kubectl", "--request-timeout=15s", "--kubeconfig", kubeconfig,
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		out, err := exec.CommandContext(
+			ctx, "kubectl", "--request-timeout=15s", "--kubeconfig", kubeconfig,
 			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
 			"getent", "hosts", host,
 		).CombinedOutput() // #nosec G204
+		cancel()
 		lastOut = strings.TrimSpace(string(out))
 		if err == nil {
 			for _, line := range strings.Split(lastOut, "\n") {
 				fields := strings.Fields(line)
-				if len(fields) > 0 && (strings.HasPrefix(fields[0], "10.") || strings.HasPrefix(fields[0], "172.") || strings.HasPrefix(fields[0], "192.168.")) {
-					t.Logf("Verified VPE private DNS inside dsc-0: %s -> %s", host, fields[0])
-					return nil
+				if len(fields) > 0 {
+					if ip := net.ParseIP(fields[0]); ip != nil && ip.IsPrivate() {
+						t.Logf("Verified VPE private DNS inside dsc-0: %s -> %s", host, fields[0])
+						return nil
+					}
 				}
 			}
 		}
@@ -2581,6 +2607,7 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 
 	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
@@ -2635,6 +2662,7 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 
 	const dscNS = "ibm-brs-data-source-connector"
@@ -3369,6 +3397,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 
 	policyName := fmt.Sprintf("%s-day2-policy", prefix)
@@ -3610,6 +3639,7 @@ spec:
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 	scriptsDir := filepath.Join(tempRepoDir, "scripts")
 
@@ -4043,6 +4073,7 @@ data:
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 	scriptsDir := filepath.Join(tempRepoDir, "scripts")
 
@@ -4987,20 +5018,8 @@ spec:
 
 	// Write marker files out-of-band via kubectl exec after rollout (instead of container
 	// startup commands) so an empty restored PVC cannot falsely pass by re-creating them.
-	for _, seed := range []struct {
-		deploy string
-		path   string
-		marker string
-	}{
-		{deploy: "iks-block-app", path: "/data/block.txt", marker: blockMarker},
-		{deploy: "iks-file-app", path: "/shared/file.txt", marker: fileMarker},
-	} {
-		seedOut, seedErr := kubectlCmd(kubeconfig, "-n", sourceNS, "exec", "deployment/"+seed.deploy, "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > %s", seed.marker, seed.path)).CombinedOutput()
-		if seedErr != nil {
-			dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
-		}
-		require.NoError(t, seedErr, "Failed seeding %s in %s/%s: %s", seed.path, sourceNS, seed.deploy, string(seedOut))
-	}
+	seedPodFile(t, kubeconfig, sourceNS, "iks-block-app", "app", "/data/block.txt", blockMarker)
+	seedPodFile(t, kubeconfig, sourceNS, "iks-file-app", "app", "/shared/file.txt", fileMarker)
 
 	options := newDASchematicOptions(t, "fc-iksdsc", iksRegion, false, true)
 
@@ -5188,14 +5207,11 @@ spec:
 	require.NoError(t, err, "Source hook-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
 
 	// Write base.txt out-of-band after rollout so an empty restored PVC cannot re-create it on boot.
-	seedOut, seedErr := kubectlCmd(kubeconfig, "-n", sourceNS, "exec", "deployment/hook-app", "-c", "app", "--", "/bin/sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/base.txt", baseMarker)).CombinedOutput()
-	if seedErr != nil {
-		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
-	}
-	require.NoError(t, seedErr, "Failed seeding /data/base.txt in %s/hook-app: %s", sourceNS, string(seedOut))
+	seedPodFile(t, kubeconfig, sourceNS, "hook-app", "app", "/data/base.txt", baseMarker)
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
+	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	scriptsDir := filepath.Join(tempRepoDir, "scripts")
 	harnessDir := filepath.Join(tempRepoDir, "tests", "fixtures", "restore-hooks")
 

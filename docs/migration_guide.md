@@ -1,9 +1,30 @@
 # Migration Guide
 
-This guide covers upgrading to the new major version of `terraform-ibm-iks-ocp-backup-recovery` and the `solutions/fully-configurable` Deployable Architecture (DA).
+This guide covers upgrading `terraform-ibm-iks-ocp-backup-recovery` and the `solutions/fully-configurable` Deployable Architecture (DA) across major releases.
 
+## Upgrading to v5.0.0 (from v4.x)
 
-## Summary of breaking changes
+### Summary of breaking and behavioral changes
+
+1. **IBM Cloud Provider minimum version.** The minimum required IBM Cloud provider version is now `>= 2.12.0, < 3.0.0` (exact pin `2.12.0` in `solutions/fully-configurable`) to support IBM BaaS 7.3.13 features (`label_names`, `cluster_scoped_resource_inclusion_policy`, `upgrade_mode`, `restore_hooks`, `ibm_backup_recovery_kubernetes_component_upgrade_action`, and `ibm_backup_recovery_connectors_metadata`).
+2. **Breaking type change on `label_ids` and `exclude_label_ids` (Root & DA).** In `protection_groups[*]`, `label_ids` and `exclude_label_ids` changed from `list(number)` to 2D `list(list(number))` (inner list = AND, outer list = OR) to match `ibm` provider `v2.12.0`. Update existing callers from `[123, 456]` to `[[123, 456]]`, or migrate to `label_names` / `exclude_label_names`.
+3. **Changed default for `source_cluster_config_endpoint_type` / `target_cluster_config_endpoint_type` (DA).** Both now default to `"default"` (previously `"private"`), automatically using the cluster's public endpoint when enabled and falling back to private on private-only clusters. **Dual-endpoint clusters (public + private)** will switch kubeconfig access and BRS `cluster_endpoint` registration from private to public unless you explicitly pin `"private"`, `"vpe"`, or `"link"`. (In the root module, `cluster_config_endpoint_type` values `"vpe"` and `"link"` also now prefer the private endpoint URL alongside `"private"`.)
+4. **New validation on `auto_protect_policy_name` (DA).** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = "Basic", create_new_policy = false }`).
+5. **Output `protection_sources` marked `sensitive = true` (Root).** Because BRS protection-source payloads can carry cluster/tenant metadata, `output "protection_sources"` is now marked `sensitive = true`. Consumers reading it in non-sensitive contexts must wrap references in `nonsensitive(...)` or mark downstream outputs sensitive.
+6. **New preconditions on split-stage tagging, registration token, and unresolved protection-group objects (Root).**
+   - `ibm_resource_tag.cluster_brs_tag` now enforces a precondition requiring `cluster_crn` when `add_cluster_tags = true` and cluster infra prep is skipped (`execution_stage = "brs_management"` or `"custom"` with `enable_cluster_infra_prep = false`). Either pass `cluster_crn` or set `add_cluster_tags = false` (cross-account DA deployments now disable `add_cluster_tags` automatically).
+   - `ibm_backup_recovery_source_registration.source_registration` now enforces a precondition requiring non-empty `brsagent_token` when `execution_stage = "brs_management"` (or `"custom"` without DSC Helm deployment).
+   - `ibm_backup_recovery_protection_group.protection_group` now fails a precondition if a non-plain `objects[*].name` entry (one with per-object overrides) does not resolve to any discovered namespace in BRS, instead of silently dropping it.
+7. **State migration & recovery lifecycle changes (DA).**
+   - `ibm_container_addons.source_cluster_addons` is safely detached from state via `removed { lifecycle { destroy = false } }` and replaced by `ibm_container_addons.source_vpc_block_csi_addon` (`manage_all_addons = false`) so existing addons (`openshift-data-foundation`, `vpc-file-csi-driver`, etc.) are never modified or removed.
+   - Legacy `ibm_backup_recovery.recovery` state entries are safely detached via `removed { lifecycle { destroy = false } }`.
+   - For **Auto-Protect `full_backup_recovery`** workspaces (`recovery_pg_name == null`), `terraform_data.wait_for_backup` now keys `triggers_replace` on `source_registration_id`, causing a **one-time replacement and recovery run** on the first apply after upgrading (and eliminating duplicate Apply #2 recoveries thereafter). Explicit-PG workspaces see no replacement.
+   - `terraform_data.wait_for_recovery_completion` no longer swallows explicit BRS failures (`Failed` / `Canceled` / API errors now fail `terraform apply`, while polling timeouts continue gracefully via `ALLOW_TIMEOUT_CONTINUE = "true"`).
+   - `module.target_cluster_prep` now receives `dsc_worker_pool_zones` and `dsc_pod_*` sizing inputs; cross-cluster workspaces using non-default values will reconcile the target DSC pool and Helm values on upgrade.
+
+## Upgrading to v4.0.0 (from v3.x)
+
+### Summary of breaking changes
 
 1. **The root module no longer creates the BRS instance.** Create the BRS instance first with `terraform-ibm-modules/backup-recovery/ibm`, then pass its outputs to this module.
 2. **Root module inputs removed.** Several inputs were removed. See [Root module variables](#root-module-variables).
@@ -11,10 +32,6 @@ This guide covers upgrading to the new major version of `terraform-ibm-iks-ocp-b
 4. **Root module outputs removed.** `brs_vpe_ips` and `s2s_auth_policies` are no longer output by the root module.
 5. **Provider alias removed.** `configuration_aliases = [ibm.cluster]` was removed from the root module's `version.tf`.
 6. **Execution stages.** The new `execution_stage` input (`cluster_prep`, `brs_management`, `all`, `custom`) splits the work into stages.
-7. **IBM Cloud Provider minimum version.** The minimum required IBM Cloud provider version is now `>= 2.12.0, < 3.0.0` (exact pin `2.12.0` in `solutions/fully-configurable`) to support IBM BaaS 7.3.13 features (`label_names`, `cluster_scoped_resource_inclusion_policy`, `upgrade_mode`, `restore_hooks`, `ibm_backup_recovery_kubernetes_component_upgrade_action`, and `ibm_backup_recovery_connectors_metadata`).
-8. **Breaking type change on `label_ids` and `exclude_label_ids` (Root & DA).** In `protection_groups[*]`, `label_ids` and `exclude_label_ids` changed from `list(number)` to 2D `list(list(number))` (inner list = AND, outer list = OR) to match `ibm` provider `v2.12.0`. Update existing callers from `[123, 456]` to `[[123, 456]]`, or migrate to `label_names` / `exclude_label_names`.
-9. **New validation on `auto_protect_policy_name` (DA).** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = "Basic", create_new_policy = false }`).
-10. **Output `protection_sources` marked `sensitive = true` (Root).** Because BRS protection-source payloads can carry cluster/tenant metadata, `output "protection_sources"` is now marked `sensitive = true`. Consumers reading it in non-sensitive contexts must wrap references in `nonsensitive(...)` or mark downstream outputs sensitive.
 
 ## Step 1: Create the BRS instance
 
@@ -36,10 +53,10 @@ module "brs_instance" {
 | `brs_tenant_id` | `module.brs_instance.tenant_id` |
 | `brs_connection_id` | `module.brs_instance.connection_id` |
 | `brs_registration_token` | `module.brs_instance.registration_token` |
-| `brs_instance_public_url` | `module.brs_instance.brs_instance.extensions["endpoints.public"]` |
-| `brs_instance_private_url` | `module.brs_instance.brs_instance.extensions["endpoints.private"]` |
+| `brs_instance_public_url` | `nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])` |
+| `brs_instance_private_url` | `nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])` |
 | `resolved_policy_ids` | `module.brs_instance.resolved_policy_ids` |
-| `brs_connector_metadata` | `module.brs_instance.brs_connector_metadata` |
+| `brs_connector_metadata` | `module.brs_instance.brs_connector_metadata` *(pass `[]` for `execution_stage = "all"` or `null` for `"cluster_prep"` when provisioning a brand-new BRS instance in the same apply so Helm v3 OCI chart version remains plan-time known)* |
 
 Set `brs_endpoint_type` to `"public"` or `"private"` to choose which URL is used.
 
@@ -48,7 +65,7 @@ Set `brs_endpoint_type` to `"public"` or `"private"` to choose which URL is used
 Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes to be aware of:
 
 - **Registration token rotation is disabled by default (`v2.0.0` breaking change):** `token_rotation_hours` now defaults to `null`. On the first apply after upgrading from `1.x`, Terraform will destroy `time_rotating.token_rotation`, replace `terraform_data.token_rotation_trigger`, and replace `ibm_backup_recovery_connection_registration_token.registration_token` once (which causes a one-time in-place update of `helm_release.data_source_connector` and a no-op replace of `terraform_data.purge_stale_dsc_pvc` while the live DSC pod remains intact). To retain the previous automatic rotation behavior, explicitly set `token_rotation_hours` to a value between `1` and `23` on `module.brs_instance`.
-- **Plan-time DSC chart discovery via `brs_connector_metadata` (`v2.0.1`):** Pass `brs_connector_metadata = module.brs_instance.brs_connector_metadata` into this module so DSC Helm chart version discovery resolves alongside the BRS instance at plan time (avoiding a duplicate `connectors_metadata` lookup inside this module). If upgrading from `v1.13.0` or `v2.0.0`, note that the output was renamed from `k8s_connector_info_list` to `brs_connector_metadata` in `v2.0.1`.
+- **Plan-time DSC chart discovery via `brs_connector_metadata` (`v2.0.1`):** For existing BRS instances, pass `brs_connector_metadata = module.brs_instance.brs_connector_metadata` into this module so DSC Helm chart version discovery resolves alongside the BRS instance at plan time (avoiding a duplicate `connectors_metadata` lookup inside this module). When creating a **new** BRS instance in the same apply, pass `[]` (for `execution_stage = "all"`) or `null` (for `execution_stage = "cluster_prep"`), or set `dsc_chart_uri` explicitly, so `helm_release.version` stays known at plan time. If upgrading from `v1.13.0` or `v2.0.0`, note that the output was renamed from `k8s_connector_info_list` to `brs_connector_metadata` in `v2.0.1`.
 
 ## Root module variables
 
@@ -96,10 +113,10 @@ Upgrading the BRS instance module from `1.x` to `2.0.1` introduces two changes t
     ```
   - **Added:** `label_names` and `exclude_label_names` (`list(list(string))`) for name-based label selection (e.g. `[["kubernetes.io/metadata.name:my-app-ns"]]`).
   - **Added:** `cluster_scoped_resource_inclusion_policy` (`kIncludeAll`, `kExcludeAll`, `kDependentOnly`, or `kGranularSelection`).
-  - **Added:** `source_id` (`optional(number)`) for registering protection groups when `enable_brs_registration = false` in `execution_stage = "custom"`. Plain name-only `objects` entries (no `id` or per-object overrides) are automatically translated to `label_names` (`kubernetes.io/metadata.name:<name>`) whenever a `source_id` is available (managed `source_registration` or explicit `pg.source_id`); in split-stage `custom` mode with `enable_brs_registration = false` and `source_id = null`, plain `objects` remain in `objects` and resolve by name.
+  - **Added:** `source_id` (`optional(number)`) for registering protection groups when `enable_brs_registration = false` in `execution_stage = "custom"`. Plain name-only `objects` entries (no `id` or per-object overrides) are automatically translated to `label_names` (`kubernetes.io/metadata.name:<name>`) whenever a `source_id` is available and `label_ids` is empty; in split-stage `custom` mode with `enable_brs_registration = false` and `source_id = null`, or when `label_ids` is set, plain `objects` remain in `objects` and resolve strictly against discovered namespaces (`namespace_name_to_id`).
   - **Validation guard:** `objects[*].exclude_pvcs` is now rejected at plan time with a clear validation error because `ibm` provider `v2.12.0` marks `exclude_pvcs.id` and `exclude_pvcs.name` as computed-only (`IBM-Cloud/terraform-provider-ibm#7163`). Use `include_pvcs` or `exclude_params` instead.
-  - **Day-2 updates enabled:** `ibm_backup_recovery_protection_group.protection_group` now narrows `lifecycle.ignore_changes` to specific API-computed/server-normalized fields (`objects`, `include_params`, `exclude_params`, `perform_source_side_deduplication`, `snapshot_timeout_seconds`, `source_id`) instead of ignoring the entire `kubernetes_params` block, so day-2 changes to `label_names`, `exclude_label_names`, `cluster_scoped_resource_inclusion_policy`, and snapshot/CSI flags apply cleanly.
-- **Classic HA multi-zone DSC validation:** When `create_dsc_worker_pool = true` with `dsc_worker_pool_zones > 1` on Classic clusters (`kIksClassic` / `kRoksClassic`), `dsc_replicas` must be `>= dsc_worker_pool_zones` and an explicit non-regional-incompatible `dsc_storage_class` must be set (default `ibmc-block-gold` is zonal and incompatible with multi-zone Classic HA DSC).
+  - **Day-2 updates enabled:** `ibm_backup_recovery_protection_group.protection_group` now narrows `lifecycle.ignore_changes` to specific API-computed/server-normalized fields (`objects`, `include_params`, `exclude_params`, `perform_source_side_deduplication`, `snapshot_timeout_seconds`, `source_id`) instead of ignoring the entire `kubernetes_params` block, so day-2 changes to `label_names`, `exclude_label_names`, `cluster_scoped_resource_inclusion_policy`, and snapshot/CSI flags apply cleanly. Note: existing workspaces upgraded from `v4.x` with plain name-only `objects` entries will plan an in-place update adding the auto-translated `label_names` entry while legacy `objects` remains ignored in state.
+- **Multi-zone DSC worker pool validations:** When `create_dsc_worker_pool = true`, `dsc_replicas` must be `>= dsc_worker_pool_zones` (applies to both VPC and Classic). On Classic clusters (`kIksClassic` / `kRoksClassic`) with `dsc_worker_pool_zones > 1`, an explicit `dsc_storage_class` must also be set because the default `ibmc-block-silver` class is zonal (`ibmc-block-silver-<zone-0>`) and cannot bind PVCs across multiple Classic zones.
 - **`recoveries[*].kubernetes_params.recover_namespace_params`**
   - **Added:** `kubernetes_target_params.objects[*].restore_hooks` (pre/post recovery hooks with `post_hook_error_policy` in `kFail`/`kContinue`, non-empty `label_selector`, `pre_recovery_hook_timeout_secs` in `31..10800`, and `wait_timeout_secs` disallowed when `wait_for_ready = false`).
   - **Added:** `kubernetes_target_params.rename_recovered_namespaces_params` (`prefix`, `suffix`) and `kubernetes_target_params.recover_cluster_scoped_resources`.
@@ -132,7 +149,7 @@ New target-cluster inputs: `target_cluster_region`, `target_kube_type`, `target_
 New in this release:
 
 - `manage_vpc_block_csi_addon` (default `true`). Set to `false` if you manage the `vpc-block-csi-driver` addon outside this module. Note: `ibm_container_addons.source_vpc_block_csi_addon` replaces the legacy `ibm_container_addons.source_cluster_addons` resource (which is safely dropped from state via a `removed { lifecycle { destroy = false } }` block) and sets `manage_all_addons = false` so it only manages `vpc-block-csi-driver` without disturbing or uninstalling existing cluster addons such as `openshift-data-foundation` or `vpc-file-csi-driver`.
-- `brs_service_endpoints` (default `"public-and-private"`). Controls which service endpoints (`"public"`, `"private"`, or `"public-and-private"`) are enabled when creating a new BRS instance.
+- `install_required_binaries` (default `true`). Set to `false` on air-gapped or pre-baked runners where `jq`, `kubectl`, `ibmcloud`, and the `br`/`ks` plugins are already installed (`install-binaries.sh` also fast-exits automatically when all required tools and plugins are already present on `PATH`).
 - `vpc_block_csi_driver_version` (default `5.2`).
 - `datamover_tolerations` (default `[{ operator = "Exists" }]`). Tolerations applied to the `cohesity-dm` DaemonSet so it can schedule on tainted worker nodes.
 - `datamover_service_type` (default `kHostPort`) and `datamover_hostport_number` (default `33769`).
@@ -163,11 +180,13 @@ New in this release:
 | Output | Change |
 |---|---|
 | `protection_sources` (root module) | Marked `sensitive = true`. |
+| `target_cluster_registration_id`, `target_cluster_connection_id` (DA) | Now populated in `connected_component` mode as well as cross-cluster `full_backup_recovery` (previously `null` in `connected_component`). |
 
 ### Added
 
 | New output | Description |
 |---|---|
+| `dsc_storage_class` (root module) | Resolved StorageClass used for Data Source Connector PVCs. |
 | `kubernetes_component_upgrade_message` (root module & DA) | Result message returned by `ibm_backup_recovery_kubernetes_component_upgrade_action` when `approve_kubernetes_component_upgrade = true`. |
 
 ## Validate

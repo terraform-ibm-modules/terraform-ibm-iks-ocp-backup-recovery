@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExtractSchematicStringOutput(t *testing.T) {
+func TestUnitExtractSchematicStringOutput(t *testing.T) {
 	outputs := map[string]interface{}{
 		"wrapped_string": map[string]interface{}{
 			"value":     "guid-1234",
@@ -41,7 +41,7 @@ func TestExtractSchematicStringOutput(t *testing.T) {
 	assert.Equal(t, "", extractSchematicStringOutput(nil, "wrapped_string"))
 }
 
-func TestExtractSchematicMapOutput(t *testing.T) {
+func TestUnitExtractSchematicMapOutput(t *testing.T) {
 	outputs := map[string]interface{}{
 		"wrapped_map": map[string]interface{}{
 			"value": map[string]interface{}{
@@ -68,7 +68,7 @@ func TestExtractSchematicMapOutput(t *testing.T) {
 	assert.Equal(t, map[string]string{}, extractSchematicMapOutput(nil, "wrapped_map"))
 }
 
-func TestBRSAPIGetWithRetry(t *testing.T) {
+func TestUnitBRSAPIGetWithRetry(t *testing.T) {
 	t.Run("retries 503 and 429 then succeeds", func(t *testing.T) {
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +127,7 @@ func TestBRSAPIGetWithRetry(t *testing.T) {
 	})
 }
 
-func TestValidateAdvancedPoliciesResponse(t *testing.T) {
+func TestUnitValidateAdvancedPoliciesResponse(t *testing.T) {
 	const advName = "ocp-pol-abc-adv-policy"
 	const guid = "e0c89382-56e2-453f-906e-a2b91a60f19a"
 
