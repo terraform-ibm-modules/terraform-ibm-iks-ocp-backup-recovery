@@ -58,6 +58,10 @@ assert_eq "get_ibmcloud_api_endpoint prod" "cloud.ibm.com" \
   "$(get_ibmcloud_api_endpoint "abc.us-south.backup-recovery.cloud.ibm.com")"
 assert_eq "get_ibmcloud_api_endpoint test" "test.cloud.ibm.com" \
   "$(get_ibmcloud_api_endpoint "abc.us-east.backup-recovery.test.cloud.ibm.com")"
+assert_eq "get_ibmcloud_api_endpoint private prod" "private.cloud.ibm.com" \
+  "$(get_ibmcloud_api_endpoint "abc.private.us-south.backup-recovery.cloud.ibm.com")"
+assert_eq "get_ibmcloud_api_endpoint private test" "private.test.cloud.ibm.com" \
+  "$(get_ibmcloud_api_endpoint "abc.private.us-east.backup-recovery.test.cloud.ibm.com")"
 
 # retry_cmd succeeds on attempt 2
 RETRY_TMP=$(mktemp)
@@ -279,7 +283,100 @@ if [[ -f "$DEL_MARKER" ]] && grep -q "RECLAIMPOLICY=Retain" <<< "$DESTROY_OUT"; 
 else
   fail "purge-stale-dsc-pvc destroy did not delete PVC or warn on Retain PV"
 fi
-rm -rf "$MOCK_DIR" "$DEL_MARKER"
+
+# 5d. Pre-install with HA pod dsc-1 live (dsc-0 absent) -> preserves PVCs
+rm -f "$DEL_MARKER"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get pods"*) echo "dsc-1   Running" ;;
+  *"delete pvc"*) touch "$DEL_MARKER" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/purge-stale-dsc-pvc.sh" ibm-brs-data-source-connector dsc >/dev/null 2>&1
+if [[ ! -f "$DEL_MARKER" ]]; then
+  pass "purge-stale-dsc-pvc preserves PVCs when HA pod dsc-1 is live"
+else
+  fail "purge-stale-dsc-pvc deleted PVC while HA pod dsc-1 was live"
+fi
+
+# 5e. Pre-install with 0 pods but StatefulSet or deployed Helm secret present -> preserves PVCs
+rm -f "$DEL_MARKER"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get pods"*) echo "" ;;
+  *"get statefulset"*) echo "statefulset.apps/dsc" ;;
+  *"delete pvc"*) touch "$DEL_MARKER" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/purge-stale-dsc-pvc.sh" ibm-brs-data-source-connector dsc >/dev/null 2>&1
+if [[ ! -f "$DEL_MARKER" ]]; then
+  pass "purge-stale-dsc-pvc preserves PVCs when StatefulSet exists"
+else
+  fail "purge-stale-dsc-pvc deleted PVC while StatefulSet existed"
+fi
+
+rm -f "$DEL_MARKER"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get pods"*) echo "" ;;
+  *"get statefulset"*) echo "" ;;
+  *"get secret"*) echo "secret/sh.helm.release.v1.dsc.v1" ;;
+  *"delete pvc"*) touch "$DEL_MARKER" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/purge-stale-dsc-pvc.sh" ibm-brs-data-source-connector dsc >/dev/null 2>&1
+if [[ ! -f "$DEL_MARKER" ]]; then
+  pass "purge-stale-dsc-pvc preserves PVCs when deployed Helm release secret exists"
+else
+  fail "purge-stale-dsc-pvc deleted PVC while deployed Helm release secret existed"
+fi
+
+# 5f. Pre-install kubectl API error -> fails closed (non-zero exit, zero deletions)
+rm -f "$DEL_MARKER"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get pods"*) echo "Unable to connect to the server: dial tcp timeout" >&2; exit 1 ;;
+  *"delete pvc"*) touch "$DEL_MARKER" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/purge-stale-dsc-pvc.sh" ibm-brs-data-source-connector dsc >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -ne 0 && ! -f "$DEL_MARKER" ]]; then
+  pass "purge-stale-dsc-pvc fails closed on kubectl error without deleting PVCs"
+else
+  fail "purge-stale-dsc-pvc did not fail closed on kubectl error (rc=${rc})"
+fi
+
+# 5g. Pre-install deletes ONLY matched primary-vol-dsc-* PVC names (not unrelated PVCs)
+DEL_ARGS_FILE=$(mktemp)
+rm -f "$DEL_ARGS_FILE"
+cat > "$MOCK_DIR/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get pods"*) echo "" ;;
+  *"get statefulset"*) echo "" ;;
+  *"get secret"*) echo "" ;;
+  *"get pvc"*) printf "persistentvolumeclaim/primary-vol-dsc-0\npersistentvolumeclaim/other-app-pvc\n" ;;
+  *"delete pvc"*) echo "\$*" > "$DEL_ARGS_FILE" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/purge-stale-dsc-pvc.sh" ibm-brs-data-source-connector dsc >/dev/null 2>&1
+DEL_ARGS=$(cat "$DEL_ARGS_FILE" 2>/dev/null || echo "")
+if grep -q "primary-vol-dsc-0" <<< "$DEL_ARGS" && ! grep -q "other-app-pvc" <<< "$DEL_ARGS" && ! grep -q -- "-l app.kubernetes.io/instance=" <<< "$DEL_ARGS"; then
+  pass "purge-stale-dsc-pvc deletes only matched primary-vol-dsc-* PVC names"
+else
+  fail "purge-stale-dsc-pvc unexpected delete args: ${DEL_ARGS}"
+fi
+rm -rf "$MOCK_DIR" "$DEL_MARKER" "$DEL_ARGS_FILE"
 
 ###############################################################################
 # 6. scripts/patch-datamover-tolerations.sh (COV-10)
@@ -1326,6 +1423,146 @@ PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/delete_auto_protect_pg.sh" \
 unset IBMCLOUD_API_KEY
 assert_eq "delete_auto_protect_pg transient pg_pause error exits 0" "0" "$rc"
 assert_eq "delete_auto_protect_pg still deletes PG after transient pg_pause error" "111:222:333" "$(cat "$DELETED_PG_FILE" 2>/dev/null || echo '')"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 11. scripts/wait-for-source-discovery.sh & scripts/wait-for-deregistration.sh
+###############################################################################
+echo "=== Testing wait-for-source-discovery.sh & wait-for-deregistration.sh ==="
+
+MOCK_DIR=$(make_mock_env)
+HOME_LOG="${MOCK_DIR}/ibmcloud_home.log"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+echo "\${IBMCLOUD_HOME:-}" >> "${HOME_LOG}"
+cmd="\$*"
+case "\$cmd" in
+  "login "*) exit 0 ;;
+  "backup-recovery config set "*) exit 0 ;;
+  "backup-recovery protection-source registration-get "*)
+    echo "WARNING: Plugin update available" >&2
+    printf '{"authenticationStatus":"Finished"}\n' ;;
+  "backup-recovery protection-source list "*)
+    echo "WARNING: Notice on stderr" >&2
+    printf '{"protectionSources":[{"nodes":[{"id":1}]}]}\n' ;;
+  "backup-recovery protection-source registrations-list "*)
+    echo "WARNING: Notice on stderr" >&2
+    printf '{"registrations":[]}\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait-for-source-discovery.sh" \
+  "us-south" "tenant1/" "42" "inst.private.us-south.backup-recovery.cloud.ibm.com" 10 1 >/dev/null 2>&1 || rc=$?
+assert_eq "wait-for-source-discovery ignores CLI stderr noise and exits 0" "0" "$rc"
+DISC_HOME=$(head -n1 "$HOME_LOG" 2>/dev/null || echo "")
+if [[ -n "$DISC_HOME" && "$DISC_HOME" != "${HOME}" ]]; then
+  pass "wait-for-source-discovery uses isolated IBMCLOUD_HOME"
+else
+  fail "wait-for-source-discovery did not isolate IBMCLOUD_HOME (got: '${DISC_HOME}')"
+fi
+
+: > "$HOME_LOG"
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait-for-deregistration.sh" \
+  "us-south" "tenant1/" "inst.private.us-south.backup-recovery.cloud.ibm.com" "conn-1" "https://cluster.example" 10 1 >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait-for-deregistration ignores CLI stderr noise and exits 0" "0" "$rc"
+DEREG_HOME=$(head -n1 "$HOME_LOG" 2>/dev/null || echo "")
+if [[ -n "$DEREG_HOME" && "$DEREG_HOME" != "${HOME}" ]]; then
+  pass "wait-for-deregistration uses isolated IBMCLOUD_HOME"
+else
+  fail "wait-for-deregistration did not isolate IBMCLOUD_HOME (got: '${DEREG_HOME}')"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 12. scripts/trigger_backup_run.sh (portable loops & kSuccess/kWarning/kFailure)
+###############################################################################
+echo "=== Testing scripts/trigger_backup_run.sh ==="
+
+MOCK_DIR=$(make_mock_env)
+POST_MARKER="${MOCK_DIR}/post_called"
+
+# 12a. Empty runs[] -> triggers POST cleanly with zero bogus Run[0]/Run[-1] iterations
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-1"}\n'
+elif [[ "\$args" == *"-X GET"* ]]; then
+  printf '{"runs":[]}\n200\n'
+elif [[ "\$args" == *"-X POST"* ]]; then
+  touch "${POST_MARKER}"
+  printf '{"id":"run-1"}\n200\n'
+fi
+EOF
+chmod +x "$MOCK_DIR/curl"
+
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+TRIG_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/trigger_backup_run.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-1" "tenant1/::1:2:3" 2>&1) || rc=$?
+assert_eq "trigger_backup_run empty runs[] exits 0" "0" "$rc"
+if [[ -f "$POST_MARKER" ]] && ! grep -q "Run\[0\]" <<< "$TRIG_OUT" && ! grep -q "Run\[-1\]" <<< "$TRIG_OUT"; then
+  pass "trigger_backup_run empty runs[] triggers POST without bogus seq iterations"
+else
+  fail "trigger_backup_run empty runs[] failed or ran bogus iterations: ${TRIG_OUT}"
+fi
+
+# 12b. Terminal kSuccess / kWarning / kFailure statuses are NOT treated as active
+for term_status in kSuccess kWarning kFailure; do
+  rm -f "$POST_MARKER"
+  cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-1"}\n'
+elif [[ "\$args" == *"-X GET"* ]]; then
+  printf '{"runs":[{"status":"${term_status}","archivalInfo":{"archivalTargetResults":[]}}]}\n200\n'
+elif [[ "\$args" == *"-X POST"* ]]; then
+  touch "${POST_MARKER}"
+  printf '{"id":"run-2"}\n200\n'
+fi
+EOF
+  chmod +x "$MOCK_DIR/curl"
+  rc=0
+  PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/trigger_backup_run.sh" \
+    "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-1" "tenant1/::1:2:3" >/dev/null 2>&1 || rc=$?
+  if [[ "$rc" -eq 0 && -f "$POST_MARKER" ]]; then
+    pass "trigger_backup_run treats ${term_status} as terminal and triggers POST"
+  else
+    fail "trigger_backup_run falsely treated ${term_status} as active (rc=${rc})"
+  fi
+done
+
+# 12c. Active kRunning status skips POST
+rm -f "$POST_MARKER"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-1"}\n'
+elif [[ "\$args" == *"-X GET"* ]]; then
+  printf '{"runs":[{"status":"kRunning","archivalInfo":{"archivalTargetResults":[]}}]}\n200\n'
+elif [[ "\$args" == *"-X POST"* ]]; then
+  touch "${POST_MARKER}"
+  printf '{"id":"run-3"}\n200\n'
+fi
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/trigger_backup_run.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant1/" "public" "inst-1" "tenant1/::1:2:3" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+if [[ "$rc" -eq 0 && ! -f "$POST_MARKER" ]]; then
+  pass "trigger_backup_run skips POST when kRunning run is active"
+else
+  fail "trigger_backup_run should have skipped POST on kRunning (rc=${rc})"
+fi
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

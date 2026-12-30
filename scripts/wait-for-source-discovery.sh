@@ -58,6 +58,9 @@ echo "timeout=${TIMEOUT_S}s  poll=${POLL_S}s" >&2
 # ---------------------------------------------------------------------------
 # Login + set BRS service URL (same pattern as delete_auto_protect_pg.sh)
 # ---------------------------------------------------------------------------
+init_isolated_ibmcloud_home
+err_file="${ISOLATED_IBMCLOUD_HOME}/cli_err.log"
+
 IBMCLOUD_API_ENDPOINT=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
 echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${IBMCLOUD_API_ENDPOINT})..." >&2
 retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q >&2  # pragma: allowlist secret
@@ -75,8 +78,9 @@ while (( elapsed < TIMEOUT_S )); do
   raw=$(ibmcloud backup-recovery protection-source registration-get \
     --id "${REGISTRATION_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || {
+    --output json -q 2>"${err_file}") || {
       echo "[${elapsed}s] registration-get failed — retrying in ${POLL_S}s" >&2
+      [ -s "${err_file}" ] && cat "${err_file}" >&2
       sleep "${POLL_S}"
       (( elapsed += POLL_S )) || true
       continue
@@ -125,8 +129,9 @@ while (( elapsed2 < CHILDREN_TIMEOUT_S )); do
     --xibm-tenant-id "${TENANT}" \
     --environments "kKubernetes" \
     --id "${REGISTRATION_ID}" \
-    --output json -q 2>&1) || {
+    --output json -q 2>"${err_file}") || {
       echo "[${elapsed2}s] protection-source list failed — retrying in ${CHILDREN_POLL_S}s" >&2
+      [ -s "${err_file}" ] && cat "${err_file}" >&2
       sleep "${CHILDREN_POLL_S}"
       (( elapsed2 += CHILDREN_POLL_S )) || true
       continue

@@ -283,13 +283,16 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 	return nil
 }
 
-// setupTerraform provisions a temporary copy of realTerraformDir, applies it,
-// and returns the options. Optional extraVars are merged into the base vars
-// (prefix, region, resource_group) before the apply — use this when the target
-// stack declares additional variables (e.g. existing_brs_instance_crn).
-func setupTerraform(t *testing.T, prefix, realTerraformDir string, extraVars ...map[string]interface{}) *terraform.Options {
+// setupTerraformE provisions a temporary copy of realTerraformDir, applies it,
+// and returns the options or an error without calling t.FailNow(), making it
+// safe to invoke from child goroutines. Optional extraVars are merged into the
+// base vars (prefix, region, resource_group) before the apply — use this when
+// the target stack declares additional variables (e.g. existing_brs_instance_crn).
+func setupTerraformE(t *testing.T, prefix, realTerraformDir string, extraVars ...map[string]interface{}) (*terraform.Options, error) {
 	tempTerraformDir, err := files.CopyTerraformFolderToTemp(realTerraformDir, prefix)
-	require.NoError(t, err, "Failed to create temporary Terraform folder")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary Terraform folder: %w", err)
+	}
 
 	region := validRegions[common.CryptoIntn(len(validRegions))]
 
@@ -317,42 +320,88 @@ func setupTerraform(t *testing.T, prefix, realTerraformDir string, extraVars ...
 	existingTerraformOptions.MaxRetries = 3
 	existingTerraformOptions.TimeBetweenRetries = 30 * time.Second
 
-	terraform.InitContext(t, context.Background(), existingTerraformOptions)
-	terraform.WorkspaceSelectOrNewContext(t, context.Background(), existingTerraformOptions, prefix)
-	_, err = terraform.InitAndApplyContextE(t, context.Background(), existingTerraformOptions)
-	if err != nil {
-		// Clean up any partially provisioned cluster/VPC/COS before aborting,
-		// since callers register defer cleanupTerraform only after setupTerraform returns.
-		cleanupTerraform(t, existingTerraformOptions, prefix)
+	if _, err := terraform.InitContextE(t, context.Background(), existingTerraformOptions); err != nil {
+		return nil, fmt.Errorf("terraform init failed for %s: %w", prefix, err)
 	}
-	require.NoError(t, err, "Init and Apply of temp existing resource failed")
+	if _, err := terraform.WorkspaceSelectOrNewContextE(t, context.Background(), existingTerraformOptions, prefix); err != nil {
+		return nil, fmt.Errorf("terraform workspace select/new failed for %s: %w", prefix, err)
+	}
+	if _, err := terraform.InitAndApplyContextE(t, context.Background(), existingTerraformOptions); err != nil {
+		// Clean up any partially provisioned cluster/VPC/COS before aborting,
+		// since callers register defer cleanupTerraform only after setup returns.
+		if !common.DoNotDestroyOnFailure() {
+			if cleanErr := cleanupTerraformE(t, existingTerraformOptions, prefix); cleanErr != nil {
+				logger.Log(t, fmt.Sprintf("WARNING: cleanup after apply failure for %s errored: %v", prefix, cleanErr))
+			}
+		} else {
+			logger.Log(t, fmt.Sprintf("DO_NOT_DESTROY_ON_FAILURE is set — preserving partially provisioned resources for %s", prefix))
+		}
+		return nil, fmt.Errorf("init and apply of temp existing resource %s failed: %w", prefix, err)
+	}
 
 	// Validate storage addon data-plane readiness after cluster + ibm_container_addons complete.
 	if filepath.Base(filepath.Clean(realTerraformDir)) == "resources" {
 		enableFile, _ := vars["enable_vpc_file_csi"].(bool)
 		enableODF, _ := vars["enable_odf"].(bool)
-		kubeconfigPath := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+		kubeconfigPath, outErr := terraform.OutputContextE(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+		if outErr != nil {
+			if !common.DoNotDestroyOnFailure() {
+				if cleanErr := cleanupTerraformE(t, existingTerraformOptions, prefix); cleanErr != nil {
+					logger.Log(t, fmt.Sprintf("WARNING: cleanup after kubeconfig output failure for %s errored: %v", prefix, cleanErr))
+				}
+			}
+			return nil, fmt.Errorf("failed reading kubeconfig_file_path output for %s: %w", prefix, outErr)
+		}
 		if waitErr := waitForClusterAddonsReady(t, kubeconfigPath, clusterAddonWaitOptions{
 			EnableVPCFileCSI: enableFile,
 			EnableODF:        enableODF,
 		}); waitErr != nil {
-			cleanupTerraform(t, existingTerraformOptions, prefix)
-			require.NoError(t, waitErr, "Cluster addon data-plane readiness validation failed")
+			if !common.DoNotDestroyOnFailure() {
+				if cleanErr := cleanupTerraformE(t, existingTerraformOptions, prefix); cleanErr != nil {
+					logger.Log(t, fmt.Sprintf("WARNING: cleanup after addon readiness failure for %s errored: %v", prefix, cleanErr))
+				}
+			}
+			return nil, fmt.Errorf("cluster addon data-plane readiness validation failed for %s: %w", prefix, waitErr)
 		}
 	}
 
-	return existingTerraformOptions
+	return existingTerraformOptions, nil
+}
+
+// setupTerraform provisions a temporary copy of realTerraformDir, applies it,
+// and fails the test on error. Call only from the main test goroutine; use
+// setupTerraformE inside child goroutines.
+func setupTerraform(t *testing.T, prefix, realTerraformDir string, extraVars ...map[string]interface{}) *terraform.Options {
+	opts, err := setupTerraformE(t, prefix, realTerraformDir, extraVars...)
+	require.NoError(t, err, "setupTerraform failed for %s", prefix)
+	return opts
+}
+
+// cleanupTerraformE destroys temporary prerequisite resources without calling
+// t.FailNow(), making it safe to invoke from child goroutines and nil-safe.
+func cleanupTerraformE(t *testing.T, options *terraform.Options, prefix string) error {
+	if options == nil {
+		return nil
+	}
+	if t.Failed() && common.DoNotDestroyOnFailure() {
+		fmt.Println("Terratest failed. Debug the test and delete resources manually.")
+		return nil
+	}
+	logger.Log(t, "START: Destroy (existing resources)")
+	_, destroyErr := terraform.DestroyContextE(t, context.Background(), options)
+	_, wsErr := terraform.WorkspaceDeleteContextE(t, context.Background(), options, prefix)
+	logger.Log(t, "END: Destroy (existing resources)")
+	if destroyErr != nil {
+		return fmt.Errorf("terraform destroy failed for %s: %w", prefix, destroyErr)
+	}
+	if wsErr != nil {
+		return fmt.Errorf("terraform workspace delete failed for %s: %w", prefix, wsErr)
+	}
+	return nil
 }
 
 func cleanupTerraform(t *testing.T, options *terraform.Options, prefix string) {
-	if t.Failed() && strings.ToLower(os.Getenv("DO_NOT_DESTROY_ON_FAILURE")) == "true" {
-		fmt.Println("Terratest failed. Debug the test and delete resources manually.")
-		return
-	}
-	logger.Log(t, "START: Destroy (existing resources)")
-	terraform.DestroyContext(t, context.Background(), options)
-	terraform.WorkspaceDeleteContext(t, context.Background(), options, prefix)
-	logger.Log(t, "END: Destroy (existing resources)")
+	assert.NoError(t, cleanupTerraformE(t, options, prefix), "cleanupTerraform failed for %s", prefix)
 }
 
 func getSchematicTerraformVars(t *testing.T, prefix string, options *testschematic.TestSchematicOptions, existingTerraformOptions *terraform.Options) []testschematic.TestSchematicTerraformVar {
@@ -458,6 +507,15 @@ func TestRunFullyConfigurableInSchematics(t *testing.T) {
 // Upgrade Test does not require KMS encryption
 func TestRunUpgradeFullyConfigurable(t *testing.T) {
 	t.Parallel()
+
+	// Avoid provisioning a 45-minute prerequisite ROKS cluster when the upgrade
+	// test will be skipped (e.g. -short or a BREAKING CHANGE / SKIP UPGRADE TEST
+	// commit message in the PR).
+	if skip, err := testhelper.ShouldSkipUpgradeTest(t); err != nil {
+		t.Logf("Warning: could not pre-check upgrade skip (%v); proceeding to RunSchematicUpgradeTest", err)
+	} else if skip {
+		t.Skip("Skipping upgrade test before provisioning prerequisite cluster (short mode or BREAKING CHANGE / SKIP UPGRADE TEST)")
+	}
 
 	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
 	// if error producing tar patterns (very unexpected) fail test immediately
@@ -701,12 +759,18 @@ func TestRunOCPPrivateExample(t *testing.T) {
 // When kubeconfigOutputKey is provided, the kubeconfig path is read from that
 // Terraform output; otherwise it globs <TerraformDir>/kubeconfig/*/config.yml.
 func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOutputKey string, kubeconfigOutputKey ...string) error {
-	brsPrivateHost := terraform.OutputContext(t, context.Background(), opts.TerraformOptions, "brs_private_hostname")
+	brsPrivateHost, err := terraform.OutputContextE(t, context.Background(), opts.TerraformOptions, "brs_private_hostname")
+	if err != nil {
+		return fmt.Errorf("failed reading brs_private_hostname output: %w", err)
+	}
 	if brsPrivateHost == "" {
 		return fmt.Errorf("brs_private_hostname output is empty")
 	}
 
-	vpeIPsJSON := terraform.OutputJSONContext(t, context.Background(), opts.TerraformOptions, vpeIPsOutputKey)
+	vpeIPsJSON, err := terraform.OutputJSONContextE(t, context.Background(), opts.TerraformOptions, vpeIPsOutputKey)
+	if err != nil {
+		return fmt.Errorf("failed reading %s output JSON: %w", vpeIPsOutputKey, err)
+	}
 	var vpeIPsMap map[string][]string
 	if err := json.Unmarshal([]byte(vpeIPsJSON), &vpeIPsMap); err != nil {
 		return fmt.Errorf("failed to parse %s output JSON: %w", vpeIPsOutputKey, err)
@@ -727,20 +791,21 @@ func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOu
 	// Locate the admin kubeconfig written by data.ibm_container_cluster_config.
 	var kubeconfigPath string
 	if len(kubeconfigOutputKey) > 0 && kubeconfigOutputKey[0] != "" {
-		kubeconfigPath = strings.TrimSpace(terraform.OutputContext(t, context.Background(), opts.TerraformOptions, kubeconfigOutputKey[0]))
+		rawKC, kcErr := terraform.OutputContextE(t, context.Background(), opts.TerraformOptions, kubeconfigOutputKey[0])
+		if kcErr != nil {
+			return fmt.Errorf("failed reading kubeconfig output %q: %w", kubeconfigOutputKey[0], kcErr)
+		}
+		kubeconfigPath = strings.TrimSpace(rawKC)
 		if kubeconfigPath == "" {
-			t.Logf("Skipping in-pod VPE DNS exec check: output %q is empty", kubeconfigOutputKey[0])
-			return nil
+			return fmt.Errorf("cannot run in-pod VPE DNS exec check: output %q is empty", kubeconfigOutputKey[0])
 		}
 		if _, statErr := os.Stat(kubeconfigPath); statErr != nil {
-			t.Logf("Skipping in-pod VPE DNS exec check: kubeconfig %s not found (%v)", kubeconfigPath, statErr)
-			return nil
+			return fmt.Errorf("cannot run in-pod VPE DNS exec check: kubeconfig %s not found: %w", kubeconfigPath, statErr)
 		}
 	} else {
-		kubeconfigs, err := filepath.Glob(filepath.Join(opts.TerraformOptions.TerraformDir, "kubeconfig", "*", "config.yml"))
-		if err != nil || len(kubeconfigs) == 0 {
-			t.Logf("Skipping in-pod VPE DNS exec check: no kubeconfig found under %s/kubeconfig", opts.TerraformOptions.TerraformDir)
-			return nil
+		kubeconfigs, globErr := filepath.Glob(filepath.Join(opts.TerraformOptions.TerraformDir, "kubeconfig", "*", "config.yml"))
+		if globErr != nil || len(kubeconfigs) == 0 {
+			return fmt.Errorf("cannot run in-pod VPE DNS exec check: no kubeconfig found under %s/kubeconfig (err=%v)", opts.TerraformOptions.TerraformDir, globErr)
 		}
 		kubeconfigPath = kubeconfigs[0]
 	}
@@ -750,7 +815,7 @@ func verifyVPEDNSFromDSCPod(t *testing.T, opts *testhelper.TestOptions, vpeIPsOu
 	for attempt := 1; attempt <= 6; attempt++ {
 		cmd := exec.CommandContext(
 			context.Background(),
-			"kubectl", "--kubeconfig", kubeconfigPath,
+			"kubectl", "--request-timeout=15s", "--kubeconfig", kubeconfigPath,
 			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
 			"getent", "hosts", brsPrivateHost,
 		) // #nosec G204 -- arguments are test-controlled Terraform outputs and static constants

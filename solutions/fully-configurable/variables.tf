@@ -368,6 +368,15 @@ variable "protection_groups" {
     ])
     error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
   }
+
+  validation {
+    condition = var.protection_groups == null || alltrue(flatten([
+      for pg in coalesce(var.protection_groups, []) : [
+        for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
+      ]
+    ]))
+    error_message = "`protection_groups[*].objects[*].exclude_pvcs` is not supported with IBM provider v2.12.0 because `exclude_pvcs.id` and `exclude_pvcs.name` are computed-only in the provider schema (IBM-Cloud/terraform-provider-ibm#7163). Use `include_pvcs` or `exclude_params` instead."
+  }
 }
 
 
@@ -424,7 +433,7 @@ variable "source_dsc_worker_pool_flavor" {
 }
 
 variable "target_dsc_worker_pool_flavor" {
-  description = "The machine flavor for the target cluster Data Source Connector worker pool. Defaults to `bxf.4x16` for VPC clusters and `b3c.4x16` for classic clusters when left at the default. Override with any compatible flavor for the cluster type (e.g. `bxf.8x32` for VPC, `b3c.8x32` for classic)."
+  description = "The machine flavor for the target VPC cluster Data Source Connector worker pool. Defaults to `bxf.4x16`. Override with any compatible VPC flavor (e.g. `bxf.8x32`)."
   type        = string
   default     = "bxf.4x16"
   nullable    = false
@@ -572,7 +581,7 @@ variable "brs_instance_name" {
   default     = null
 
   validation {
-    condition     = var.existing_brs_instance_crn != null || var.brs_instance_name != null
+    condition     = (var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "") || var.brs_instance_name != null
     error_message = "`brs_instance_name` is required when `existing_brs_instance_crn` is not provided."
   }
 }
@@ -637,7 +646,7 @@ variable "region" {
   default     = null
 
   validation {
-    condition     = var.existing_brs_instance_crn != null || var.region != null
+    condition     = (var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "") || var.region != null
     error_message = "`region` is required when `existing_brs_instance_crn` is not provided."
   }
 }
@@ -677,7 +686,7 @@ variable "source_connection_env_type" {
 }
 
 variable "policies" {
-  description = "A list of protection policies to create or look up. Set `create_new_policy` to `true` (default) to create a new policy with the specified `schedule` and `retention`. Set `create_new_policy` to `false` to reference an existing policy by `name`."
+  description = "A list of protection policies to create or look up. Set `create_new_policy` to `true` to create a new policy with the specified `schedule` and `retention`. Set `create_new_policy` to `false` (default) to reference an existing policy by `name`."
   type = list(object({
     name                      = string
     create_new_policy         = optional(bool, false)
@@ -871,23 +880,18 @@ variable "policies" {
             unit             = string
             data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
           })
-          extended_retention = optional(list(object({
-            schedule = object({
-              unit      = string
-              frequency = number
-            })
-            retention = object({
-              duration         = number
-              unit             = string
-              data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
-            })
-            run_type  = optional(string, "Regular")
-            config_id = optional(string)
+          log_retention = optional(object({
+            duration         = number
+            unit             = string
+            data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
+          }))
+          run_timeouts = optional(list(object({
+            timeout_mins = optional(number)
+            backup_type  = optional(string)
           })))
         })))
         replication_targets = optional(list(object({
           target_type         = string
-          target_id           = number
           backup_run_type     = optional(string)
           config_id           = optional(string)
           copy_on_run_success = optional(bool)
@@ -900,19 +904,26 @@ variable "policies" {
             unit             = string
             data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
           })
-          extended_retention = optional(list(object({
-            schedule = object({
-              unit      = string
-              frequency = number
-            })
-            retention = object({
-              duration         = number
-              unit             = string
-              data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
-            })
-            run_type  = optional(string, "Regular")
-            config_id = optional(string)
+          log_retention = optional(object({
+            duration         = number
+            unit             = string
+            data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
+          }))
+          run_timeouts = optional(list(object({
+            timeout_mins = optional(number)
+            backup_type  = optional(string)
           })))
+          aws_target_config = optional(object({
+            region    = number
+            source_id = number
+          }))
+          azure_target_config = optional(object({
+            resource_group = optional(number)
+            source_id      = number
+          }))
+          remote_target_config = optional(object({
+            cluster_id = number
+          }))
         })))
       }))
     }))
@@ -1100,24 +1111,24 @@ variable "recovery_poll_interval_seconds" {
 ##############################################################################
 
 variable "target_cluster_id" {
-  description = "Target cluster ID for cross-cluster recovery. Required when `recovery_type` is 'cross-cluster'."
+  description = "Target cluster ID for cross-cluster recovery or connected-component setup. Required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   type        = string
   default     = null
 
   validation {
-    condition     = var.recovery_type != "cross-cluster" || var.target_cluster_id != null
-    error_message = "`target_cluster_id` is required when `recovery_type` is 'cross-cluster'."
+    condition     = !((var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster") || var.deployment_mode == "connected_component") || var.target_cluster_id != null
+    error_message = "`target_cluster_id` is required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   }
 }
 
 variable "target_cluster_resource_group_id" {
-  description = "Target cluster resource group ID for cross-cluster recovery. Required when `recovery_type` is 'cross-cluster'."
+  description = "Target cluster resource group ID for cross-cluster recovery or connected-component setup. Required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   type        = string
   default     = null
 
   validation {
-    condition     = var.recovery_type != "cross-cluster" || var.target_cluster_resource_group_id != null
-    error_message = "`target_cluster_resource_group_id` is required when `recovery_type` is 'cross-cluster'."
+    condition     = !((var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster") || var.deployment_mode == "connected_component") || var.target_cluster_resource_group_id != null
+    error_message = "`target_cluster_resource_group_id` is required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   }
 }
 
@@ -1135,8 +1146,22 @@ variable "target_cluster_config_endpoint_type" {
 
 variable "target_connection_env_type" {
   type        = string
-  description = "Connection environment type for the target cluster. Must be consistent with the target cluster's infrastructure type. Allowed values are 'kIksVpc', 'kIksClassic', 'kRoksVpc', 'kRoksClassic'. When null (default), falls back to `source_connection_env_type`. Set this explicitly for Classic→VPC cross-cluster recovery where the source is Classic and the target is VPC."
+  description = "Connection environment type for the target VPC cluster. Allowed values are 'kIksVpc' and 'kRoksVpc' (Classic target clusters are not supported). When null (default), falls back to `source_connection_env_type` (must be set explicitly when `source_connection_env_type` is Classic)."
   default     = null
+
+  validation {
+    condition     = var.target_connection_env_type == null || contains(["kIksVpc", "kRoksVpc"], var.target_connection_env_type)
+    error_message = "`target_connection_env_type` must be null, 'kIksVpc', or 'kRoksVpc'. Classic target clusters are not supported."
+  }
+
+  validation {
+    condition = !(
+      (var.deployment_mode == "connected_component" || (var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster")) &&
+      var.target_connection_env_type == null &&
+      contains(["kIksClassic", "kRoksClassic"], var.source_connection_env_type)
+    )
+    error_message = "Classic target clusters are not supported. When `source_connection_env_type` is Classic and a target cluster is deployed (`connected_component` or `cross-cluster` recovery), explicitly set `target_connection_env_type` to 'kIksVpc' or 'kRoksVpc'."
+  }
 }
 
 variable "target_kube_type" {
@@ -1164,7 +1189,7 @@ variable "target_brs_create_new_connection" {
 }
 
 variable "target_dsc_storage_class" {
-  description = "Storage class for the Data Source Connector persistent volume on the target cluster. When null (default), it automatically uses 'ibmc-vpc-block-metro-5iops-tier' for VPC target clusters and 'ibmc-block-silver' for Classic target clusters based on `target_connection_env_type`."
+  description = "Storage class for the Data Source Connector persistent volume on the target VPC cluster. When null (default), it automatically uses 'ibmc-vpc-block-metro-5iops-tier'."
   type        = string
   default     = null
 }

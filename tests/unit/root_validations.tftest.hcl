@@ -433,3 +433,26 @@ run "invalid_restore_hooks_wait_timeout_without_wait_for_ready_fails" {
 
   expect_failures = [var.recoveries]
 }
+
+run "non_empty_exclude_pvcs_fails_validation" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name        = "bad-exclude-pvcs-pg"
+        policy_name = "Basic"
+        objects = [
+          {
+            name = "default"
+            exclude_pvcs = [
+              { name = "temp-pvc" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}

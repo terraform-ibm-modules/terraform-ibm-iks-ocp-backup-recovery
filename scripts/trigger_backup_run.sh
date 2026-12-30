@@ -94,8 +94,8 @@ call_api() {
 is_active() {
   local status=$1
   case "$status" in
-    Succeeded | Failed | Canceled | Skipped | Missed | SucceededWithWarning | \
-    kSucceeded | kFailed | kCanceled | kSkipped | kMissed | kSucceededWithWarning)
+    Success | Succeeded | Warning | Failed | Failure | Canceled | Cancelled | Skipped | Missed | SucceededWithWarning | \
+    kSuccess | kSucceeded | kWarning | kFailed | kFailure | kCanceled | kCancelled | kSkipped | kMissed | kSucceededWithWarning | kSuccessWithWarning)
       return 1 ;; # terminal — not active
     "")
       return 1 ;; # unknown / empty — treat as terminal
@@ -116,7 +116,7 @@ has_active_run() {
   total_runs=$(echo "$run_data" | jq '.runs | length')
   echo "Runs found: ${total_runs}" >&2
 
-  for i in $(seq 0 $(( total_runs - 1 ))); do
+  for (( i = 0; i < total_runs; i++ )); do
     local run_status
     run_status=$(echo "$run_data" | jq -r ".runs[${i}].status // empty")
     echo "  Run[${i}] status: ${run_status:-<none>}" >&2
@@ -130,7 +130,7 @@ has_active_run() {
     # these are what actually produce the CloudArchiveDirect conflict.
     local num_archival
     num_archival=$(echo "$run_data" | jq ".runs[${i}].archivalInfo.archivalTargetResults | length // 0")
-    for j in $(seq 0 $(( num_archival - 1 ))); do
+    for (( j = 0; j < num_archival; j++ )); do
       local archival_status
       archival_status=$(echo "$run_data" | jq -r ".runs[${i}].archivalInfo.archivalTargetResults[${j}].status // empty")
       echo "    Archival task[${j}] status: ${archival_status:-<none>}" >&2

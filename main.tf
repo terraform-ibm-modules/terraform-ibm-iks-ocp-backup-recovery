@@ -221,8 +221,10 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = var.cluster_id
   resource_group_id = var.cluster_resource_group_id
   config_dir        = "${path.module}/kubeconfig"
-  endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
-  admin             = true
+  endpoint_type = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : (
+    local.stage_cluster_infra_prep && try(coalesce(local.cluster_public_endpoint_url), "") == "" ? "private" : null
+  )
+  admin = true
 
   # Wait for cluster to be ready before fetching config
   # This prevents timeouts when cluster is still provisioning
@@ -829,12 +831,14 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
   depends_on = [
     helm_release.data_source_connector,
     time_sleep.wait_for_dsc_stabilization,
-    # BRS removes the brs-backup-agent-* namespace asynchronously after this
-    # DELETE, via the DSC tunnel and the brsagent RBAC, so both must outlive it.
-    # Depending on the waiter (rather than the reverse) is what destroys it after
-    # us. Never reference this resource from either waiter: that inverts the edge,
-    # runs them before the DELETE, and orphans the namespace.
+    # BRS removes the brs-backup-agent-* namespace and source registration
+    # asynchronously after this DELETE, via the DSC tunnel and the brsagent RBAC,
+    # so both must outlive it. Depending on both destroy-time waiters (rather than
+    # the reverse) destroys them after us. Never reference this resource from
+    # either waiter: that inverts the edge, runs them before the DELETE, and
+    # orphans the namespace or races connection deletion.
     terraform_data.wait_before_helm_destroy,
+    terraform_data.brs_source_deregistration_wait,
   ]
 }
 
@@ -874,7 +878,7 @@ resource "terraform_data" "brs_source_deregistration_wait" {
   input = {
     region           = local.brs_instance_region
     tenant_id        = var.brs_tenant_id
-    brs_endpoint     = var.brs_instance_public_url
+    brs_endpoint     = local.backup_recovery_instance_url
     connection_id    = tostring(var.brs_connection_id)
     cluster_endpoint = local.cluster_endpoint
     ibmcloud_api_key = sensitive(var.ibmcloud_api_key) # pragma: allowlist secret
@@ -885,9 +889,9 @@ resource "terraform_data" "brs_source_deregistration_wait" {
     interpreter = ["/bin/bash", "-c"]
     # Signature: REGION TENANT BRS_ENDPOINT CONNECTION_ID CLUSTER_ENDPOINT [TIMEOUT_S] [POLL_S]
     # Exits 0 on timeout so destroy always proceeds.
-    command = "${path.module}/scripts/wait-for-deregistration.sh '${try(self.input.region, "")}' '${try(self.input.tenant_id, "")}' '${try(self.input.brs_endpoint, "")}' '${try(self.input.connection_id, "")}' '${try(self.input.cluster_endpoint, "")}' 600 20"
+    command = "${path.module}/scripts/wait-for-deregistration.sh '${try(coalesce(try(self.input.region, null)), "")}' '${try(coalesce(try(self.input.tenant_id, null)), "")}' '${try(coalesce(try(self.input.brs_endpoint, null)), "")}' '${try(coalesce(try(self.input.connection_id, null)), "")}' '${try(coalesce(try(self.input.cluster_endpoint, null)), "")}' 600 20"
     environment = {
-      IBMCLOUD_API_KEY = self.input.ibmcloud_api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY = try(coalesce(try(self.input.ibmcloud_api_key, null)), "") # pragma: allowlist secret
     }
   }
 }
@@ -930,9 +934,9 @@ resource "terraform_data" "wait_before_helm_destroy" {
     interpreter = ["/bin/bash", "-c"]
     # Signature: DSC_NAMESPACE [MAX_ATTEMPTS] [BINARIES_PATH]. 30 x 30s = 15 min.
     # Always exits 0 — an unreachable cluster must not block destroy — but says so.
-    command = "${path.module}/scripts/wait_for_namespace_cleanup.sh '${try(self.input.dsc_namespace, "ibm-brs-data-source-connector")}' 30 '${try(self.input.binaries_path, "/tmp")}'"
+    command = "${path.module}/scripts/wait_for_namespace_cleanup.sh '${try(coalesce(try(self.input.dsc_namespace, null)), "ibm-brs-data-source-connector")}' 30 '${try(coalesce(try(self.input.binaries_path, null)), "/tmp")}'"
     environment = {
-      KUBECONFIG = try(self.input.kubeconfig_path, "")
+      KUBECONFIG = try(coalesce(try(self.input.kubeconfig_path, null)), "")
     }
   }
 }
@@ -966,13 +970,13 @@ resource "terraform_data" "wait_for_source_discovery" {
     region          = local.brs_instance_region
     tenant_id       = var.brs_tenant_id
     registration_id = try(tostring(ibm_backup_recovery_source_registration.source_registration[0].source_id), "")
-    brs_endpoint    = var.brs_instance_public_url
+    brs_endpoint    = local.backup_recovery_instance_url
   }
 
   provisioner "local-exec" {
     interpreter = ["/bin/bash", "-c"]
     # Script signature: REGION TENANT REGISTRATION_ID BRS_ENDPOINT [TIMEOUT_S] [POLL_S]
-    command = "${path.module}/scripts/wait-for-source-discovery.sh '${self.input.region}' '${self.input.tenant_id}' '${self.input.registration_id}' '${self.input.brs_endpoint}'"
+    command = "${path.module}/scripts/wait-for-source-discovery.sh '${try(coalesce(try(self.input.region, null)), "")}' '${try(coalesce(try(self.input.tenant_id, null)), "")}' '${try(coalesce(try(self.input.registration_id, null)), "")}' '${try(coalesce(try(self.input.brs_endpoint, null)), "")}'"
     environment = {
       IBMCLOUD_API_KEY = var.ibmcloud_api_key # pragma: allowlist secret
     }
@@ -1181,9 +1185,13 @@ locals {
 
   # Partition each protection group's `objects` into:
   #  - label_names: plain name-only entries (no `id` and no per-object overrides)
-  #    are automatically translated to ["kubernetes.io/metadata.name:<name>"] so
-  #    BRS protects them by namespace label without binding to fragile internal
+  #    are automatically translated to ["kubernetes.io/metadata.name:<name>"] when
+  #    a source_id is available (managed source_registration or explicit pg.source_id),
+  #    so BRS protects them by namespace label without binding to fragile internal
   #    namespace object IDs (resilient to namespace delete/recreate/restore).
+  #    In split-stage "custom" mode with enable_brs_registration = false and no
+  #    pg.source_id, ibm v2.12.0 requires source_id for label_names, so plain
+  #    objects remain in `objects` and resolve via namespace_name_to_id.
   #  - objects: entries with an explicit `id` or any per-object override
   #    (backup_only_pvc, include_pvcs, exclude_pvcs, quiesce_groups, resource or
   #    label filters) that require `kubernetes_params.objects`.
@@ -1193,7 +1201,8 @@ locals {
         coalesce(pg.label_names, []),
         [
           for o in coalesce(pg.objects, []) : ["kubernetes.io/metadata.name:${o.name}"]
-          if length(coalesce(pg.label_ids, [])) == 0 &&
+          if(local.stage_brs_registration || pg.source_id != null) &&
+          length(coalesce(pg.label_ids, [])) == 0 &&
           o.id == null &&
           o.name != null && o.name != "" &&
           !coalesce(o.backup_only_pvc, false) &&
@@ -1210,6 +1219,7 @@ locals {
       objects = [
         for o in coalesce(pg.objects, []) : o
         if !(
+          (local.stage_brs_registration || pg.source_id != null) &&
           length(coalesce(pg.label_ids, [])) == 0 &&
           o.id == null &&
           o.name != null && o.name != "" &&
@@ -1293,13 +1303,9 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
           }
         }
 
-        dynamic "exclude_pvcs" {
-          for_each = objects.value.exclude_pvcs != null ? objects.value.exclude_pvcs : []
-          content {
-            id   = exclude_pvcs.value.id != null ? exclude_pvcs.value.id : try(local.object_name_to_id[exclude_pvcs.value.name][0], null)
-            name = exclude_pvcs.value.name
-          }
-        }
+        # exclude_pvcs is omitted because ibm provider v2.12.0 marks exclude_pvcs.id
+        # and exclude_pvcs.name as computed-only (IBM-Cloud/terraform-provider-ibm#7163).
+        # Non-empty exclude_pvcs inputs are rejected via variable validation.
 
         dynamic "include_params" {
           for_each = objects.value.include_params != null ? [objects.value.include_params] : []
@@ -1565,18 +1571,22 @@ resource "terraform_data" "cancel_pg_runs" {
     tenant              = var.brs_tenant_id
     brs_endpoint        = local.backup_recovery_instance_url
     protection_group_id = ibm_backup_recovery_protection_group.protection_group[each.key].id
+    api_key             = sensitive(var.ibmcloud_api_key)
   }
 
-  triggers_replace = {
-    api_key = sensitive(var.ibmcloud_api_key)
+  lifecycle {
+    # Preserve pre-existing triggers_replace in state from older releases so
+    # upgrading or rotating ibmcloud_api_key never forces replacement (which
+    # would pause active protection groups during apply).
+    ignore_changes = [triggers_replace]
   }
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "${path.module}/scripts/cancel_pg_runs.sh '${self.input.region}' '${self.input.tenant}' '${self.input.protection_group_id}' '${self.input.brs_endpoint}'"
+    command     = "${path.module}/scripts/cancel_pg_runs.sh '${try(coalesce(try(self.input.region, null)), "")}' '${try(coalesce(try(self.input.tenant, null)), "")}' '${try(coalesce(try(self.input.protection_group_id, null)), "")}' '${try(coalesce(try(self.input.brs_endpoint, null)), "")}'"
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      IBMCLOUD_API_KEY = self.triggers_replace.api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY = try(coalesce(try(self.input.api_key, null), try(self.triggers_replace.api_key, null)), "") # pragma: allowlist secret
     }
   }
 
@@ -1624,16 +1634,19 @@ resource "terraform_data" "delete_auto_protect_pg" {
     api_key   = sensitive(var.ibmcloud_api_key)
   }
 
-  triggers_replace = {
-    api_key = sensitive(var.ibmcloud_api_key)
+  lifecycle {
+    # Preserve pre-existing triggers_replace in state from older releases so
+    # upgrading or rotating ibmcloud_api_key never forces replacement (which
+    # would delete the live AutoProtectK8s protection group and its snapshots).
+    ignore_changes = [triggers_replace]
   }
 
   provisioner "local-exec" {
     when        = destroy
-    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${try(coalesce(self.input.region), "")}' '${try(coalesce(self.input.tenant), "")}' '${try(coalesce(self.input.protection_group_id), "")}' '${try(coalesce(self.input.brs_endpoint), "")}' '${try(coalesce(self.input.source_id), "")}' '${try(coalesce(self.input.policy_id), "")}'"
+    command     = "${path.module}/scripts/delete_auto_protect_pg.sh '${try(coalesce(try(self.input.region, null)), "")}' '${try(coalesce(try(self.input.tenant, null)), "")}' '${try(coalesce(try(self.input.protection_group_id, null)), "")}' '${try(coalesce(try(self.input.brs_endpoint, null)), "")}' '${try(coalesce(try(self.input.source_id, null)), "")}' '${try(coalesce(try(self.input.policy_id, null)), "")}'"
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      IBMCLOUD_API_KEY = self.triggers_replace.api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY = try(coalesce(try(self.input.api_key, null), try(self.triggers_replace.api_key, null)), "") # pragma: allowlist secret
     }
   }
 }

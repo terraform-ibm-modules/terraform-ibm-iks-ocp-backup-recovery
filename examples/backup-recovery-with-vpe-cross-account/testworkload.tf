@@ -126,6 +126,11 @@ locals {
 
 # ── Namespaces ──────────────────────────────────────────────────────────────
 
+moved {
+  from = kubernetes_namespace_v1.brs_testing
+  to   = kubernetes_namespace_v1.test_namespaces["app"]
+}
+
 resource "kubernetes_namespace_v1" "test_namespaces" {
   for_each = local.workload_namespaces
 

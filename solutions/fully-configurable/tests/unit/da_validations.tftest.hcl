@@ -139,6 +139,12 @@ mock_provider "ibm" {
 mock_provider "ibm" {
   alias = "target_cluster"
 
+  mock_data "ibm_iam_auth_token" {
+    defaults = {
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6IjAwMDAwMDAwIn19.sig"
+    }
+  }
+
   mock_data "ibm_container_vpc_cluster" {
     defaults = {
       id                           = "mock-target-cluster-id"
@@ -456,6 +462,7 @@ run "cross_cluster_recovery_requires_target_cluster_inputs" {
   command = plan
 
   variables {
+    deployment_mode                  = "full_backup_recovery"
     recovery_type                    = "cross-cluster"
     target_cluster_id                = null
     target_cluster_resource_group_id = null
@@ -465,6 +472,37 @@ run "cross_cluster_recovery_requires_target_cluster_inputs" {
     var.target_cluster_id,
     var.target_cluster_resource_group_id,
   ]
+}
+
+run "connected_component_requires_target_cluster_inputs" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  expect_failures = [
+    var.target_cluster_id,
+    var.target_cluster_resource_group_id,
+  ]
+}
+
+run "backup_only_with_cross_cluster_recovery_type_does_not_require_target" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "backup_only"
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = null
+    target_cluster_resource_group_id = null
+  }
+
+  assert {
+    condition     = local.deploy_target_cluster == false
+    error_message = "Expected backup_only mode not to require target_cluster_id even if recovery_type is cross-cluster."
+  }
 }
 
 run "invalid_recovery_wait_and_poll_bounds_fail" {
@@ -1147,4 +1185,173 @@ run "default_endpoint_type_falls_back_to_private_on_private_only_cluster" {
     condition     = local.source_cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
     error_message = "Expected DA default endpoint type to fall back to private_service_endpoint_url on private-only clusters."
   }
+
+  assert {
+    condition     = data.ibm_container_cluster_config.cluster_config.endpoint_type == "private"
+    error_message = "Expected DA data.ibm_container_cluster_config.cluster_config to pass endpoint_type = 'private' when public_service_endpoint_url is empty."
+  }
+}
+
+run "empty_existing_brs_crn_requires_name_and_region" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = ""
+    brs_instance_name         = null
+    region                    = null
+  }
+
+  expect_failures = [
+    var.brs_instance_name,
+    var.region,
+  ]
+}
+
+run "existing_brs_crn_with_null_region_resolves_cluster_regions" {
+  command = plan
+
+  variables {
+    region                    = null
+    source_cluster_region     = null
+    target_cluster_region     = null
+    existing_brs_instance_crn = "crn:v1:bluemix:public:backup-recovery:au-syd:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  }
+
+  assert {
+    condition = (
+      local.region == "au-syd" &&
+      local.source_cluster_region_resolved == "au-syd" &&
+      local.target_cluster_region_resolved == "au-syd" &&
+      terraform_data.brs_vpe[0].triggers_replace.region == "au-syd"
+    )
+    error_message = "Expected region = null with existing_brs_instance_crn to resolve cluster and VPE regions from CRN (au-syd)."
+  }
+}
+
+run "classic_target_connection_env_type_fails" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "connected_component"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+    target_connection_env_type       = "kIksClassic"
+  }
+
+  expect_failures = [var.target_connection_env_type]
+}
+
+run "classic_source_cross_cluster_without_explicit_vpc_target_fails" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    source_connection_env_type       = "kRoksClassic"
+    target_connection_env_type       = null
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+  }
+
+  expect_failures = [var.target_connection_env_type]
+}
+
+run "classic_same_cluster_recovery_omits_storage_class_mapping" {
+  command = plan
+
+  variables {
+    deployment_mode            = "full_backup_recovery"
+    recovery_type              = "same-cluster"
+    source_connection_env_type = "kRoksClassic"
+  }
+
+  assert {
+    condition     = terraform_data.recovery_trigger[0].input.storage_class_mapping_json == "[]"
+    error_message = "Expected Classic same-cluster recovery not to apply Classic->VPC default storage_class_mapping."
+  }
+}
+
+run "target_s2s_auth_created_for_classic_to_vpc_cross_account" {
+  command = plan
+
+  override_data {
+    target = data.ibm_iam_auth_token.target_cluster_account
+    values = {
+      # Payload decodes to {"account":{"bss":"99999999"}} (different from BRS account "00000000")
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6Ijk5OTk5OTk5In19.sig"
+    }
+  }
+
+  variables {
+    deployment_mode                       = "connected_component"
+    source_connection_env_type            = "kRoksClassic"
+    target_connection_env_type            = "kRoksVpc"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = length(module.brs_s2s_auth) == 0 && length(module.target_brs_s2s_auth) == 1
+    error_message = "Expected target_brs_s2s_auth to be created for Classic->VPC cross-account target VPE."
+  }
+}
+
+run "target_s2s_auth_not_duplicated_when_source_and_target_share_account" {
+  command = plan
+
+  override_data {
+    target = data.ibm_iam_auth_token.cluster_account
+    values = {
+      # Payload decodes to {"account":{"bss":"99999999"}}
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6Ijk5OTk5OTk5In19.sig"
+    }
+  }
+
+  override_data {
+    target = data.ibm_iam_auth_token.target_cluster_account
+    values = {
+      # Same non-BRS account "99999999"
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6Ijk5OTk5OTk5In19.sig"
+    }
+  }
+
+  variables {
+    deployment_mode                       = "connected_component"
+    source_connection_env_type            = "kRoksVpc"
+    target_connection_env_type            = "kRoksVpc"
+    target_cluster_id                     = "mock-target-cluster-id"
+    target_cluster_resource_group_id      = "mock-resource-group-id"
+    create_source_cluster_brs_vpe_gateway = true
+    create_target_cluster_brs_vpe_gateway = true
+  }
+
+  assert {
+    condition     = length(module.brs_s2s_auth) == 1 && length(module.target_brs_s2s_auth) == 0
+    error_message = "Expected target_brs_s2s_auth NOT to duplicate brs_s2s_auth when source and target share the same non-BRS account."
+  }
+}
+
+run "da_non_empty_exclude_pvcs_fails_validation" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "bad-da-exclude-pvcs"
+        policy_name = "Basic"
+        objects = [
+          {
+            name = "default"
+            exclude_pvcs = [
+              { name = "temp-pvc" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
 }

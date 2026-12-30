@@ -1565,4 +1565,64 @@ run "default_endpoint_type_falls_back_to_private_on_private_only_cluster" {
     condition     = local.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
     error_message = "Expected default cluster_config_endpoint_type to fall back to private_service_endpoint_url when public_service_endpoint_url is empty."
   }
+
+  assert {
+    condition     = data.ibm_container_cluster_config.cluster_config[0].endpoint_type == "private"
+    error_message = "Expected data.ibm_container_cluster_config.cluster_config to pass endpoint_type = 'private' when public_service_endpoint_url is empty under default mode."
+  }
+}
+
+# 35. Split-stage custom mode without source_registration or pg.source_id skips label_names auto-translation
+run "custom_stage_without_source_id_skips_label_names_auto_translation" {
+  command = plan
+
+  variables {
+    execution_stage          = "custom"
+    enable_brs_registration  = false
+    enable_protection_groups = true
+    enable_auto_protect      = false
+    add_cluster_tags         = false
+    protection_groups = [
+      {
+        name        = "split-no-source-id-pg"
+        policy_name = "Basic"
+        objects     = [{ name = "app-ns" }]
+      },
+      {
+        name        = "split-with-source-id-pg"
+        policy_name = "Basic"
+        source_id   = 12345
+        objects     = [{ name = "app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(local.pg_effective_params["split-no-source-id-pg"].label_names) == 0 && length(local.pg_effective_params["split-no-source-id-pg"].objects) == 1
+    error_message = "Expected plain objects to stay in objects (not label_names) when stage_brs_registration is false and pg.source_id is null."
+  }
+
+  assert {
+    condition     = length(local.pg_effective_params["split-with-source-id-pg"].label_names) == 1 && local.pg_effective_params["split-with-source-id-pg"].label_names[0][0] == "kubernetes.io/metadata.name:app-ns"
+    error_message = "Expected plain objects to auto-translate to label_names when explicit pg.source_id is supplied."
+  }
+}
+
+# 36. Private BRS endpoint propagates to brs_source_deregistration_wait and wait_for_source_discovery
+run "private_brs_endpoint_wired_to_wait_resources" {
+  command = plan
+
+  variables {
+    brs_endpoint_type        = "private"
+    brs_instance_public_url  = "11111111-2222-3333-4444-555555555555.us-south.backup-recovery.cloud.ibm.com"
+    brs_instance_private_url = "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+  }
+
+  assert {
+    condition = (
+      terraform_data.brs_source_deregistration_wait[0].input.brs_endpoint == "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com" &&
+      terraform_data.wait_for_source_discovery[0].input.brs_endpoint == "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
+    )
+    error_message = "Expected brs_source_deregistration_wait and wait_for_source_discovery to use local.backup_recovery_instance_url (private endpoint)."
+  }
 }

@@ -312,7 +312,8 @@
             },
             {
               "key": "source_brs_connection_name",
-              "display_name": "Backup Recovery Service Connection Name"
+              "display_name": "Backup Recovery Service Connection Name",
+              "required": true
             },
             {
               "key": "source_brs_create_new_connection",
@@ -366,6 +367,7 @@
             {
               "key": "source_connection_env_type",
               "display_name": "Connection Environment Type",
+              "required": true,
               "options": [
                 {
                   "displayname": "IKS VPC",
@@ -707,16 +709,8 @@
                   "value": "kIksVpc"
                 },
                 {
-                  "displayname": "IKS Classic",
-                  "value": "kIksClassic"
-                },
-                {
                   "displayname": "ROKS VPC",
                   "value": "kRoksVpc"
-                },
-                {
-                  "displayname": "ROKS Classic",
-                  "value": "kRoksClassic"
                 }
               ],
               "hidden": {

@@ -57,8 +57,10 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = var.source_cluster_id
   resource_group_id = var.source_cluster_resource_group_id
   config_dir        = "${path.module}/kubeconfig"
-  endpoint_type     = var.source_cluster_config_endpoint_type != "default" ? var.source_cluster_config_endpoint_type : null
-  admin             = true
+  endpoint_type = var.source_cluster_config_endpoint_type != "default" ? var.source_cluster_config_endpoint_type : (
+    try(coalesce(local.source_cluster_public_endpoint_url), "") == "" ? "private" : null
+  )
+  admin = true
 
   # Wait for cluster to be ready before fetching config
   # This prevents timeouts when cluster is still provisioning
@@ -113,12 +115,13 @@ locals {
 
   # Cluster regions — mirror the provider.tf fallback chains so that VPC IS API
   # calls (subnet lookups, security group, VPE gateway) target the right region.
-  # The VPC and BRS instance can be in different regions (e.g. cluster in br-sao,
-  # BRS in au-syd), so local.region (BRS region) must NOT be used for VPC calls.
-  source_cluster_region_resolved = var.source_cluster_region != null ? var.source_cluster_region : var.region
+  # When source_cluster_region/target_cluster_region are unset and var.region is
+  # null (existing_brs_instance_crn mode), fall back to local.region parsed from
+  # the BRS instance CRN instead of null.
+  source_cluster_region_resolved = var.source_cluster_region != null ? var.source_cluster_region : local.region
   target_cluster_region_resolved = (
     var.target_cluster_region != null ? var.target_cluster_region : (
-      var.source_cluster_region != null ? var.source_cluster_region : var.region
+      var.source_cluster_region != null ? var.source_cluster_region : local.region
     )
   )
 }
@@ -356,7 +359,7 @@ module "brs_s2s_auth" {
       source_service_name       = "is"
       source_resource_type      = "endpoint-gateway"
       source_service_account_id = local.cluster_account_id
-      target_service_name       = "backup-recovery"
+      target_service_name       = var.brs_service_type
       # Use module.brs_instance directly to avoid a circular dependency:
       # brs_s2s_auth → brs_vpe → protect_cluster requires that protect_cluster
       # does NOT feed back into brs_s2s_auth. The value is identical because
@@ -366,10 +369,6 @@ module "brs_s2s_auth" {
       description                 = "Allow VPC endpoint-gateway in account ${local.cluster_account_id} to target BRS instance ${module.brs_instance.brs_instance_guid}"
     }
   }
-
-  # Depends on source_cluster_prep (not protect_cluster) so that the VPE can be
-  # created before protect_cluster runs source registration.
-  depends_on = [module.source_cluster_prep]
 }
 
 # VPE Gateway for source cluster — idempotent shell-based creation.
@@ -474,8 +473,10 @@ data "ibm_container_cluster_config" "target_cluster_config" {
   cluster_name_id   = var.target_cluster_id
   resource_group_id = var.target_cluster_resource_group_id
   config_dir        = "${path.module}/kubeconfig"
-  endpoint_type     = var.target_cluster_config_endpoint_type == "default" ? null : var.target_cluster_config_endpoint_type
-  admin             = true
+  endpoint_type = var.target_cluster_config_endpoint_type != "default" ? var.target_cluster_config_endpoint_type : (
+    try(coalesce(local.target_cluster_public_endpoint_url), "") == "" ? "private" : null
+  )
+  admin = true
 }
 
 # Target cluster BRS connection — reuses the same BRS instance, creates a
@@ -599,19 +600,43 @@ module "target_cluster_registration" {
   protection_groups = null
 
   depends_on = [
-    module.target_cluster_prep
+    module.target_cluster_prep,
+    terraform_data.target_brs_vpe,
   ]
 }
 
 # VPE Gateway for target cluster (when create_target_cluster_brs_vpe_gateway = true)
 # Routes target cluster's DSC↔BRS traffic over the IBM private backbone.
-# Created here in the DA because the root module no longer manages VPE.
+# Created before module.target_cluster_registration (mirroring source-side brs_vpe).
 ##############################################################################
+
+data "ibm_iam_auth_token" "target_cluster_account" {
+  count    = local.deploy_target_cluster ? 1 : 0
+  provider = ibm.target_cluster
+}
 
 locals {
   # A VPE is only ever built for a VPC target cluster.
   target_is_vpc         = length(regexall("Vpc$", coalesce(var.target_connection_env_type, var.source_connection_env_type))) > 0
   target_brs_vpe_active = var.create_target_cluster_brs_vpe_gateway && local.target_is_vpc && local.deploy_target_cluster
+
+  target_jwt_raw = local.deploy_target_cluster ? split(".", data.ibm_iam_auth_token.target_cluster_account[0].iam_access_token)[1] : ""
+  target_jwt_padded = local.deploy_target_cluster ? format("%s%s",
+    local.target_jwt_raw,
+    substr("====", 0, (4 - (length(local.target_jwt_raw) % 4)) % 4)
+  ) : ""
+  target_cluster_account_id = local.deploy_target_cluster ? jsondecode(
+    base64decode(replace(replace(local.target_jwt_padded, "-", "+"), "_", "/"))
+  ).account.bss : null
+
+  target_is_cross_account = local.deploy_target_cluster && local.target_cluster_account_id != local.brs_account_id
+  # Avoid duplicate identical S2S IAM policy when brs_s2s_auth already authorized
+  # the same account against the same BRS instance.
+  create_target_brs_s2s_auth = (
+    local.target_brs_vpe_active &&
+    local.target_is_cross_account &&
+    !(local.brs_vpe_active && local.is_cross_account && local.target_cluster_account_id == local.cluster_account_id)
+  )
 
   target_brs_connection_name_resolved = var.target_brs_connection_name != null ? var.target_brs_connection_name : "${coalesce(var.target_cluster_id, "unknown")}-target-connection"
   target_brs_vpe_name_resolved        = var.target_brs_vpe_name != null ? var.target_brs_vpe_name : "${lower(local.target_brs_connection_name_resolved)}-vpe"
@@ -649,6 +674,26 @@ locals {
   target_brs_vpe_subnet_ids = local.target_brs_vpe_active ? join(",", sort([for s in local.target_resolved_vpc_subnets : s.id])) : ""
 }
 
+module "target_brs_s2s_auth" {
+  count   = local.create_target_brs_s2s_auth ? 1 : 0
+  source  = "terraform-ibm-modules/s2s-auth/ibm"
+  version = "2.3.1"
+
+  enable_cbr = false
+
+  service_map = {
+    "brs-vpe-target-to-brs-target" = {
+      source_service_name         = "is"
+      source_resource_type        = "endpoint-gateway"
+      source_service_account_id   = local.target_cluster_account_id
+      target_service_name         = var.brs_service_type
+      target_resource_instance_id = module.brs_instance.brs_instance_guid
+      roles                       = ["Viewer"]
+      description                 = "Allow VPC endpoint-gateway in account ${local.target_cluster_account_id} to target BRS instance ${module.brs_instance.brs_instance_guid}"
+    }
+  }
+}
+
 resource "terraform_data" "target_brs_vpe" {
   count = local.target_brs_vpe_active ? 1 : 0
 
@@ -673,7 +718,8 @@ resource "terraform_data" "target_brs_vpe" {
   }
 
   depends_on = [
-    module.target_cluster_registration,
+    module.brs_s2s_auth,
+    module.target_brs_s2s_auth,
     data.ibm_is_security_group.target_kube_vpeg_sg,
   ]
 }
@@ -924,7 +970,10 @@ resource "terraform_data" "recovery_trigger" {
     recovery_type     = var.recovery_type
     recovery_pg_label = local.recovery_pg_label
     # KubernetesLabel schema: {key: <source_class>, value: <target_class>}
-    storage_class_mapping_json = jsonencode([for src, tgt in var.recovery_storage_class_mapping : { key = src, value = tgt }])
+    # Only apply storage class mapping during cross-cluster recovery; applying
+    # Classic->VPC defaults on Classic same-cluster recovery would remap valid
+    # ibmc-block-* PVCs to nonexistent ibmc-vpc-block-metro-* classes.
+    storage_class_mapping_json = var.recovery_type == "cross-cluster" ? jsonencode([for src, tgt in var.recovery_storage_class_mapping : { key = src, value = tgt }]) : "[]"
   }
 
   provisioner "local-exec" {
@@ -1039,6 +1088,12 @@ resource "terraform_data" "wait_for_recovery_completion" {
       IBMCLOUD_API_KEY       = self.input.api_key # pragma: allowlist secret
       ALLOW_TIMEOUT_CONTINUE = "true"
     }
+  }
+
+  lifecycle {
+    # Replacement is governed by triggers_replace; ignore in-place input drift
+    # on subsequent plans (consistent with wait_for_backup and recovery_trigger).
+    ignore_changes = [input]
   }
 
   depends_on = [terraform_data.recovery_id]

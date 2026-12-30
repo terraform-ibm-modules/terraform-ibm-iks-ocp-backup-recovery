@@ -651,6 +651,15 @@ variable "protection_groups" {
     ])
     error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
   }
+
+  validation {
+    condition = alltrue(flatten([
+      for pg in var.protection_groups : [
+        for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
+      ]
+    ]))
+    error_message = "`protection_groups[*].objects[*].exclude_pvcs` is not supported with IBM provider v2.12.0 because `exclude_pvcs.id` and `exclude_pvcs.name` are computed-only in the provider schema (IBM-Cloud/terraform-provider-ibm#7163). Use `include_pvcs` or `exclude_params` instead."
+  }
 }
 
 ##############################################################################

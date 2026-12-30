@@ -142,11 +142,17 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 	)
 
 	options.PostApplyHook = func(o *testhelper.TestOptions) error {
-		status := terraform.OutputContext(t, context.Background(), o.TerraformOptions, "cross_cluster_recovery_status")
+		status, err := terraform.OutputContextE(t, context.Background(), o.TerraformOptions, "cross_cluster_recovery_status")
+		if err != nil {
+			return fmt.Errorf("failed reading cross_cluster_recovery_status output: %w", err)
+		}
 		if !strings.Contains(status, "Recovery triggered") {
 			return fmt.Errorf("expected cross-cluster recovery to be triggered, got status: %q", status)
 		}
-		ns := terraform.OutputContext(t, context.Background(), o.TerraformOptions, "source_workload_namespace")
+		ns, err := terraform.OutputContextE(t, context.Background(), o.TerraformOptions, "source_workload_namespace")
+		if err != nil {
+			return fmt.Errorf("failed reading source_workload_namespace output: %w", err)
+		}
 		if ns == "" {
 			return fmt.Errorf("expected non-empty source_workload_namespace output")
 		}
@@ -157,8 +163,16 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 			return fmt.Errorf("target cluster VPE DNS check failed: %w", err)
 		}
 
-		srcKC := strings.TrimSpace(terraform.OutputContext(t, context.Background(), o.TerraformOptions, "source_kubeconfig_file_path"))
-		tgtKC := strings.TrimSpace(terraform.OutputContext(t, context.Background(), o.TerraformOptions, "target_kubeconfig_file_path"))
+		rawSrcKC, err := terraform.OutputContextE(t, context.Background(), o.TerraformOptions, "source_kubeconfig_file_path")
+		if err != nil {
+			return fmt.Errorf("failed reading source_kubeconfig_file_path output: %w", err)
+		}
+		rawTgtKC, err := terraform.OutputContextE(t, context.Background(), o.TerraformOptions, "target_kubeconfig_file_path")
+		if err != nil {
+			return fmt.Errorf("failed reading target_kubeconfig_file_path output: %w", err)
+		}
+		srcKC := strings.TrimSpace(rawSrcKC)
+		tgtKC := strings.TrimSpace(rawTgtKC)
 		if srcKC == "" || tgtKC == "" {
 			return fmt.Errorf("expected non-empty source/target kubeconfig outputs (src=%q, tgt=%q)", srcKC, tgtKC)
 		}
@@ -375,7 +389,12 @@ func TestRunCrossAccountVPEExample(t *testing.T) {
 	}
 
 	options := setupOptions(t, "brs-xavpe", crossAccountVPEExampleDir, []string{})
-	options.TerraformVars["source_ibmcloud_api_key"] = sourceAPIKey // pragma: allowlist secret
+	// Pass source_ibmcloud_api_key solely via TF_VAR_source_ibmcloud_api_key (verified
+	// non-empty above) so it is never serialized into a plaintext .tfvars.json file.
+	// Also remove the undeclared "resource_group" injected by setupOptions and target
+	// the cross-account example's target_resource_group variable instead.
+	delete(options.TerraformVars, "resource_group")
+	options.TerraformVars["target_resource_group"] = resourceGroup
 
 	options.PreDestroyHook = func(o *testhelper.TestOptions) error {
 		o.TerraformOptions.ExtraArgs.Destroy = append(o.TerraformOptions.ExtraArgs.Destroy, "-parallelism=1")
@@ -402,36 +421,45 @@ func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
 
 	// Provision source and target clusters concurrently to reduce wall-clock time.
 	var srcOpts, tgtOpts *terraform.Options
+	var srcErr, tgtErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		srcOpts = setupTerraform(t, srcPrefix, "./resources")
+		srcOpts, srcErr = setupTerraformE(t, srcPrefix, "./resources")
 	}()
 	go func() {
 		defer wg.Done()
-		tgtOpts = setupTerraform(t, tgtPrefix, "./resources")
+		tgtOpts, tgtErr = setupTerraformE(t, tgtPrefix, "./resources")
 	}()
 	wg.Wait()
 
 	defer func() {
 		var cleanWg sync.WaitGroup
+		var srcCleanErr, tgtCleanErr error
 		if srcOpts != nil {
 			cleanWg.Add(1)
 			go func() {
 				defer cleanWg.Done()
-				cleanupTerraform(t, srcOpts, srcPrefix)
+				srcCleanErr = cleanupTerraformE(t, srcOpts, srcPrefix)
 			}()
 		}
 		if tgtOpts != nil {
 			cleanWg.Add(1)
 			go func() {
 				defer cleanWg.Done()
-				cleanupTerraform(t, tgtOpts, tgtPrefix)
+				tgtCleanErr = cleanupTerraformE(t, tgtOpts, tgtPrefix)
 			}()
 		}
 		cleanWg.Wait()
+		assert.NoError(t, srcCleanErr, "Source cluster cleanup failed")
+		assert.NoError(t, tgtCleanErr, "Target cluster cleanup failed")
 	}()
+
+	require.NoError(t, srcErr, "Source cluster setup failed")
+	require.NoError(t, tgtErr, "Target cluster setup failed")
+	require.NotNil(t, srcOpts, "Source cluster setup did not return terraform options")
+	require.NotNil(t, tgtOpts, "Target cluster setup did not return terraform options")
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
@@ -1053,39 +1081,45 @@ func TestRunFullyConfigurableHeterogeneousIKSToROKS(t *testing.T) {
 
 	// Provision IKS source cluster and ROKS target cluster concurrently.
 	var srcOpts, tgtOpts *terraform.Options
+	var srcErr, tgtErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		srcOpts = setupTerraform(t, srcPrefix, "./resources", map[string]interface{}{
+		srcOpts, srcErr = setupTerraformE(t, srcPrefix, "./resources", map[string]interface{}{
 			"use_iks": true,
 		})
 	}()
 	go func() {
 		defer wg.Done()
-		tgtOpts = setupTerraform(t, tgtPrefix, "./resources")
+		tgtOpts, tgtErr = setupTerraformE(t, tgtPrefix, "./resources")
 	}()
 	wg.Wait()
 
 	defer func() {
 		var cleanWg sync.WaitGroup
+		var srcCleanErr, tgtCleanErr error
 		if srcOpts != nil {
 			cleanWg.Add(1)
 			go func() {
 				defer cleanWg.Done()
-				cleanupTerraform(t, srcOpts, srcPrefix)
+				srcCleanErr = cleanupTerraformE(t, srcOpts, srcPrefix)
 			}()
 		}
 		if tgtOpts != nil {
 			cleanWg.Add(1)
 			go func() {
 				defer cleanWg.Done()
-				cleanupTerraform(t, tgtOpts, tgtPrefix)
+				tgtCleanErr = cleanupTerraformE(t, tgtOpts, tgtPrefix)
 			}()
 		}
 		cleanWg.Wait()
+		assert.NoError(t, srcCleanErr, "Source IKS cluster cleanup failed")
+		assert.NoError(t, tgtCleanErr, "Target ROKS cluster cleanup failed")
 	}()
 
+	require.NoError(t, srcErr, "Source IKS cluster setup failed")
+	require.NoError(t, tgtErr, "Target ROKS cluster setup failed")
 	require.NotNil(t, srcOpts, "Source IKS cluster setup did not return terraform options")
 	require.NotNil(t, tgtOpts, "Target ROKS cluster setup did not return terraform options")
 
@@ -1490,9 +1524,9 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 		if apiKey == "" {
 			return errors.New("TF_VAR_ibmcloud_api_key is empty in PostApplyHook")
 		}
-		brsGUID, _ := opts.LastTestTerraformOutputs["brs_instance_guid"].(string)
-		brsTenant, _ := opts.LastTestTerraformOutputs["brs_tenant_id"].(string)
-		brsCRN, _ := opts.LastTestTerraformOutputs["brs_instance_crn"].(string)
+		brsGUID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_guid")
+		brsTenant := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_tenant_id")
+		brsCRN := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_crn")
 		if brsGUID == "" || brsTenant == "" || brsCRN == "" {
 			return fmt.Errorf("missing BRS outputs in workspace (guid=%q tenant=%q crn=%q)", brsGUID, brsTenant, brsCRN)
 		}
@@ -1805,23 +1839,49 @@ func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
 	tgtRegion := "eu-de"
 
 	var srcOpts, tgtOpts *terraform.Options
+	var srcErr, tgtErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		srcOpts = setupTerraform(t, srcPrefix, "./resources", map[string]interface{}{
+		srcOpts, srcErr = setupTerraformE(t, srcPrefix, "./resources", map[string]interface{}{
 			"region": srcRegion,
 		})
 	}()
 	go func() {
 		defer wg.Done()
-		tgtOpts = setupTerraform(t, tgtPrefix, "./resources", map[string]interface{}{
+		tgtOpts, tgtErr = setupTerraformE(t, tgtPrefix, "./resources", map[string]interface{}{
 			"region": tgtRegion,
 		})
 	}()
 	wg.Wait()
-	defer cleanupTerraform(t, srcOpts, srcPrefix)
-	defer cleanupTerraform(t, tgtOpts, tgtPrefix)
+
+	defer func() {
+		var cleanWg sync.WaitGroup
+		var srcCleanErr, tgtCleanErr error
+		if srcOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				srcCleanErr = cleanupTerraformE(t, srcOpts, srcPrefix)
+			}()
+		}
+		if tgtOpts != nil {
+			cleanWg.Add(1)
+			go func() {
+				defer cleanWg.Done()
+				tgtCleanErr = cleanupTerraformE(t, tgtOpts, tgtPrefix)
+			}()
+		}
+		cleanWg.Wait()
+		assert.NoError(t, srcCleanErr, "Source cluster cleanup failed")
+		assert.NoError(t, tgtCleanErr, "Target cluster cleanup failed")
+	}()
+
+	require.NoError(t, srcErr, "Source cluster setup failed")
+	require.NoError(t, tgtErr, "Target cluster setup failed")
+	require.NotNil(t, srcOpts, "Source cluster setup did not return terraform options")
+	require.NotNil(t, tgtOpts, "Target cluster setup did not return terraform options")
 
 	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
 		Testing:               t,
@@ -1911,6 +1971,26 @@ func assertProtectableNamespace(t *testing.T, ns string, dscNamespaces ...string
 	}
 }
 
+// extractSchematicStringOutput unwraps a string value from Schematics'
+// LastTestTerraformOutputs, which stores raw {"value": ..., "type": ...}
+// envelopes from GET /v1/workspaces/{id}/output_values (as well as plain
+// strings in unit mocks).
+func extractSchematicStringOutput(outputs map[string]interface{}, key string) string {
+	raw, ok := outputs[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return s
+	}
+	if m, ok := raw.(map[string]interface{}); ok {
+		if s, ok := m["value"].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
 // applyManifestWithRetry applies a YAML manifest via kubectl, retrying on
 // admission-webhook warmup and transient API server errors (mirrors
 // scripts/cluster-post-config/sc-encrypted-roks.sh in iks-roks-e2e).
@@ -1927,11 +2007,14 @@ func applyManifestWithRetry(t *testing.T, kubeconfig, manifest, desc string, max
 		"currently unable to handle",
 		"EOF",
 		"context deadline exceeded",
+		"client.timeout",
+		"request canceled",
+		"unexpected error when reading response body",
 	}
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		cmd := exec.Command("kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+		cmd := exec.Command("kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
 		cmd.Stdin = strings.NewReader(manifest)
 		out, err := cmd.CombinedOutput()
 		lastOut = strings.TrimSpace(string(out))

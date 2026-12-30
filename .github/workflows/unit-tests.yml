@@ -61,3 +61,25 @@ jobs:
 
       - name: Run shell script unit tests
         run: bash tests/scripts/test_scripts.sh
+
+  go-unit-tests:
+    name: Go Vet & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/go.mod
+          cache-dependency-path: tests/go.sum
+
+      - name: Run go vet and pure Go unit tests
+        working-directory: tests
+        run: |
+          go vet ./...
+          go test -v -run '^TestExtractSchematicStringOutput$' ./...
