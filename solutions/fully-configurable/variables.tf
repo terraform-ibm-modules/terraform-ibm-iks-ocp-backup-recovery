@@ -61,13 +61,13 @@ variable "source_cluster_resource_group_id" {
 }
 
 variable "brs_resource_group_id" {
-  description = "Resource group ID in which to create the BRS instance. Defaults to `cluster_resource_group_id` when null (same-account deployments). Set this to a resource group in the target account when the BRS instance lives in a different IBM Cloud account from the cluster."
+  description = "Resource group ID in which to create the BRS instance. Defaults to `source_cluster_resource_group_id` when null (same-account deployments). Set this to a resource group in the target account when the BRS instance lives in a different IBM Cloud account from the cluster."
   type        = string
   default     = null
 }
 
 variable "vpc_block_csi_driver_version" {
-  description = "Target version for the `vpc-block-csi-driver` addon on the source cluster. The DA fetches all currently installed addons and upgrades (or installs) `vpc-block-csi-driver` to this version while preserving all other addons. Only applies to VPC clusters — ignored for Classic."
+  description = "Target version for the `vpc-block-csi-driver` addon on the source cluster. With `manage_all_addons = false`, the DA installs or upgrades only `vpc-block-csi-driver` to this version without modifying or removing other cluster addons. Only applies to VPC clusters — ignored for Classic."
   type        = string
   default     = "5.2"
   nullable    = false
@@ -490,16 +490,11 @@ variable "brs_endpoint_type" {
   }
 }
 
-variable "brs_service_endpoints" {
-  type        = string
-  description = "Types of service endpoints to enable when creating a new Backup and Recovery Service instance (`public`, `private`, or `public-and-private`). Ignored when using an existing BRS instance."
-  default     = "public-and-private"
+variable "install_required_binaries" {
+  type        = bool
+  description = "When true (default), downloads missing CLI tools (`jq`, `kubectl`, `ibmcloud`, and the `br`/`ks` plugins) to `/tmp` if they are not already present on PATH. Set to `false` on air-gapped or pre-baked runners where all required binaries are already installed."
+  default     = true
   nullable    = false
-
-  validation {
-    condition     = contains(["public", "private", "public-and-private"], var.brs_service_endpoints)
-    error_message = "`brs_service_endpoints` must be 'public', 'private', or 'public-and-private'."
-  }
 }
 
 variable "datamover_service_type" {
@@ -1188,7 +1183,7 @@ variable "target_kube_type" {
 }
 
 variable "target_brs_connection_name" {
-  description = "Name for the BRS connection to the target cluster in cross-cluster recovery or connected component setup. If null, defaults to '{source_cluster_id}-target-connection'."
+  description = "Name for the BRS connection to the target cluster in cross-cluster recovery or connected component setup. If null, defaults to '{target_cluster_id}-target-connection'."
   type        = string
   default     = null
 }

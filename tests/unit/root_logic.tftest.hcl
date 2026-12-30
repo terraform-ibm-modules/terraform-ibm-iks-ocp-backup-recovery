@@ -911,8 +911,8 @@ run "dsc_immutable_values_and_guard_resources" {
   }
 
   assert {
-    condition     = length(terraform_data.check_existing_registration) == 1 && length(terraform_data.purge_stale_dsc_pvc) == 1 && length(terraform_data.dsc_immutable_values) == 1
-    error_message = "Expected check_existing_registration, purge_stale_dsc_pvc, and dsc_immutable_values to be created in cluster_prep."
+    condition     = length(terraform_data.check_existing_registration) == 1 && length(terraform_data.purge_stale_dsc_pvc) == 1 && length(terraform_data.dsc_immutable_values) == 1 && length(terraform_data.purge_dsc_pvc_on_destroy) == 1
+    error_message = "Expected check_existing_registration, purge_stale_dsc_pvc, dsc_immutable_values, and purge_dsc_pvc_on_destroy to be created in cluster_prep."
   }
 
   assert {

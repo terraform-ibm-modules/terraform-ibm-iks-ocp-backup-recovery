@@ -93,16 +93,27 @@ ibmcloud_login() {
 # 'kKubernetes'"). We GET the group first, extract all required fields,
 # then pass them verbatim back in the update.
 # ---------------------------------------------------------------------------
+PG_NOT_FOUND=0
+
 pg_pause() {
-  local pg_json
-  pg_json=$(ibmcloud backup-recovery protection-group get \
+  local pg_json err_file pg_err
+  err_file=$(mktemp)
+  if ! pg_json=$(ibmcloud backup-recovery protection-group get \
     --id "${API_PG_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>/dev/null) || {
+    --output json -q 2>"${err_file}"); then
+    pg_err=$(cat "${err_file}" 2>/dev/null || true)
+    rm -f "${err_file}"
+    if echo "${pg_err} ${pg_json}" | grep -qiE "404|not found|does not exist"; then
+      echo "Protection group ${API_PG_ID} not found (404) — skipping pause and cancellation." >&2
+      PG_NOT_FOUND=1
+      return 0
+    fi
     echo "Could not fetch protection group details; skipping pause." >&2
-    vlog "protection-group get (error)" "${pg_json}"
+    vlog "protection-group get (error)" "${pg_err} ${pg_json}"
     return 0
-  }
+  fi
+  rm -f "${err_file}"
   vlog "protection-group get" "${pg_json}"
 
   if ! echo "$pg_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
@@ -370,6 +381,11 @@ main() {
 
   echo "Pausing protection group ${API_PG_ID} to block new runs..." >&2
   pg_pause
+
+  if [[ "${PG_NOT_FOUND}" -eq 1 ]]; then
+    echo "Protection group ${API_PG_ID} already deleted — exiting cleanly." >&2
+    exit 0
+  fi
 
   # Wait briefly so any run BRS had already internally queued (but not yet
   # visible via /runs) has time to surface before we check.

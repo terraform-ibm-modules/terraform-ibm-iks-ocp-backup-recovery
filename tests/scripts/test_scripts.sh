@@ -227,6 +227,22 @@ chmod +x "$MOCK_DIR/kubectl"
 rc=0
 PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/check-existing-registration.sh" >/dev/null 2>&1 || rc=$?
 assert_eq "check-existing-registration conflict exits 1" "1" "$rc"
+
+# 4c. kubectl error -> fails closed (exit 1, never silently reports clean)
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+echo "Unable to connect to the server: dial tcp: i/o timeout" >&2
+exit 1
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+ERR_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/check-existing-registration.sh" 2>&1) || rc=$?
+assert_eq "check-existing-registration fails closed on kubectl error" "1" "$rc"
+if grep -q "Failed to list cluster namespaces" <<< "$ERR_OUT"; then
+  pass "check-existing-registration reports kubectl failure clearly"
+else
+  fail "check-existing-registration missing error message: ${ERR_OUT}"
+fi
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
@@ -1706,17 +1722,53 @@ printf '%s\n' "\$*" >> "${CLI_LOG}"
 case "\$*" in
   "login "*) exit 0 ;;
   "is endpoint-gateways "*) printf '[{"id":"vpe-existing","name":"my-vpe","vpc":{"id":"vpc-1"}}]\n' ;;
+  "is subnet-reserved-ips sub-1"*) printf '[{"id":"rip-existing-1","target":{"id":"vpe-existing"}}]\n' ;;
+  "is subnet-reserved-ips sub-2"*) printf '[{"id":"rip-existing-2","target":{"id":"vpe-existing"}}]\n' ;;
   *) exit 0 ;;
 esac
 EOF
 chmod +x "$MOCK_DIR/ibmcloud"
 export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
-VPE_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
+VPE_OUT=$(PATH="$MOCK_DIR:$PATH" PROVIDER_VISIBILITY="private" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
 assert_eq "ensure_vpe idempotent existing VPE returns existing ID" "vpe-existing" "$VPE_OUT"
 if ! grep -q -- "--apikey" "$CLI_LOG"; then
   pass "ensure_vpe does not pass --apikey on ibmcloud login argv"
 else
   fail "ensure_vpe passed --apikey on argv"
+fi
+if grep -q -- "-a private.cloud.ibm.com" "$CLI_LOG"; then
+  pass "ensure_vpe passes private API endpoint when PROVIDER_VISIBILITY=private"
+else
+  fail "ensure_vpe did not pass -a private.cloud.ibm.com: $(cat "$CLI_LOG")"
+fi
+if ! grep -q "subnet-reserved-ip-create" "$CLI_LOG"; then
+  pass "ensure_vpe skips reserved-ip create when all subnets already bound"
+else
+  fail "ensure_vpe unexpectedly created reserved IP: $(cat "$CLI_LOG")"
+fi
+
+# Existing VPE with missing subnet sub-2 -> reconciles ONLY sub-2
+: > "$CLI_LOG"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CLI_LOG}"
+case "\$*" in
+  "login "*) exit 0 ;;
+  "is endpoint-gateways "*) printf '[{"id":"vpe-existing","name":"my-vpe","vpc":{"id":"vpc-1"}}]\n' ;;
+  "is subnet-reserved-ips sub-1"*) printf '[{"id":"rip-existing-1","target":{"id":"vpe-existing"}}]\n' ;;
+  "is subnet-reserved-ips sub-2"*) printf '[]\n' ;;
+  "is subnet-reserved-ip-create sub-2"*) printf '{"id":"rip-reconciled-2"}\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+VPE_REC=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
+if grep -q "rip-reconciled-2" <<< "$VPE_REC" && grep -q "vpe-existing" <<< "$VPE_REC" \
+  && grep -q "subnet-reserved-ip-create sub-2" "$CLI_LOG" \
+  && ! grep -q "subnet-reserved-ip-create sub-1" "$CLI_LOG"; then
+  pass "ensure_vpe reconciles only missing subnet reserved IPs on existing VPE"
+else
+  fail "ensure_vpe reconcile path unexpected: out='${VPE_REC}' log='$(cat "$CLI_LOG")'"
 fi
 
 : > "$CLI_LOG"
@@ -1772,6 +1824,12 @@ done
 cp "${STUB_TAR}" "\$out"
 EOF
 chmod +x "$MOCK_DIR/curl"
+# Mock ibmcloud reporting no plugins so fast-exit does NOT trigger in 17a
+cat > "$MOCK_DIR/ibmcloud" << 'EOF'
+#!/usr/bin/env bash
+printf '[]\n'
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
 TARGET_BIN_DIR="${MOCK_DIR}/bin"
 mkdir -p "${TARGET_BIN_DIR}"
 rc=0
@@ -1783,6 +1841,34 @@ if grep -q "jq:${TARGET_BIN_DIR}" "$INSTALL_LOG" && grep -q "kubectl:${TARGET_BI
   pass "install-binaries installs jq, kubectl, ibmcloud, br, and ks plugins"
 else
   fail "install-binaries missing expected installs: $(cat "$INSTALL_LOG")"
+fi
+
+# 17b. Air-gapped fast-exit when jq/kubectl/ibmcloud + br/ks plugins already exist
+cat > "$MOCK_DIR/jq" << 'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/env PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" jq "$@"
+EOF
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$MOCK_DIR/ibmcloud" << 'EOF'
+#!/usr/bin/env bash
+printf '[{"Name":"backup-recovery"},{"Name":"container-service"}]\n'
+EOF
+cat > "$MOCK_DIR/curl" << 'EOF'
+#!/usr/bin/env bash
+echo "ERROR: curl must not be called in air-gapped fast-exit" >&2
+exit 99
+EOF
+chmod +x "$MOCK_DIR/jq" "$MOCK_DIR/kubectl" "$MOCK_DIR/ibmcloud" "$MOCK_DIR/curl"
+rc=0
+AIRGAP_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/install-binaries.sh" "${TARGET_BIN_DIR}" 2>&1) || rc=$?
+assert_eq "install-binaries air-gapped fast-exit exits 0 without curling GitHub" "0" "$rc"
+if grep -q "already installed" <<< "$AIRGAP_OUT"; then
+  pass "install-binaries reports fast-exit when binaries and plugins exist"
+else
+  fail "install-binaries missing fast-exit message: ${AIRGAP_OUT}"
 fi
 rm -rf "$MOCK_DIR"
 
@@ -1885,6 +1971,75 @@ if grep -q "All BRS-managed resources cleaned up." <<< "$A9_OUT"; then
 else
   fail "wait_for_namespace_cleanup A9 fallback failed: ${A9_OUT}"
 fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 20. cancel_pg_runs 404 short-circuit & wait_for_backup_run HTTP 500 / 400 retry
+###############################################################################
+echo "=== Testing cancel_pg_runs 404 short-circuit & wait_for_backup_run 500/400 handling ==="
+MOCK_DIR=$(make_mock_env)
+SLEEP_LOG="${MOCK_DIR}/sleep.log"
+cat > "$MOCK_DIR/sleep" << EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${SLEEP_LOG}"
+exit 0
+EOF
+chmod +x "$MOCK_DIR/sleep"
+cat > "$MOCK_DIR/ibmcloud" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "login "*|"backup-recovery config set"*) exit 0 ;;
+  "backup-recovery protection-group get"*) echo "HTTP 404: protection group not found" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+rc=0
+C404_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/cancel_pg_runs.sh" us-south tenant/ "tenant/::pg-404" "https://inst.us-south.backup-recovery.cloud.ibm.com" 2>&1) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "cancel_pg_runs 404 short-circuit exits 0" "0" "$rc"
+if grep -q "already deleted" <<< "$C404_OUT" && [[ ! -s "$SLEEP_LOG" ]]; then
+  pass "cancel_pg_runs 404 short-circuit exits without settle sleeps"
+else
+  fail "cancel_pg_runs 404 did not short-circuit cleanly: out='${C404_OUT}' sleeps='$(cat "$SLEEP_LOG" 2>/dev/null || true)'"
+fi
+rm -rf "$MOCK_DIR"
+
+# wait_for_backup_run HTTP 500 retry + RETRY_PREEXISTING_FAILED_RUN HTTP 400 conflict recovery
+MOCK_DIR=$(make_mock_env)
+CNT_FILE="${MOCK_DIR}/cnt"
+echo "0" > "$CNT_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-500"}\n'
+  exit 0
+fi
+if [[ "\$args" == *"-X POST"* ]]; then
+  printf '{"message":"active archival task conflict"}\n400\n'
+  exit 0
+fi
+n=\$(cat "${CNT_FILE}")
+n=\$((n + 1))
+echo "\$n" > "${CNT_FILE}"
+if [[ "\$n" -eq 1 ]]; then
+  printf '{"message":"internal error"}\n500\n'
+elif [[ "\$n" -eq 2 ]]; then
+  printf '{"runs":[{"id":"run-failed-1","status":"Failed","archivalInfo":{"archivalTargetResults":[]}}]}\n200\n'
+else
+  printf '{"runs":[{"id":"run-ok-2","status":"Succeeded","objects":[{"object":{"name":"app-ns"},"localSnapshotInfo":{"snapshotInfo":{"status":"Succeeded","snapshotId":"snap-after-500-400"}}}]}]}\n200\n'
+fi
+EOF
+chmod +x "$MOCK_DIR/curl"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+rc=0
+W500_OUT=$(PATH="$MOCK_DIR:$PATH" RETRY_PREEXISTING_FAILED_RUN="true" \
+  "${REPO_ROOT}/scripts/wait_for_backup_run.sh" "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant/" "public" "inst-500" "pg-500" "5" "1" "$MOCK_DIR" 2>/dev/null) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_backup_run recovers from HTTP 500 and retry-POST HTTP 400" "0" "$rc"
+assert_eq "wait_for_backup_run returns snapshot after 500/400 recovery" "snap-after-500-400" "$(echo "$W500_OUT" | jq -r '.snapshot_id')"
 rm -rf "$MOCK_DIR"
 
 ###############################################################################

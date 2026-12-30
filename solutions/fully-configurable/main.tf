@@ -151,8 +151,8 @@ module "brs_instance" {
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
   endpoint_type             = var.brs_endpoint_type
-  service_endpoints         = var.brs_service_endpoints
   connection_env_type       = var.source_connection_env_type
+  install_required_binaries = var.install_required_binaries
   policies                  = var.policies
 }
 
@@ -166,6 +166,7 @@ module "source_cluster_prep" {
   }
 
   execution_stage              = "cluster_prep"
+  install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.source_cluster_id
   cluster_resource_group_id    = var.source_cluster_resource_group_id
   cluster_config_endpoint_type = var.source_cluster_config_endpoint_type
@@ -211,17 +212,20 @@ module "protect_cluster" {
   }
 
   execution_stage              = "brs_management"
+  install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.source_cluster_id
   cluster_crn                  = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].crn, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].crn, null)
   cluster_endpoint             = local.source_cluster_endpoint
   cluster_resource_group_id    = var.source_cluster_resource_group_id
   cluster_config_endpoint_type = var.source_cluster_config_endpoint_type
-  add_cluster_tags             = var.add_cluster_tags
-  kube_type                    = var.source_kube_type
-  wait_till                    = var.wait_till
-  wait_till_timeout            = var.wait_till_timeout
-  connection_env_type          = var.source_connection_env_type
-  deployment_mode              = var.deployment_mode
+  # ibm_resource_tag runs under the BRS-account provider, which cannot tag
+  # clusters belonging to another IBM Cloud account (cross-account deployments).
+  add_cluster_tags    = var.add_cluster_tags && !local.is_cross_account
+  kube_type           = var.source_kube_type
+  wait_till           = var.wait_till
+  wait_till_timeout   = var.wait_till_timeout
+  connection_env_type = var.source_connection_env_type
+  deployment_mode     = var.deployment_mode
 
   # BRS prerequisite inputs (DA owns the BRS instance via module.brs_instance)
   ibmcloud_api_key         = var.ibmcloud_api_key
@@ -401,7 +405,8 @@ resource "terraform_data" "brs_vpe" {
     interpreter = ["/bin/bash", "-c"]
     command     = "${path.module}/../../scripts/ensure_vpe.sh '${self.triggers_replace.vpe_name}' '${self.triggers_replace.vpc_id}' '${self.triggers_replace.brs_instance_crn}' '${self.triggers_replace.resource_group_id}' '${self.triggers_replace.region}' '${self.triggers_replace.security_group_id}' '${self.triggers_replace.subnet_ids}'"
     environment = {
-      IBMCLOUD_API_KEY = var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY    = var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key # pragma: allowlist secret
+      PROVIDER_VISIBILITY = var.provider_visibility
     }
   }
 
@@ -506,6 +511,7 @@ module "brs_target_connection" {
   access_tags               = var.access_tags
   endpoint_type             = var.brs_endpoint_type
   connection_env_type       = var.target_connection_env_type != null ? var.target_connection_env_type : var.source_connection_env_type
+  install_required_binaries = var.install_required_binaries
   policies                  = []
 }
 
@@ -521,6 +527,7 @@ module "target_cluster_prep" {
   }
 
   execution_stage              = "cluster_prep"
+  install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.target_cluster_id
   cluster_resource_group_id    = var.target_cluster_resource_group_id
   cluster_config_endpoint_type = var.target_cluster_config_endpoint_type
@@ -565,16 +572,19 @@ module "target_cluster_registration" {
   }
 
   execution_stage              = "brs_management"
+  install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.target_cluster_id
   cluster_crn                  = try(data.ibm_container_vpc_cluster.target_cluster[0].crn, null)
   cluster_endpoint             = local.target_cluster_endpoint
   cluster_resource_group_id    = var.target_cluster_resource_group_id
   cluster_config_endpoint_type = var.target_cluster_config_endpoint_type
-  add_cluster_tags             = var.add_cluster_tags
-  kube_type                    = var.target_kube_type != null ? var.target_kube_type : var.source_kube_type
-  wait_till                    = var.wait_till
-  wait_till_timeout            = var.wait_till_timeout
-  ibmcloud_api_key             = var.ibmcloud_api_key
+  # ibm_resource_tag runs under the BRS-account provider, which cannot tag
+  # target clusters belonging to another IBM Cloud account.
+  add_cluster_tags  = var.add_cluster_tags && !local.target_is_cross_account
+  kube_type         = var.target_kube_type != null ? var.target_kube_type : var.source_kube_type
+  wait_till         = var.wait_till
+  wait_till_timeout = var.wait_till_timeout
+  ibmcloud_api_key  = var.ibmcloud_api_key
 
   # BRS prerequisite inputs — same instance as source, target's own connection
   brs_endpoint_type        = var.brs_endpoint_type
@@ -673,9 +683,10 @@ data "ibm_is_subnet" "target_cluster_subnet" {
 }
 
 data "ibm_is_security_group" "target_kube_vpeg_sg" {
-  count    = local.target_brs_vpe_active ? 1 : 0
-  provider = ibm.target_cluster
-  name     = "kube-vpegw-${local.target_resolved_vpc_id}"
+  count      = local.target_brs_vpe_active ? 1 : 0
+  provider   = ibm.target_cluster
+  name       = "kube-vpegw-${local.target_resolved_vpc_id}"
+  depends_on = [data.ibm_container_vpc_cluster.target_cluster]
 }
 
 # VPE Gateway for target cluster — idempotent shell-based creation.
@@ -724,7 +735,8 @@ resource "terraform_data" "target_brs_vpe" {
     interpreter = ["/bin/bash", "-c"]
     command     = "${path.module}/../../scripts/ensure_vpe.sh '${self.triggers_replace.vpe_name}' '${self.triggers_replace.vpc_id}' '${self.triggers_replace.brs_instance_crn}' '${self.triggers_replace.resource_group_id}' '${self.triggers_replace.region}' '${self.triggers_replace.security_group_id}' '${self.triggers_replace.subnet_ids}'"
     environment = {
-      IBMCLOUD_API_KEY = var.target_ibmcloud_api_key != null ? var.target_ibmcloud_api_key : (var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key) # pragma: allowlist secret
+      IBMCLOUD_API_KEY    = var.target_ibmcloud_api_key != null ? var.target_ibmcloud_api_key : (var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key) # pragma: allowlist secret
+      PROVIDER_VISIBILITY = var.provider_visibility
     }
   }
 
@@ -991,14 +1003,19 @@ resource "terraform_data" "recovery_trigger" {
     # script progress/info lines written to stdout do not corrupt the file.
     command = <<-EOT
       set -o pipefail
+      recovery_prefix=""
+      if [ "$${RECOVERY_TYPE}" = "cross-cluster" ]; then
+        recovery_prefix="cross-cluster-"
+      fi
+      recovery_name="$${recovery_prefix}recovery-$${RECOVERY_PG_LABEL}-$(date +%Y%m%d-%H%M)"
       ${path.module}/../../scripts/trigger_recovery.sh \
         '${self.input.url}' \
         '${self.input.tenant}' \
         '${self.input.endpoint_type}' \
         '${self.input.instance_id}' \
         '${self.input.pg_id}' \
-        "${local.snapshot_data.snapshot_id}" \
-        "${self.input.recovery_type == "cross-cluster" ? "cross-cluster-" : ""}recovery-${self.input.recovery_pg_label}-$(date +%Y%m%d-%H%M)" \
+        "$${SNAPSHOT_ID}" \
+        "$${recovery_name}" \
         '${self.input.namespace_prefix}' \
         '${self.input.target_source_id}' \
         '${self.input.binaries_path}' \
@@ -1006,7 +1023,10 @@ resource "terraform_data" "recovery_trigger" {
         | tail -n1 > /tmp/recovery_id_out_${self.id}.txt
     EOT
     environment = {
-      IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
+      IBMCLOUD_API_KEY  = self.input.api_key # pragma: allowlist secret
+      SNAPSHOT_ID       = local.snapshot_data.snapshot_id
+      RECOVERY_PG_LABEL = self.input.recovery_pg_label
+      RECOVERY_TYPE     = self.input.recovery_type
     }
   }
 

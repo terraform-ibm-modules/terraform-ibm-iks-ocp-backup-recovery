@@ -494,7 +494,30 @@ resource "terraform_data" "dsc_immutable_values" {
   count = local.stage_dsc_helm_deployment ? 1 : 0
 
   input = {
-    storage_class                = local.dsc_storage_class
+    storage_class = local.dsc_storage_class
+    namespace     = kubernetes_namespace_v1.dsc_namespace[0].metadata[0].name
+    dsc_name      = var.dsc_name
+  }
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+
+  depends_on = [
+    kubernetes_namespace_v1.dsc_namespace,
+    kubernetes_manifest.dsc_block_sc,
+  ]
+}
+
+# Mutable destroy-time DSC PVC cleanup hook (kept separate from
+# dsc_immutable_values so API key rotations and upgrades from older state
+# always refresh destroy credentials without unfreezing storage_class).
+# helm_release.data_source_connector depends_on this resource so Helm
+# uninstalls first during terraform destroy before PVCs are purged.
+resource "terraform_data" "purge_dsc_pvc_on_destroy" {
+  count = local.stage_dsc_helm_deployment ? 1 : 0
+
+  input = {
     namespace                    = kubernetes_namespace_v1.dsc_namespace[0].metadata[0].name
     kubeconfig_path              = data.ibm_container_cluster_config.cluster_config[0].config_file_path
     dsc_name                     = var.dsc_name
@@ -506,13 +529,8 @@ resource "terraform_data" "dsc_immutable_values" {
     binaries_path                = local.binaries_path
   }
 
-  lifecycle {
-    ignore_changes = [input]
-  }
-
-  # On destroy: delete DSC PVCs after helm uninstall (helm_release depends_on
-  # this resource, so it is destroyed first). RECLAIMPOLICY=Retain PVs are
-  # printed for manual deletion; Delete-policy PVs are removed automatically.
+  # On destroy: delete DSC PVCs after helm uninstall. RECLAIMPOLICY=Retain PVs
+  # are printed for manual deletion; Delete-policy PVs are removed automatically.
   # on_failure = continue: PVC cleanup is best-effort — if the cluster or
   # namespace is already gone (e.g. force-deleted externally), a kubectl error
   # must not block the rest of `terraform destroy`.
@@ -690,6 +708,7 @@ resource "helm_release" "data_source_connector" {
   depends_on = [
     terraform_data.install_dependencies,
     terraform_data.dsc_immutable_values,
+    terraform_data.purge_dsc_pvc_on_destroy,
     terraform_data.wait_for_dsc_node_ready,
     terraform_data.check_existing_registration,
     terraform_data.purge_stale_dsc_pvc,
@@ -846,6 +865,11 @@ resource "ibm_backup_recovery_source_registration" "source_registration" {
   }
 
   lifecycle {
+    precondition {
+      condition     = local.stage_dsc_helm_deployment || (var.brsagent_token != null && trimspace(var.brsagent_token) != "")
+      error_message = "brsagent_token must be provided when registering a cluster without DSC Helm deployment (e.g. execution_stage = \"brs_management\" or \"custom\" with enable_dsc_helm_deployment = false)."
+    }
+
     # Workaround for IBM provider bug where unset connector_group_id is stored as -1
     # in state, causing perpetual -1 -> null drift and update failures
     # ("Entity access info must contain endpoint").
@@ -1274,6 +1298,24 @@ locals {
           length(coalesce(o.quiesce_groups, [])) == 0
         ) && (o.id != null || try(local.namespace_name_to_id[o.name][0], null) != null)
       ]
+      unresolved_object_names = [
+        for o in coalesce(pg.objects, []) : o.name
+        if !(
+          (local.stage_brs_registration || pg.source_id != null) &&
+          length(coalesce(pg.label_ids, [])) == 0 &&
+          o.id == null &&
+          o.name != null && o.name != "" &&
+          !coalesce(o.backup_only_pvc, false) &&
+          !coalesce(o.fail_backup_on_hook_failure, false) &&
+          length(coalesce(o.included_resources, [])) == 0 &&
+          length(coalesce(o.excluded_resources, [])) == 0 &&
+          length(coalesce(o.include_pvcs, [])) == 0 &&
+          length(coalesce(o.exclude_pvcs, [])) == 0 &&
+          o.include_params == null &&
+          o.exclude_params == null &&
+          length(coalesce(o.quiesce_groups, [])) == 0
+        ) && o.id == null && o.name != null && o.name != "" && try(local.namespace_name_to_id[o.name][0], null) == null
+      ]
     }
   }
 }
@@ -1586,6 +1628,11 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
       EOT
     }
 
+    precondition {
+      condition     = length(local.pg_effective_params[each.key].unresolved_object_names) == 0
+      error_message = "Protection group '${each.key}' references object namespace(s) not found in discovered BRS protection sources: ${join(", ", local.pg_effective_params[each.key].unresolved_object_names)}. Verify the namespace(s) exist on the cluster and have been discovered."
+    }
+
     # Narrow ignore_changes to the specific BRS server-mutated sub-fields that
     # drift on read (objects ordering/empty include_params, top-level filter
     # defaults, perform_source_side_deduplication, snapshot_timeout_seconds,
@@ -1673,7 +1720,7 @@ resource "ibm_resource_tag" "cluster_brs_tag" {
 # group that is not currently deletable via terraform. This resource uses a
 # local-exec provisioner to call a script that deletes the protection group.
 resource "terraform_data" "delete_auto_protect_pg" {
-  count = local.stage_protection_groups && var.enable_auto_protect && var.auto_protect_policy_name != null ? 1 : 0
+  count = (local.stage_brs_registration || local.stage_protection_groups) && var.enable_auto_protect && var.auto_protect_policy_name != null ? 1 : 0
 
   input = {
     region = local.brs_instance_region

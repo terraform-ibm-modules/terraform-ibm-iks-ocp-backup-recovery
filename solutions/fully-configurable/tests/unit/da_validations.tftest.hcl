@@ -1388,29 +1388,43 @@ run "da_non_empty_exclude_pvcs_fails_validation" {
   expect_failures = [var.protection_groups]
 }
 
-run "brs_service_endpoints_private_valid" {
+run "auto_protect_invalid_policy_name_fails" {
   command = plan
 
   variables {
-    existing_brs_instance_crn = null
-    create_new_brs_instance   = true
-    brs_instance_name         = "mock-private-brs"
-    region                    = "us-south"
-    brs_service_endpoints     = "private"
+    deployment_mode          = "backup_only"
+    enable_auto_protect      = true
+    auto_protect_policy_name = "NonExistentPolicy"
+    policies = [
+      {
+        name              = "Basic"
+        create_new_policy = false
+      }
+    ]
+  }
+
+  expect_failures = [var.auto_protect_policy_name]
+}
+
+run "cross_account_disables_cluster_brs_tags_automatically" {
+  command = plan
+
+  override_data {
+    target = data.ibm_iam_auth_token.cluster_account
+    values = {
+      # Payload decodes to {"account":{"bss":"99999999"}} (different from BRS account "00000000")
+      iam_access_token = "hdr.eyJhY2NvdW50Ijp7ImJzcyI6Ijk5OTk5OTk5In19.sig"
+    }
+  }
+
+  variables {
+    source_ibmcloud_api_key   = "different-source-account-key" # pragma: allowlist secret
+    add_cluster_tags          = true
+    install_required_binaries = false
   }
 
   assert {
-    condition     = local.is_new_brs_instance == true && var.brs_service_endpoints == "private"
-    error_message = "Expected brs_service_endpoints = 'private' to plan cleanly for a new BRS instance."
+    condition     = local.is_cross_account == true && var.install_required_binaries == false
+    error_message = "Expected cross-account mode to detect is_cross_account = true (gating add_cluster_tags off) and accept install_required_binaries = false."
   }
-}
-
-run "invalid_brs_service_endpoints_fails" {
-  command = plan
-
-  variables {
-    brs_service_endpoints = "invalid-endpoint"
-  }
-
-  expect_failures = [var.brs_service_endpoints]
 }

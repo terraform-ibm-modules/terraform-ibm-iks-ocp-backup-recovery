@@ -91,10 +91,16 @@ call_api() {
     return 0
   fi
 
-  # Treat transient gateway / rate-limit errors as retryable during polling.
-  if [[ "$http_code" -eq 429 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
+  # Treat transient server / gateway / rate-limit errors as retryable during polling.
+  if [[ "$http_code" -eq 429 || "$http_code" -eq 500 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
     echo "API Error: Received transient HTTP $http_code from $path — will retry" >&2
     echo "__HTTP_RETRY__"
+    return 0
+  fi
+
+  if [[ "${ALLOW_HTTP_400:-0}" == "1" && "$http_code" -eq 400 ]]; then
+    echo "API Warning: Received HTTP 400 from $path: $body" >&2
+    echo "__HTTP_400__"
     return 0
   fi
 
@@ -401,13 +407,13 @@ main() {
         if [[ "${RETRY_PREEXISTING_FAILED_RUN:-false}" == "true" && "$seen_valid_poll" -eq 0 && -z "$retried_failed_run_id" && -n "$run_id" ]]; then
           echo "WARNING: Pre-existing backup run ${run_id} failed before polling started (status: ${run_status}); triggering one fresh kRegular run now that discovery/datamover setup is complete..." | tee -a "$debug_file" >&2
           local retry_resp
-          retry_resp=$(call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}')
+          retry_resp=$(ALLOW_HTTP_400=1 call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}')
           if [[ "$retry_resp" == "__HTTP_401__" ]]; then
             refresh_iam_token
             sleep 2
             continue
-          elif [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" ]]; then
-            echo "WARNING: Retry trigger returned transient error (${retry_resp}); will retry on next poll..." | tee -a "$debug_file" >&2
+          elif [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" || "$retry_resp" == "__HTTP_400__" ]]; then
+            echo "WARNING: Retry trigger returned transient/conflict response (${retry_resp}); will retry on next poll..." | tee -a "$debug_file" >&2
           else
             consecutive_401=0
             retried_failed_run_id="${run_id}"

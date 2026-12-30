@@ -497,3 +497,63 @@ run "brs_management_add_cluster_tags_without_crn_fails_precondition" {
 
   expect_failures = [ibm_resource_tag.cluster_brs_tag]
 }
+
+run "brs_management_without_brsagent_token_fails_precondition" {
+  command = plan
+
+  variables {
+    execution_stage  = "brs_management"
+    cluster_endpoint = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    cluster_crn      = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+    brsagent_token   = null
+    add_cluster_tags = false
+  }
+
+  expect_failures = [ibm_backup_recovery_source_registration.source_registration]
+}
+
+run "unresolved_non_plain_object_namespace_fails_precondition" {
+  command = plan
+
+  override_data {
+    target = data.ibm_backup_recovery_protection_sources.sources
+    values = {
+      protection_sources = [
+        {
+          nodes = [
+            {
+              protection_source = [{ id = 1000, name = "mock-vpc-cluster-id" }]
+              nodes = [
+                {
+                  protection_source = [{ id = 1001, parent_id = 1000, name = "existing-ns" }]
+                  nodes             = []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  variables {
+    execution_stage          = "custom"
+    enable_brs_registration  = false
+    enable_protection_groups = true
+    add_cluster_tags         = false
+    protection_groups = [
+      {
+        name        = "unresolved-obj-pg"
+        policy_name = "Basic"
+        objects = [
+          {
+            name            = "nonexistent-ns"
+            backup_only_pvc = true
+          }
+        ]
+      }
+    ]
+  }
+
+  expect_failures = [ibm_backup_recovery_protection_group.protection_group]
+}

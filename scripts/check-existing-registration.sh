@@ -26,8 +26,14 @@ fi
 
 echo "Checking cluster for existing BRS agent namespaces..."
 
-# Find all namespaces matching brs-backup-agent-
-agent_namespaces=$(kubectl get ns -o name 2>/dev/null | grep "namespace/brs-backup-agent-" || true)
+# Find all namespaces matching brs-backup-agent- (fail closed if kubectl cannot
+# reach or authenticate against the cluster so errors are never masked as clean).
+if ! all_namespaces=$(kubectl get ns -o name 2>&1); then
+  echo "ERROR: Failed to list cluster namespaces via kubectl (cannot verify existing BRS registration):" >&2
+  echo "${all_namespaces}" >&2
+  exit 1
+fi
+agent_namespaces=$(printf '%s\n' "${all_namespaces}" | grep "namespace/brs-backup-agent-" || true)
 
 if [[ -z "$agent_namespaces" ]]; then
   echo "No existing BRS agent namespaces found — cluster is clean for registration."
