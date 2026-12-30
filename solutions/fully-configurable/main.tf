@@ -115,14 +115,17 @@ locals {
 
   # Cluster regions — mirror the provider.tf fallback chains so that VPC IS API
   # calls (subnet lookups, security group, VPE gateway) target the right region.
-  # When source_cluster_region/target_cluster_region are unset and var.region is
-  # null (existing_brs_instance_crn mode), fall back to local.region parsed from
-  # the BRS instance CRN instead of null.
-  source_cluster_region_resolved = var.source_cluster_region != null ? var.source_cluster_region : local.region
+  # Fallback order: explicit cluster region -> var.region -> local.region
+  # (CRN-parsed BRS region only when var.region is null).
+  # Do NOT fall back to local.region ahead of var.region: callers frequently
+  # pass existing_brs_instance_crn in one region (e.g. au-syd) and var.region
+  # for the cluster VPC region (e.g. ca-tor, eu-gb, br-sao) without setting
+  # source_cluster_region; ibm.source_cluster uses var.region, so brs_vpe must too.
+  source_cluster_region_resolved = var.source_cluster_region != null ? var.source_cluster_region : (
+    var.region != null ? var.region : local.region
+  )
   target_cluster_region_resolved = (
-    var.target_cluster_region != null ? var.target_cluster_region : (
-      var.source_cluster_region != null ? var.source_cluster_region : local.region
-    )
+    var.target_cluster_region != null ? var.target_cluster_region : local.source_cluster_region_resolved
   )
 }
 

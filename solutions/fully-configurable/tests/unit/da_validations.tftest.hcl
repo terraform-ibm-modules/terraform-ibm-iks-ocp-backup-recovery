@@ -1260,6 +1260,27 @@ run "existing_brs_crn_with_null_region_resolves_cluster_regions" {
   }
 }
 
+run "existing_brs_crn_with_explicit_region_uses_region_for_vpe" {
+  command = plan
+
+  variables {
+    region                    = "ca-tor"
+    source_cluster_region     = null
+    target_cluster_region     = null
+    existing_brs_instance_crn = "crn:v1:bluemix:public:backup-recovery:au-syd:a/0123456789abcdef0123456789abcdef:11111111-2222-3333-4444-555555555555::"
+  }
+
+  assert {
+    condition = (
+      local.region == "au-syd" &&
+      local.source_cluster_region_resolved == "ca-tor" &&
+      local.target_cluster_region_resolved == "ca-tor" &&
+      terraform_data.brs_vpe[0].triggers_replace.region == "ca-tor"
+    )
+    error_message = "Expected explicit region (ca-tor) to take precedence over existing_brs_instance_crn region (au-syd) for cluster and VPE region resolution, while local.region remains au-syd."
+  }
+}
+
 run "classic_target_connection_env_type_fails" {
   command = plan
 
