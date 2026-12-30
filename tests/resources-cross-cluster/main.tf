@@ -21,7 +21,7 @@ module "crn_parser" {
   crn     = local.existing_brs_instance_crn
 }
 
-# Pre-provision Source Connection in existing BRS instance
+# Pre-provision Source Connection in BRS instance
 module "source_connection" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
   version                   = "2.0.1"
@@ -34,10 +34,11 @@ module "source_connection" {
   create_new_connection     = true
   connection_env_type       = "kIksVpc"
   existing_brs_instance_crn = local.existing_brs_instance_crn
+  create_new_instance       = local.existing_brs_instance_crn == null
   policies                  = []
 }
 
-# Pre-provision Target Connection in existing BRS instance
+# Pre-provision Target Connection in the same BRS instance
 module "target_connection" {
   source                    = "terraform-ibm-modules/backup-recovery/ibm"
   version                   = "2.0.1"
@@ -49,7 +50,7 @@ module "target_connection" {
   connection_name           = "${var.prefix}-target-connection"
   create_new_connection     = true
   connection_env_type       = "kIksVpc"
-  existing_brs_instance_crn = local.existing_brs_instance_crn
+  existing_brs_instance_crn = module.source_connection.brs_instance_crn
   create_new_instance       = false
   policies                  = []
 }
@@ -59,11 +60,10 @@ module "target_connection" {
 # the deregistration in the background. If we delete the connection too soon,
 # BRS rejects with "can't be deleted as it is being used by the source".
 #
-# This sleep fires on destroy BEFORE the connection modules are destroyed,
-# giving BRS at least 15 minutes to complete all pending async deregistrations.
+# This sleep fires on destroy BEFORE the connection modules are destroyed.
 # It depends_on both modules so Terraform's destroy order is:
-#   this sleep (15m) → module.source_connection → module.target_connection
+#   this sleep -> module.source_connection -> module.target_connection
 resource "time_sleep" "pre_connection_delete_wait" {
   depends_on       = [module.source_connection, module.target_connection]
-  destroy_duration = "15m"
+  destroy_duration = var.pre_connection_delete_wait_duration
 }

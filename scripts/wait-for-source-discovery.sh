@@ -63,7 +63,8 @@ err_file="${ISOLATED_IBMCLOUD_HOME}/cli_err.log"
 
 IBMCLOUD_API_ENDPOINT=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
 echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${IBMCLOUD_API_ENDPOINT})..." >&2
-retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q >&2  # pragma: allowlist secret
+export IBMCLOUD_API_KEY
+retry_cmd 3 10 ibmcloud login -a "${IBMCLOUD_API_ENDPOINT}" -r "${REGION}" -q >&2
 
 brs_url="$(brs_endpoint_service_url "${BRS_ENDPOINT}")"
 echo "Setting BRS service URL: ${brs_url}" >&2

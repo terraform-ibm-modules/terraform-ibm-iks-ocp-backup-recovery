@@ -23,23 +23,33 @@ locals {
   brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : var.region
 
   # cluster_id resolves to the newly-created cluster ID or the existing one.
-  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].name : ibm_container_vpc_cluster.vpc_cluster[0].id
+  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].id : ibm_container_vpc_cluster.vpc_cluster[0].id
+
+  # All subnet IDs attached to an existing cluster's worker pools (for auto-discovery
+  # when the caller does not pass var.vpc_id / var.vpc_subnets explicitly).
+  cluster_subnet_ids = var.cluster_name_id != null && length(var.vpc_subnets) == 0 ? distinct(flatten(
+    data.ibm_container_vpc_cluster.vpc_cluster_data[0].worker_pools[*].zones[*].subnets[*].id
+  )) : []
 
   # VPC and subnet info for the VPE Gateway.
-  # For a new cluster these are known at plan time from the ibm_is_* resources.
-  # For an existing cluster (cluster_name_id != null) the caller must supply
-  # var.vpc_id and var.vpc_subnets explicitly.
-  vpc_id = var.cluster_name_id == null ? ibm_is_vpc.vpc[0].id : var.vpc_id
+  # For a new cluster these come from ibm_is_* resources created below.
+  # For an existing cluster, explicit var.vpc_id/var.vpc_subnets are used if provided,
+  # otherwise they are auto-discovered from the cluster's worker pool subnets.
+  vpc_id = var.cluster_name_id == null ? ibm_is_vpc.vpc[0].id : (var.vpc_id != null ? var.vpc_id : try(data.ibm_is_subnet.cluster_subnet[0].vpc, null))
   vpc_subnets = var.cluster_name_id == null ? [
     {
       name = ibm_is_subnet.subnet_zone_1[0].name
       id   = ibm_is_subnet.subnet_zone_1[0].id
       zone = ibm_is_subnet.subnet_zone_1[0].zone
     }
-  ] : var.vpc_subnets
+    ] : (length(var.vpc_subnets) > 0 ? var.vpc_subnets : [for s in data.ibm_is_subnet.cluster_subnet : {
+      name = s.name
+      id   = s.id
+      zone = s.zone
+  }])
 
   brs_vpe_name     = "${var.prefix}-brs-connection-vpe"
-  brs_vpe_subnets  = { for s in local.vpc_subnets : s.zone => s }
+  brs_vpe_subnets  = { for s in local.vpc_subnets : s.zone => s... }
   brs_instance_crn = module.brs_instance.brs_instance_crn
 }
 
@@ -84,6 +94,12 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   public_gateway           = ibm_is_public_gateway.gateway[0].id
 }
 
+resource "time_sleep" "wait_for_subnet" {
+  count           = var.cluster_name_id == null ? 1 : 0
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "30s"
+}
+
 ##############################################################################
 # IKS VPC Cluster  (only when creating a new cluster)
 ##############################################################################
@@ -105,6 +121,7 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
   lifecycle {
     ignore_changes = [tags]
   }
+  depends_on = [time_sleep.wait_for_subnet]
 }
 
 # Install / upgrade vpc-block-csi-driver to 5.2 immediately after the cluster
@@ -136,6 +153,11 @@ data "ibm_container_vpc_cluster" "vpc_cluster_data" {
   count             = var.cluster_name_id != null ? 1 : 0
   name              = var.cluster_name_id
   resource_group_id = module.resource_group.resource_group_id
+}
+
+data "ibm_is_subnet" "cluster_subnet" {
+  count      = length(local.cluster_subnet_ids)
+  identifier = local.cluster_subnet_ids[count.index]
 }
 
 # Drop the legacy full-addon state entry on upgrade without disabling other addons.
@@ -428,7 +450,10 @@ module "backup_recovery" {
     }
   ]
 
-  depends_on = [kubernetes_deployment_v1.test_workloads]
+  depends_on = [
+    kubernetes_deployment_v1.test_workloads,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
+  ]
 }
 
 ##############################################################################
@@ -446,7 +471,7 @@ data "ibm_is_security_group" "kube_vpeg_sg" {
 }
 
 locals {
-  brs_vpe_subnets_list = var.create_source_cluster_brs_vpe_gateway ? values(local.brs_vpe_subnets) : []
+  brs_vpe_subnets_list = var.create_source_cluster_brs_vpe_gateway ? [for v in values(local.brs_vpe_subnets) : v[0]] : []
 }
 
 resource "ibm_is_subnet_reserved_ip" "brs_vpe" {
@@ -470,7 +495,6 @@ resource "ibm_is_virtual_endpoint_gateway" "brs_vpe" {
   }
 
   depends_on = [
-    module.backup_recovery,
     ibm_is_subnet_reserved_ip.brs_vpe,
   ]
 }

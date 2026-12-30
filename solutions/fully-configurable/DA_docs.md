@@ -1,187 +1,239 @@
-## Protection Policy Variable
+## Protection Policies Variable (`policies`)
 
-The `policy` variable defines backup **schedule**, **retention**, and optional advanced settings for a protection policy.
+The `policies` variable is a `list(object({...}))` that defines the protection policies to look up or create on the IBM Cloud Backup and Recovery Service (BRS) instance.
 
+### Main Policy Modes
 
-### Main Policy Types
+| Policy Mode | `create_new_policy` | `schedule` | `retention` | Description |
+|---|---|---|---|---|
+| **Existing** | `false` (default) | **must be omitted / `null`** | **must be omitted / `null`** | Look up a pre-existing policy on the BRS instance by `name` (for example, `"Basic"`). |
+| **Custom** | `true` | **required** | **required** | Create a new custom policy with the specified schedule, retention, and optional advanced blocks. |
 
-| Policy Style       | Name               | Schedule | Retention | Description                                  |
-|--------------------|--------------------|----------|-----------|----------------------------------------------|
-| **Existing**       | any existing policy name | **not allowed** | **not allowed** | Use pre-existing policy by name |
-| **Custom**         | any custom name    | **required**    | **required**    | Fully customizable schedule + retention      |
+### Validation Rules (Enforced at Plan Time)
 
-> **Validation rule** — enforced automatically:
-> - If schedule & retention are **null/omitted** → treated as an existing policy (any name is valid)
-> - If both schedule **and** retention are provided → a new custom policy is created
+1. **Non-empty unique names:** Every policy must have a non-empty `name`, and policy names must be unique within `policies`.
+2. **Existing vs. Custom (`create_new_policy`):**
+   - When `create_new_policy = false` (default), both `schedule` and `retention` must be omitted/`null`.
+   - When `create_new_policy = true`, both `schedule` and `retention` must be provided.
+3. **Matching schedule sub-block:** When `schedule` is set, its sub-block must match `schedule.unit` (`Minutes` -> `minute_schedule`, `Hours` -> `hour_schedule`, `Days` -> `day_schedule`, `Weeks` -> `week_schedule`, `Months` -> `month_schedule`, `Years` -> `year_schedule`).
+4. **WORM / DataLock consistency (Rule 4b):** If `retention.data_lock_config` (WORM) is enabled on a policy, every entry in `extended_retention` on that same policy must also specify `retention.data_lock_config`.
+5. **Auto-Protect linkage:** When `enable_auto_protect = true` (outside `connected_component` mode), `auto_protect_policy_name` must match the `name` of an entry in `policies`.
 
 ---
 
-### Advanced Policy Attributes
-
-You can further customize your policy with these optional blocks:
+### Optional Advanced Policy Attributes
 
 | Attribute | Purpose |
-|-----------|---------|
-| **Blackout Windows** | Define specific times when backups should **not** run (e.g., peak business hours). |
-| **Run Timeouts** | Set maximum duration for backup jobs to prevent hung processes from consuming resources. |
-| **Full Backups** | Configure periodic full backups on top of incrementals, with their own retention period. |
-| **Extended Retention** | "Pin" specific snapshots (e.g., weekly or monthly) to be kept longer than the standard retention. |
+|---|---|
+| **`blackout_window`** | Define maintenance/peak windows when backups must **not** start. |
+| **`run_timeouts`** | Cap maximum duration (`timeout_mins`) for backup runs (`kRegular`, `kFull`, `kLog`, `kSystem`) to prevent hung jobs. |
+| **`extended_retention`** | Retain periodic snapshots (for example, weekly or monthly) longer than the base `retention` period. |
+| **`retry_options`** | Configure retry count and retry interval when a backup run fails. |
+| **`cascaded_targets_config`** | Configure secondary replication (`replication_targets`), external archival (`archival_targets`), or cloud spin (`cloud_spin_targets`). |
 
 ---
 
 ### Examples
 
-#### 1. Using an Existing Policy (Recommended for quick/standard protection)
-
-```
- {
-  name                      = "my-existing-policy"
-  use_default_backup_target = true
-  # schedule and retention must NOT be set
-}
-```
-
-#### 2. Every 4 hours + keep 31 days
-
-```
- {
-  name = "frequent-daily"
-
-  schedule = {
-    unit      = "Hours"
-    frequency = 4
-  }
-
-  retention = {
-    duration = 31
-    unit     = "Days"
-  }
-
-  use_default_backup_target = true
-}
-```
-
-#### 3. Daily at 2:00 AM + keep for 12 weeks
-
-```
- {
-  name = "daily-backup-2am"
-
-  schedule = {
-    unit      = "Days"
-    frequency = 1
-
-    # Optional - forces run at 2:00 (many systems interpret this as start-of-day offset)
-    hour_schedule = {
-      frequency = 2   # many vendors use this for hour of day (0-23)
-    }
-  }
-
-  retention = {
-    duration = 12
-    unit     = "Weeks"
-  }
-}
-```
-
-#### 4. Weekly (every Sunday) + monthly retention + WORM/Compliance lock
-
-```
- {
-  name = "weekly-compliance-critical"
-
-  schedule = {
-    unit = "Weeks"
-    week_schedule = {
-      day_of_week = ["Sunday"]
-    }
-  }
-
-  retention = {
-    duration = 7
-    unit     = "Years"
-
-    data_lock_config = {
-      mode                           = "Compliance"
-      unit                           = "Years"
-      duration                       = 7
-      enable_worm_on_external_target = true
-    }
-  }
-}
-```
-
-#### 5. Monthly on last day of month + yearly last day
-
-```
- {
-  name = "end-of-month-critical"
-
-  schedule = {
-    unit = "Months"
-
-    month_schedule = {
-      day_of_month = -1           # many systems accept -1 = last day
-      # Alternative styles some vendors support:
-      # day_of_week   = ["Friday"]
-      # week_of_month = "Last"
-    }
-  }
-
-  retention = {
-    duration = 10
-    unit     = "Years"
-  }
-}
-```
-
-#### 6. Advanced: Blackout Windows & Extended Retention
+#### 1. Using an Existing Policy (Default / Quick Start)
 
 ```hcl
-{
-  name = "advanced-production-policy"
-  schedule = {
-    unit      = "Hours"
-    frequency = 4
+policies = [
+  {
+    name              = "Basic"
+    create_new_policy = false
   }
-  retention = {
-    duration = 30
-    unit     = "Days"
-  }
-  # Don't run backups during Monday morning maintenance
-  blackout_window = [
-    {
-      day = "Monday"
-      start_time = { hour = 8, minute = 0 }
-      end_time   = { hour = 12, minute = 0 }
-    }
-  ]
-  # Keep a monthly snapshot for 2 years
-  extended_retention = [
-    {
-      schedule  = { unit = "Months", frequency = 1 }
-      retention = { duration = 2, unit = "Years" }
-    }
-  ]
-}
+]
 ```
 
-### Quick Reference Table – Schedule Units
+#### 2. Every 4 Hours + Keep 31 Days
 
-| Unit      | Required Fields                     | Optional Fine-tuning fields                     | Typical Use-case                     |
-|-----------|-------------------------------------|--------------------------------------------------|--------------------------------------|
-| Minutes   | frequency                           | minute_schedule, hour_schedule                  | Very frequent (log shipping style)   |
-| Hours     | frequency                           | hour_schedule                                   | Common (4h, 6h, 12h)                 |
-| Days      | frequency                           | hour_schedule, day_schedule                     | Daily backups                        |
-| Weeks     | —                                   | week_schedule.day_of_week                       | Weekly full + incrementals           |
-| Months    | —                                   | month_schedule.{day_of_week, week_of_month, day_of_month} | Monthly long-term archival       |
-| Years     | —                                   | year_schedule.day_of_year                       | Yearly compliance snapshots          |
+```hcl
+policies = [
+  {
+    name              = "frequent-daily"
+    create_new_policy = true
+
+    schedule = {
+      unit = "Hours"
+      hour_schedule = {
+        frequency = 4
+      }
+    }
+
+    retention = {
+      duration = 31
+      unit     = "Days"
+    }
+
+    use_default_backup_target = true
+  }
+]
+```
+
+#### 3. Daily Backup + Keep for 12 Weeks
+
+```hcl
+policies = [
+  {
+    name              = "daily-12w"
+    create_new_policy = true
+
+    schedule = {
+      unit = "Days"
+      day_schedule = {
+        frequency = 1
+      }
+    }
+
+    retention = {
+      duration = 12
+      unit     = "Weeks"
+    }
+  }
+]
+```
+
+#### 4. Weekly (Every Sunday) + WORM Compliance Lock + Extended Retention
+
+When `retention.data_lock_config` is enabled, any `extended_retention` entry must also define `retention.data_lock_config` (Rule 4b):
+
+```hcl
+policies = [
+  {
+    name              = "weekly-compliance-critical"
+    create_new_policy = true
+
+    schedule = {
+      unit = "Weeks"
+      week_schedule = {
+        day_of_week = ["Sunday"]
+      }
+    }
+
+    retention = {
+      duration = 7
+      unit     = "Years"
+
+      data_lock_config = {
+        mode                           = "Compliance"
+        unit                           = "Years"
+        duration                       = 7
+        enable_worm_on_external_target = true
+      }
+    }
+
+    extended_retention = [
+      {
+        schedule = {
+          unit      = "Months"
+          frequency = 1
+        }
+        retention = {
+          duration = 7
+          unit     = "Years"
+          data_lock_config = {
+            mode                           = "Compliance"
+            unit                           = "Years"
+            duration                       = 7
+            enable_worm_on_external_target = true
+          }
+        }
+        run_type = "Regular"
+      }
+    ]
+  }
+]
+```
+
+#### 5. Monthly (First Day of Month) + 10-Year Retention
+
+```hcl
+policies = [
+  {
+    name              = "monthly-critical"
+    create_new_policy = true
+
+    schedule = {
+      unit = "Months"
+      month_schedule = {
+        day_of_month = 1
+      }
+    }
+
+    retention = {
+      duration = 10
+      unit     = "Years"
+    }
+  }
+]
+```
+
+#### 6. Advanced: Blackout Windows, Run Timeouts & Extended Retention (Non-WORM)
+
+```hcl
+policies = [
+  {
+    name              = "advanced-production-policy"
+    create_new_policy = true
+
+    schedule = {
+      unit = "Hours"
+      hour_schedule = {
+        frequency = 4
+      }
+    }
+
+    retention = {
+      duration = 30
+      unit     = "Days"
+    }
+
+    # Do not start backups during Monday morning maintenance
+    blackout_window = [
+      {
+        day        = "Monday"
+        start_time = { hour = 8, minute = 0, time_zone = "UTC" }
+        end_time   = { hour = 12, minute = 0, time_zone = "UTC" }
+      }
+    ]
+
+    # Cap regular backup run duration at 2 hours
+    run_timeouts = [
+      {
+        timeout_mins = 120
+        backup_type  = "kRegular"
+      }
+    ]
+
+    # Keep a monthly snapshot for 2 years
+    extended_retention = [
+      {
+        schedule  = { unit = "Months", frequency = 1 }
+        retention = { duration = 2, unit = "Years" }
+        run_type  = "Regular"
+      }
+    ]
+  }
+]
+```
+
+### Quick Reference Table — Schedule Units
+
+| `schedule.unit` | Matching Sub-block | Key Fields | Typical Use-case |
+|---|---|---|---|
+| `Minutes` | `minute_schedule` | `frequency` | High-frequency backups |
+| `Hours` | `hour_schedule` | `frequency` | Common periodic backups (4h, 6h, 12h) |
+| `Days` | `day_schedule` | `frequency` | Daily backups |
+| `Weeks` | `week_schedule` | `day_of_week` | Weekly snapshots |
+| `Months` | `month_schedule` | `day_of_month` or `day_of_week` + `week_of_month` | Monthly long-term archival |
+| `Years` | `year_schedule` | `day_of_year` | Yearly compliance snapshots |
 
 ### Policy Best Practices
 
-- Start with an existing policy when suitable (omit schedule and retention)
-- Always set both **schedule** + **retention** for custom policies
-- Use **Blackout Windows** to avoid performance impact during peak hours
-- Use **Extended Retention** instead of keeping ALL backups for a long time (saves storage costs)
-- Use descriptive names: `daily-2am-30d`, `weekly-2y`, `hourly-7d`
-- [Policy creation](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-baas-policy-creation)
+- Start with an existing policy (`create_new_policy = false`) when suitable.
+- Set `create_new_policy = true` together with both `schedule` and `retention` for custom policies.
+- Use `blackout_window` to avoid running backups during peak traffic windows.
+- Use `extended_retention` instead of retaining every incremental backup for years.
+- When using WORM (`data_lock_config`), set `data_lock_config` on both the base `retention` and every `extended_retention` entry.
+- Reference: [IBM Cloud Backup and Recovery Policy Creation](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-baas-policy-creation)

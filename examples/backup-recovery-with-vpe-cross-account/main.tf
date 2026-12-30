@@ -35,14 +35,16 @@
 locals {
   brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : (var.brs_region != null ? var.brs_region : var.region)
 
-  # cluster_id: existing cluster name/ID or newly created cluster ID.
-  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].name : ibm_container_vpc_cluster.vpc_cluster[0].id
+  # cluster_id: existing cluster ID or newly created cluster ID.
+  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].id : ibm_container_vpc_cluster.vpc_cluster[0].id
 
   # cluster_endpoint / cluster_crn: resolved from whichever source-account data
-  # source or resource is active. Passed into module.backup_recovery so the root
-  # module does not need to query the cluster API with the target-account provider.
-  cluster_endpoint = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
-  cluster_crn      = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
+  # source or resource is active. Falls back to the private endpoint when the
+  # public endpoint is empty (private-only cluster) or when private is requested.
+  cluster_public_endpoint  = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
+  cluster_private_endpoint = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].private_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url
+  cluster_endpoint         = (var.cluster_config_endpoint_type == "private" || local.cluster_public_endpoint == "") ? local.cluster_private_endpoint : local.cluster_public_endpoint
+  cluster_crn              = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
 
   # vpc_id / vpc_subnets: used by ibm_is_virtual_endpoint_gateway.brs_vpe and
   # data.ibm_is_security_group.kube_vpeg_sg.
@@ -151,6 +153,12 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   public_gateway           = ibm_is_public_gateway.gateway[0].id
 }
 
+resource "time_sleep" "wait_for_subnet" {
+  count           = var.cluster_name_id == null ? 1 : 0
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "30s"
+}
+
 ##############################################################################
 # Source-account IKS cluster  (created when cluster_name_id = null)
 ##############################################################################
@@ -176,6 +184,8 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
   lifecycle {
     ignore_changes = [tags]
   }
+
+  depends_on = [time_sleep.wait_for_subnet]
 }
 
 # Install / upgrade vpc-block-csi-driver to 5.2 immediately after the cluster
@@ -254,7 +264,17 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = local.cluster_id
   resource_group_id = module.source_resource_group.resource_group_id
   admin             = true
-  endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
+  config_dir        = "${path.module}/kubeconfig"
+  endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : (local.cluster_public_endpoint == "" ? "private" : null)
+}
+
+resource "time_sleep" "wait_operators" {
+  depends_on = [
+    data.ibm_container_cluster_config.cluster_config,
+    ibm_container_addons.vpc_cluster_addons,
+    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
+  ]
+  create_duration = "60s"
 }
 
 ##############################################################################
@@ -338,8 +358,8 @@ module "source_cluster_prep" {
   brs_connector_metadata = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? null : module.brs_instance.brs_connector_metadata
 
   depends_on = [
-    ibm_container_addons.vpc_cluster_addons,
-    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
+    time_sleep.wait_operators,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
   ]
 }
 
@@ -555,6 +575,7 @@ module "backup_recovery" {
   depends_on = [
     module.source_cluster_prep,
     kubernetes_deployment_v1.test_workloads,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
   ]
 }
 
@@ -575,14 +596,12 @@ module "brs_s2s_auth" {
       source_service_name         = "is"
       source_resource_type        = "endpoint-gateway"
       source_service_account_id   = local.source_account_id
-      target_service_name         = "backup-recovery"
+      target_service_name         = var.service_type
       target_resource_instance_id = module.brs_instance.brs_instance_guid
       roles                       = ["Viewer"]
       description                 = "Allow source-account VPC endpoint-gateway to target BRS instance ${module.brs_instance.brs_instance_guid}"
     }
   }
-
-  depends_on = [module.backup_recovery]
 }
 
 ##############################################################################

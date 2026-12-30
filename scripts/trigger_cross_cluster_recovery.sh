@@ -23,16 +23,24 @@ URL=$1
 URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
-# shellcheck disable=SC2034  # Used in API URL construction
+# shellcheck disable=SC2034  # Accepted for signature parity with other BRS scripts
 INSTANCE_ID=$4
-SOURCE_PG_ID=$5
+# Strip any composite "<tenant>::" prefix from Terraform resource IDs.
+SOURCE_PG_ID="${5#*::}"
 TARGET_SOURCE_ID=$6
 SNAPSHOT_ID=$7
 RECOVERY_NAME=$8
 NAMESPACE_PREFIX=${9:-restored-}
 BINARIES_PATH=${10:-/tmp}
 
-export PATH="${PATH}:${BINARIES_PATH}"
+if [[ ":${PATH}:" != *":${BINARIES_PATH}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH}"
+fi
+
+if ! [[ "${TARGET_SOURCE_ID}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: TARGET_SOURCE_ID must be numeric, got '${TARGET_SOURCE_ID}'" >&2
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
@@ -48,42 +56,35 @@ echo "Snapshot ID: ${SNAPSHOT_ID}" >&2
 
 IAM_TOKEN=$(get_iam_token "${IBMCLOUD_API_KEY}" "${ENDPOINT_TYPE}")
 
-# Create recovery request with correct structure based on UI-generated recovery
-# The key is: kubernetesParams.recoverNamespaceParams.kubernetesTargetParams.recoveryTargetConfig
-RECOVERY_PAYLOAD=$(cat <<PAYLOAD
-{
-  "name": "${RECOVERY_NAME}",
-  "snapshotEnvironment": "kKubernetes",
-  "kubernetesParams": {
-    "recoveryAction": "RecoverNamespaces",
-    "objects": [{
-      "snapshotId": "${SNAPSHOT_ID}",
-      "protectionGroupId": "${SOURCE_PG_ID}"
-    }],
-    "recoverNamespaceParams": {
-      "targetEnvironment": "kKubernetes",
-      "kubernetesTargetParams": {
-        "objects": [{
-          "snapshotId": "${SNAPSHOT_ID}",
-          "protectionGroupId": "${SOURCE_PG_ID}"
-        }],
-        "recoveryTargetConfig": {
-          "recoverToNewSource": true,
-          "newSourceConfig": {
-            "source": {
-              "id": ${TARGET_SOURCE_ID}
+# Build recovery request safely via jq to avoid JSON injection from special characters.
+RECOVERY_PAYLOAD=$(jq -cn \
+  --arg name "${RECOVERY_NAME}" \
+  --arg snapshotId "${SNAPSHOT_ID}" \
+  --arg pgId "${SOURCE_PG_ID}" \
+  --arg nsPrefix "${NAMESPACE_PREFIX}" \
+  --argjson targetSourceId "${TARGET_SOURCE_ID}" '
+  {
+    name: $name,
+    snapshotEnvironment: "kKubernetes",
+    kubernetesParams: {
+      recoveryAction: "RecoverNamespaces",
+      objects: [{snapshotId: $snapshotId, protectionGroupId: $pgId}],
+      recoverNamespaceParams: {
+        targetEnvironment: "kKubernetes",
+        kubernetesTargetParams: {
+          objects: [{snapshotId: $snapshotId, protectionGroupId: $pgId}],
+          recoveryTargetConfig: {
+            recoverToNewSource: true,
+            newSourceConfig: {
+              source: {id: $targetSourceId}
             }
-          }
-        },
-        "renameRecoveredNamespacesParams": {
-          "prefix": "${NAMESPACE_PREFIX}"
+          },
+          renameRecoveredNamespacesParams: {prefix: $nsPrefix}
         }
       }
     }
   }
-}
-PAYLOAD
-)
+')
 
 echo "Triggering recovery to target cluster..." >&2
 
@@ -108,10 +109,9 @@ if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
   exit 1
 fi
 
-# Extract and save recovery ID for status polling
+# Extract recovery ID for logging
 recovery_id=$(echo "$body" | jq -r '.id // empty')
 if [ -n "$recovery_id" ]; then
-  echo "$recovery_id" > "/tmp/recovery_id_${INSTANCE_ID}.txt"
   echo "Recovery ID: ${recovery_id}" >&2
 else
   echo "WARNING: Could not extract recovery ID from response" >&2

@@ -71,6 +71,12 @@ call_api() {
 
   vlog "${method} ${path} → HTTP ${http_code}" "${body}"
 
+  if [[ "$http_code" -eq 401 ]]; then
+    echo "API Error: Received HTTP 401 (Unauthorized) from $path — refreshing IAM token" >&2
+    echo "__HTTP_401__"
+    return 0
+  fi
+
   if [[ "$http_code" -eq 404 ]]; then
     echo "__HTTP_404__"
     return 0
@@ -281,6 +287,20 @@ main() {
   local poll_count=0
   local seen_valid_poll=0
   local retried_failed_run_id=""
+  local consecutive_401=0
+
+  refresh_iam_token() {
+    consecutive_401=$((consecutive_401 + 1))
+    if (( consecutive_401 >= 3 )); then
+      echo "ERROR: Received ${consecutive_401} consecutive HTTP 401 responses — aborting." | tee -a "$debug_file" >&2
+      exit 1
+    fi
+    echo "Refreshing IAM token after HTTP 401 (attempt ${consecutive_401}/3)..." | tee -a "$debug_file" >&2
+    unset IAM_TOKEN
+    IAM_TOKEN=$(get_iam_token "${API_KEY}" "${ENDPOINT_TYPE}")
+    export IAM_TOKEN
+    token_obtained_at=$(date +%s)
+  }
 
   while [ "$(date +%s)" -lt "$deadline" ]; do
     local now
@@ -301,13 +321,25 @@ main() {
       echo "Discovering auto-protect protection group for source ${BRS_SOURCE_ID}..." | tee -a "$debug_file" >&2
       local reg_resp discovered_id=""
       reg_resp=$(call_api "GET" "/v2/data-protect/sources/registrations/${BRS_SOURCE_ID}")
+      if [[ "$reg_resp" == "__HTTP_401__" ]]; then
+        refresh_iam_token
+        sleep 2
+        continue
+      fi
       if [[ "$reg_resp" != "__HTTP_000__" && "$reg_resp" != "__HTTP_404__" && "$reg_resp" != "__HTTP_RETRY__" ]]; then
+        consecutive_401=0
         discovered_id=$(echo "$reg_resp" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
       fi
       if [[ -z "$discovered_id" ]]; then
         local pg_list_resp
         pg_list_resp=$(call_api "GET" "/v2/data-protect/protection-groups?environments=kKubernetes&isDeleted=false&isActive=true")
+        if [[ "$pg_list_resp" == "__HTTP_401__" ]]; then
+          refresh_iam_token
+          sleep 2
+          continue
+        fi
         if [[ "$pg_list_resp" != "__HTTP_000__" && "$pg_list_resp" != "__HTTP_404__" && "$pg_list_resp" != "__HTTP_RETRY__" ]]; then
+          consecutive_401=0
           discovered_id=$(echo "$pg_list_resp" | jq -r --arg sid "${BRS_SOURCE_ID}" '
             (.protectionGroups // [])[]
             | select((.name // "" | startswith("AutoProtectK8s"))
@@ -339,9 +371,14 @@ main() {
 
     echo "API call completed, response length: ${#run_response} chars" | tee -a "$debug_file" >&2
 
-    if [[ "$run_response" == "__HTTP_000__" || "$run_response" == "__HTTP_RETRY__" ]]; then
+    if [[ "$run_response" == "__HTTP_401__" ]]; then
+      refresh_iam_token
+      sleep 2
+      continue
+    elif [[ "$run_response" == "__HTTP_000__" || "$run_response" == "__HTTP_RETRY__" ]]; then
       echo "BRS endpoint transient error (${run_response}), waiting ${POLL_INTERVAL_SECONDS}s before retry..." | tee -a "$debug_file" >&2
     elif [[ "$run_response" != "__HTTP_404__" ]]; then
+      consecutive_401=0
       # Debug: Write full response to file
       echo "=== Poll at $(date) ===" | tee -a "$debug_file" >&2
       echo "$run_response" | jq '.' >> "$debug_file" 2>&1 || echo "$run_response" >> "$debug_file"
@@ -365,9 +402,14 @@ main() {
           echo "WARNING: Pre-existing backup run ${run_id} failed before polling started (status: ${run_status}); triggering one fresh kRegular run now that discovery/datamover setup is complete..." | tee -a "$debug_file" >&2
           local retry_resp
           retry_resp=$(call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}')
-          if [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" ]]; then
+          if [[ "$retry_resp" == "__HTTP_401__" ]]; then
+            refresh_iam_token
+            sleep 2
+            continue
+          elif [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" ]]; then
             echo "WARNING: Retry trigger returned transient error (${retry_resp}); will retry on next poll..." | tee -a "$debug_file" >&2
           else
+            consecutive_401=0
             retried_failed_run_id="${run_id}"
             seen_valid_poll=1
           fi

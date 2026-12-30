@@ -299,6 +299,24 @@
               ]
             },
             {
+              "key": "brs_service_endpoints",
+              "display_name": "Backup Recovery Service Instance Endpoints",
+              "options": [
+                {
+                  "displayname": "Public and Private",
+                  "value": "public-and-private"
+                },
+                {
+                  "displayname": "Private",
+                  "value": "private"
+                },
+                {
+                  "displayname": "Public",
+                  "value": "public"
+                }
+              ]
+            },
+            {
               "key": "brs_resource_group_id",
               "display_name": "BRS Resource Group ID",
               "custom_config": {

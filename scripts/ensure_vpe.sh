@@ -60,7 +60,8 @@ echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 init_isolated_ibmcloud_home
 
 echo "Authenticating via ibmcloud CLI..." >&2
-retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
+export IBMCLOUD_API_KEY
+retry_cmd 3 10 ibmcloud login -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
 
 # ---------------------------------------------------------------------------
 # 1. Check if VPE already exists (idempotent guard)
@@ -92,26 +93,23 @@ VPE_ID=$(echo "${vpe_body}" | jq -r '.id')
 echo "✓ VPE created: ${VPE_ID}" >&2
 
 # ---------------------------------------------------------------------------
-# 3. Create a reserved IP in each subnet and bind it to the VPE
+# 3. Create a bound reserved IP with --auto-delete true in each subnet
 # ---------------------------------------------------------------------------
 IFS=',' read -ra SUBNETS <<< "${SUBNET_IDS_RAW}"
 for subnet_id in "${SUBNETS[@]}"; do
   subnet_id="${subnet_id// /}"   # trim spaces
   [ -z "${subnet_id}" ] && continue
 
-  echo "Creating reserved IP in subnet ${subnet_id}..." >&2
+  echo "Creating and binding reserved IP in subnet ${subnet_id}..." >&2
 
-  rip_body=$(ibmcloud is subnet-reserved-ip-create "${subnet_id}" \
-    --auto-delete false \
+  rip_body=$(retry_cmd 3 10 ibmcloud is subnet-reserved-ip-create "${subnet_id}" \
+    --target "${VPE_ID}" \
+    --trt endpoint_gateway \
+    --auto-delete true \
     --output json)
 
   RIP_ID=$(echo "${rip_body}" | jq -r '.id')
-  echo "✓ Reserved IP ${RIP_ID} in subnet ${subnet_id}" >&2
-
-  # Bind the reserved IP to the VPE (idempotent)
-  retry_cmd 3 10 ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
-
-  echo "✓ Reserved IP ${RIP_ID} bound to VPE ${VPE_ID}" >&2
+  echo "✓ Reserved IP ${RIP_ID} created and bound to VPE ${VPE_ID} in subnet ${subnet_id} (auto-delete=true)" >&2
   echo "${RIP_ID}"
 done
 

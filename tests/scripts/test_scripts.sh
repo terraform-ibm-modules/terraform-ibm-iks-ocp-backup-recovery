@@ -195,6 +195,11 @@ assert_eq "trigger_recovery cross-cluster target source id" "98765" \
   "$(jq -r '.kubernetesParams.recoverNamespaceParams.kubernetesTargetParams.recoveryTargetConfig.newSourceConfig.source.id' "$PAYLOAD_FILE")"
 assert_eq "trigger_recovery cross-cluster storageClassMapping enabled" "true" \
   "$(jq -r '.kubernetesParams.recoverNamespaceParams.kubernetesTargetParams.storageClass.useStorageClassMapping' "$PAYLOAD_FILE")"
+if [[ ! -f /tmp/recovery_id_inst-1.txt && ! -f /tmp/recovery_id_inst-2.txt ]]; then
+  pass "trigger_recovery does not write unused /tmp/recovery_id_*.txt files"
+else
+  fail "trigger_recovery should not write /tmp/recovery_id_*.txt files"
+fi
 rm -rf "$MOCK_DIR" "$PAYLOAD_FILE" /tmp/recovery_id_inst-1.txt /tmp/recovery_id_inst-2.txt
 
 ###############################################################################
@@ -402,14 +407,15 @@ else
   fail "patch-datamover-tolerations invoked kubectl on empty tolerations"
 fi
 
-# 6b. Custom tolerations -> patches cohesity-dm DaemonSet with strategic JSON
+# 6b. Custom tolerations -> merges with existing BRS-native tolerations & patches cohesity-dm
 PATCH_OUT=$(mktemp)
 KUBECTL_ARGS_OUT=$(mktemp)
 cat > "$MOCK_DIR/kubectl" << EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$KUBECTL_ARGS_OUT"
 case "\$*" in
-  *"get ds"*) echo "brs-backup-agent-test123" ;;
+  *"get ds -A"*) echo "brs-backup-agent-test123" ;;
+  *"get ds cohesity-dm"*) printf '{"spec":{"template":{"spec":{"tolerations":[{"key":"node.kubernetes.io/not-ready","operator":"Exists"}]}}}}\n' ;;
   *"patch ds cohesity-dm"*)
     prev=""
     for arg in "\$@"; do
@@ -428,14 +434,23 @@ PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" \
   TOLERATIONS_JSON='[{"key":"workload","operator":"Equal","value":"gpu","effect":"NoSchedule"}]' \
   "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
 assert_eq "patch-datamover-tolerations kubectl patch exits 0" "0" "$rc"
-assert_eq "patch-datamover-tolerations payload key" "workload" \
+assert_eq "patch-datamover-tolerations preserves existing toleration count" "2" \
+  "$(jq '.spec.template.spec.tolerations | length' "$PATCH_OUT")"
+assert_eq "patch-datamover-tolerations preserves existing toleration key" "node.kubernetes.io/not-ready" \
   "$(jq -r '.spec.template.spec.tolerations[0].key' "$PATCH_OUT")"
+assert_eq "patch-datamover-tolerations merges desired toleration key" "workload" \
+  "$(jq -r '.spec.template.spec.tolerations[1].key' "$PATCH_OUT")"
 assert_eq "patch-datamover-tolerations payload effect" "NoSchedule" \
-  "$(jq -r '.spec.template.spec.tolerations[0].effect' "$PATCH_OUT")"
+  "$(jq -r '.spec.template.spec.tolerations[1].effect' "$PATCH_OUT")"
 if grep -q -- "--request-timeout=10s" "$KUBECTL_ARGS_OUT"; then
   pass "patch-datamover-tolerations passes --request-timeout=10s to kubectl"
 else
   fail "patch-datamover-tolerations did not pass --request-timeout=10s to kubectl"
+fi
+if ! grep -q -- "--token=" "$KUBECTL_ARGS_OUT"; then
+  pass "patch-datamover-tolerations does not expose --token on kubectl argv"
+else
+  fail "patch-datamover-tolerations exposed --token on kubectl argv"
 fi
 rm -f "$KUBECTL_ARGS_OUT"
 
@@ -443,7 +458,8 @@ rm -f "$KUBECTL_ARGS_OUT"
 cat > "$MOCK_DIR/kubectl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  *"get ds"*) echo "brs-backup-agent-test123" ;;
+  *"get ds -A"*) echo "brs-backup-agent-test123" ;;
+  *"get ds cohesity-dm"*) printf '{"spec":{"template":{"spec":{"tolerations":[]}}}}\n' ;;
   *"patch ds"*) exit 1 ;;
 esac
 EOF
@@ -1562,6 +1578,312 @@ if [[ "$rc" -eq 0 && ! -f "$POST_MARKER" ]]; then
   pass "trigger_backup_run skips POST when kRunning run is active"
 else
   fail "trigger_backup_run should have skipped POST on kRunning (rc=${rc})"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 13. patch-datamover-tolerations.sh missing DaemonSet fails closed
+###############################################################################
+echo "=== Testing patch-datamover-tolerations missing DaemonSet ==="
+MOCK_DIR=$(make_mock_env)
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+echo ""
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" DATAMOVER_WAIT_ATTEMPTS=1 DATAMOVER_WAIT_INTERVAL=0 \
+  TOLERATIONS_JSON='[{"operator":"Exists"}]' \
+  "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
+assert_eq "patch-datamover-tolerations exits 1 when cohesity-dm not found" "1" "$rc"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 14. HTTP 401 token refresh in wait_for_backup_run.sh & wait_for_recovery_completion.sh
+###############################################################################
+echo "=== Testing HTTP 401 token refresh in polling scripts ==="
+MOCK_DIR=$(make_mock_env)
+CALL_COUNT_FILE="${MOCK_DIR}/calls"
+echo "0" > "$CALL_COUNT_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-refreshed"}\n'
+  exit 0
+fi
+c=\$(cat "${CALL_COUNT_FILE}")
+c=\$((c + 1))
+echo "\$c" > "${CALL_COUNT_FILE}"
+if [[ "\$c" -eq 1 ]]; then
+  printf '{"error":"unauthorized"}\n401\n'
+else
+  printf '{"runs":[{"id":"r401","objects":[{"archivalInfo":{"archivalTargetResults":[{"status":"Succeeded","snapshotId":"snap-401"}]}}]}]}\n200\n'
+fi
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+OUT_401=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_backup_run.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant/" "public" "inst-1" "tenant/::1:2:3" 1 1 "$MOCK_DIR" 2>/dev/null) || rc=$?
+assert_eq "wait_for_backup_run recovers from HTTP 401 via token refresh" "0" "$rc"
+assert_eq "wait_for_backup_run 401 refresh returns snapshot_id" "snap-401" "$(jq -r '.snapshot_id' <<< "$OUT_401")"
+
+echo "0" > "$CALL_COUNT_FILE"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-refreshed"}\n'
+  exit 0
+fi
+c=\$(cat "${CALL_COUNT_FILE}")
+c=\$((c + 1))
+echo "\$c" > "${CALL_COUNT_FILE}"
+if [[ "\$c" -eq 1 ]]; then
+  printf '{"error":"unauthorized"}\n401\n'
+else
+  printf '{"id":"rec-401","status":"Succeeded"}\n200\n'
+fi
+EOF
+chmod +x "$MOCK_DIR/curl"
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/wait_for_recovery_completion.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant/" "public" "inst-1" "rec-401" 1 1 "$MOCK_DIR" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "wait_for_recovery_completion recovers from HTTP 401 via token refresh" "0" "$rc"
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 15. scripts/dsc-helm-diagnostics.sh
+###############################################################################
+echo "=== Testing scripts/dsc-helm-diagnostics.sh ==="
+MOCK_DIR=$(make_mock_env)
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"get pvc"*"-o name"*) echo "persistentvolumeclaim/primary-vol-dsc-0" ;;
+  *"get pods"*"--field-selector=status.phase=Running"*) echo "pod/dsc-0" ;;
+  *"get storageclass my-sc"*) exit 0 ;;
+  *) echo "ok" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+DIAG_OK=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/dsc-helm-diagnostics.sh" ibm-brs-data-source-connector my-sc 2>&1)
+if grep -q "StorageClass 'my-sc': EXISTS" <<< "$DIAG_OK" && ! grep -q "orphaned from a previous failed install" <<< "$DIAG_OK"; then
+  pass "dsc-helm-diagnostics healthy install avoids misleading orphaned-PVC warning"
+else
+  fail "dsc-helm-diagnostics healthy install unexpected output: ${DIAG_OK}"
+fi
+
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"get pvc"*"-o name"*) echo "persistentvolumeclaim/primary-vol-dsc-0" ;;
+  *"get pods"*"--field-selector=status.phase=Running"*) echo "" ;;
+  *"get storageclass missing-sc"*) exit 1 ;;
+  *) echo "ok" ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+DIAG_BAD=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/dsc-helm-diagnostics.sh" ibm-brs-data-source-connector missing-sc 2>&1)
+if grep -q "orphaned from a previous failed install" <<< "$DIAG_BAD" && grep -q "StorageClass 'missing-sc': NOT FOUND" <<< "$DIAG_BAD"; then
+  pass "dsc-helm-diagnostics warns on orphaned PVC with no Running pod and missing SC"
+else
+  fail "dsc-helm-diagnostics orphaned state unexpected output: ${DIAG_BAD}"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 16. scripts/ensure_vpe.sh
+###############################################################################
+echo "=== Testing scripts/ensure_vpe.sh ==="
+MOCK_DIR=$(make_mock_env)
+CLI_LOG="${MOCK_DIR}/ibmcloud.log"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CLI_LOG}"
+case "\$*" in
+  "login "*) exit 0 ;;
+  "is endpoint-gateways "*) printf '[{"id":"vpe-existing","name":"my-vpe","vpc":{"id":"vpc-1"}}]\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+VPE_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
+assert_eq "ensure_vpe idempotent existing VPE returns existing ID" "vpe-existing" "$VPE_OUT"
+if ! grep -q -- "--apikey" "$CLI_LOG"; then
+  pass "ensure_vpe does not pass --apikey on ibmcloud login argv"
+else
+  fail "ensure_vpe passed --apikey on argv"
+fi
+
+: > "$CLI_LOG"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CLI_LOG}"
+case "\$*" in
+  "login "*) exit 0 ;;
+  "is endpoint-gateways "*) printf '[]\n' ;;
+  "is endpoint-gateway-create "*) printf '{"id":"vpe-new"}\n' ;;
+  "is subnet-reserved-ip-create sub-1"*) printf '{"id":"rip-1"}\n' ;;
+  "is subnet-reserved-ip-create sub-2"*) printf '{"id":"rip-2"}\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+VPE_NEW=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
+unset IBMCLOUD_API_KEY
+if grep -q "rip-1" <<< "$VPE_NEW" && grep -q "rip-2" <<< "$VPE_NEW" && grep -q "vpe-new" <<< "$VPE_NEW" \
+  && grep -q -- "--target vpe-new --trt endpoint_gateway --auto-delete true" "$CLI_LOG" \
+  && ! grep -q "endpoint-gateway-reserved-ip-bind" "$CLI_LOG"; then
+  pass "ensure_vpe creates VPE and atomic bound --auto-delete true reserved IPs"
+else
+  fail "ensure_vpe create path unexpected output/calls: out='${VPE_NEW}' log='$(cat "$CLI_LOG")'"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 17. scripts/install-binaries.sh
+###############################################################################
+echo "=== Testing scripts/install-binaries.sh ==="
+MOCK_DIR=$(make_mock_env)
+INSTALL_LOG="${MOCK_DIR}/installs.log"
+STUB_TAR="${MOCK_DIR}/stub.tar.gz"
+STUB_SRC="${MOCK_DIR}/src"
+mkdir -p "${STUB_SRC}/common-bash-library-v0.5.2/common" "${STUB_SRC}/common-bash-library-v0.5.2/ibmcloud"
+cat > "${STUB_SRC}/common-bash-library-v0.5.2/common/common.sh" << EOF
+install_jq() { echo "jq:\$2" >> "${INSTALL_LOG}"; }
+install_kubectl() { echo "kubectl:\$2" >> "${INSTALL_LOG}"; }
+EOF
+cat > "${STUB_SRC}/common-bash-library-v0.5.2/ibmcloud/cli.sh" << EOF
+install_ibmcloud() { echo "ibmcloud:\$2" >> "${INSTALL_LOG}"; }
+install_ibmcloud_plugins() { echo "plugin:\$1:\$2" >> "${INSTALL_LOG}"; }
+EOF
+tar -czf "${STUB_TAR}" -C "${STUB_SRC}" common-bash-library-v0.5.2
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+out=""
+while [[ \$# -gt 0 ]]; do
+  if [[ "\$1" == "--output" ]]; then out="\$2"; shift 2; continue; fi
+  shift
+done
+cp "${STUB_TAR}" "\$out"
+EOF
+chmod +x "$MOCK_DIR/curl"
+TARGET_BIN_DIR="${MOCK_DIR}/bin"
+mkdir -p "${TARGET_BIN_DIR}"
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/install-binaries.sh" "${TARGET_BIN_DIR}" >/dev/null 2>&1 || rc=$?
+assert_eq "install-binaries exits 0 with mocked archive" "0" "$rc"
+if grep -q "jq:${TARGET_BIN_DIR}" "$INSTALL_LOG" && grep -q "kubectl:${TARGET_BIN_DIR}" "$INSTALL_LOG" \
+  && grep -q "ibmcloud:${TARGET_BIN_DIR}" "$INSTALL_LOG" && grep -q "plugin:br:${TARGET_BIN_DIR}" "$INSTALL_LOG" \
+  && grep -q "plugin:ks:${TARGET_BIN_DIR}" "$INSTALL_LOG"; then
+  pass "install-binaries installs jq, kubectl, ibmcloud, br, and ks plugins"
+else
+  fail "install-binaries missing expected installs: $(cat "$INSTALL_LOG")"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 18. scripts/trigger_cross_cluster_recovery.sh
+###############################################################################
+echo "=== Testing scripts/trigger_cross_cluster_recovery.sh ==="
+MOCK_DIR=$(make_mock_env)
+XC_PAYLOAD="${MOCK_DIR}/payload.json"
+cat > "$MOCK_DIR/curl" << EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"/identity/token"* ]]; then
+  printf '{"access_token":"tok-xc"}\n'
+  exit 0
+fi
+prev=""
+for arg in "\$@"; do
+  if [[ "\$prev" == "-d" ]]; then
+    printf '%s' "\$arg" > "${XC_PAYLOAD}"
+  fi
+  prev="\$arg"
+done
+printf '{"id":"xc-rec-1"}\n200\n'
+EOF
+chmod +x "$MOCK_DIR/curl"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/trigger_cross_cluster_recovery.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant/" "public" "inst-xc" \
+  "tenant/::pg-42" "not-a-number" "snap-1" "rec-bad" >/dev/null 2>&1 || rc=$?
+assert_eq "trigger_cross_cluster_recovery rejects non-numeric TARGET_SOURCE_ID" "1" "$rc"
+
+rc=0
+PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/trigger_cross_cluster_recovery.sh" \
+  "https://inst.us-south.backup-recovery.cloud.ibm.com" "tenant/" "public" "inst-xc" \
+  "tenant/::pg-42" "55555" "snap-99" 'rec-"quoted"' "restored-" "$MOCK_DIR" >/dev/null 2>&1 || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "trigger_cross_cluster_recovery valid call exits 0" "0" "$rc"
+assert_eq "trigger_cross_cluster_recovery safely escapes recovery name" 'rec-"quoted"' "$(jq -r '.name' "$XC_PAYLOAD")"
+assert_eq "trigger_cross_cluster_recovery strips tenant:: prefix from PG ID" "pg-42" \
+  "$(jq -r '.kubernetesParams.objects[0].protectionGroupId' "$XC_PAYLOAD")"
+assert_eq "trigger_cross_cluster_recovery sets numeric target source ID" "55555" \
+  "$(jq -r '.kubernetesParams.recoverNamespaceParams.kubernetesTargetParams.recoveryTargetConfig.newSourceConfig.source.id' "$XC_PAYLOAD")"
+if [[ ! -f /tmp/recovery_id_inst-xc.txt ]]; then
+  pass "trigger_cross_cluster_recovery does not write unused /tmp/recovery_id_*.txt"
+else
+  fail "trigger_cross_cluster_recovery wrote /tmp/recovery_id_inst-xc.txt"
+fi
+rm -rf "$MOCK_DIR"
+
+###############################################################################
+# 19. scripts/wait_for_namespace_cleanup.sh (including A9 kubeconfig refresh)
+###############################################################################
+echo "=== Testing scripts/wait_for_namespace_cleanup.sh ==="
+MOCK_DIR=$(make_mock_env)
+DUMMY_KC="${MOCK_DIR}/kc.yml"
+echo "apiVersion: v1" > "${DUMMY_KC}"
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"get namespaces"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+CLEAN_OUT=$(PATH="$MOCK_DIR:$PATH" KUBECONFIG="${DUMMY_KC}" "${REPO_ROOT}/scripts/wait_for_namespace_cleanup.sh" ibm-brs-data-source-connector 2 "$MOCK_DIR" 2>&1) || rc=$?
+assert_eq "wait_for_namespace_cleanup clean cluster exits 0" "0" "$rc"
+if grep -q "All BRS-managed resources cleaned up." <<< "$CLEAN_OUT"; then
+  pass "wait_for_namespace_cleanup clean cluster confirms cleanup"
+else
+  fail "wait_for_namespace_cleanup clean cluster did not confirm cleanup: ${CLEAN_OUT}"
+fi
+
+# Missing KUBECONFIG with no fallback -> logs manual_cleanup_notice and exits 0
+MISS_OUT=$(PATH="$MOCK_DIR:$PATH" KUBECONFIG="/nonexistent/kc.yml" "${REPO_ROOT}/scripts/wait_for_namespace_cleanup.sh" ibm-brs-data-source-connector 1 "$MOCK_DIR" 2>&1)
+if grep -q "could not confirm that BRS removed its agent namespace" <<< "$MISS_OUT"; then
+  pass "wait_for_namespace_cleanup reports manual_cleanup_notice when KUBECONFIG missing"
+else
+  fail "wait_for_namespace_cleanup missing manual_cleanup_notice: ${MISS_OUT}"
+fi
+
+# Missing KUBECONFIG with A9 ibmcloud ks fallback -> refreshes kubeconfig and succeeds
+cat > "$MOCK_DIR/ibmcloud" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "login "*) exit 0 ;;
+  "ks cluster config "*) printf 'apiVersion: v1\nkind: Config\n' > "${KUBECONFIG}"; exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+A9_OUT=$(PATH="$MOCK_DIR:$PATH" KUBECONFIG="/nonexistent/kc.yml" CLUSTER_ID="cls-1" CLUSTER_REGION="us-south" \
+  "${REPO_ROOT}/scripts/wait_for_namespace_cleanup.sh" ibm-brs-data-source-connector 1 "$MOCK_DIR" 2>&1)
+unset IBMCLOUD_API_KEY
+if grep -q "All BRS-managed resources cleaned up." <<< "$A9_OUT"; then
+  pass "wait_for_namespace_cleanup refreshes missing kubeconfig via A9 ibmcloud ks fallback"
+else
+  fail "wait_for_namespace_cleanup A9 fallback failed: ${A9_OUT}"
 fi
 rm -rf "$MOCK_DIR"
 

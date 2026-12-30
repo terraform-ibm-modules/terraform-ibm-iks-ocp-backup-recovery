@@ -240,6 +240,22 @@ variable "dsc_worker_pool_zones" {
     condition     = var.dsc_worker_pool_zones >= 1 && var.dsc_worker_pool_zones <= 3
     error_message = "dsc_worker_pool_zones must be between 1 and 3."
   }
+
+  validation {
+    condition     = !var.create_dsc_worker_pool || var.dsc_replicas >= var.dsc_worker_pool_zones
+    error_message = "`dsc_replicas` must be greater than or equal to `dsc_worker_pool_zones` when `create_dsc_worker_pool` is true so each zone worker pool has at least 1 worker node."
+  }
+
+  validation {
+    condition = !(
+      length(regexall("Classic$", var.connection_env_type)) > 0 &&
+      var.create_dsc_worker_pool &&
+      var.dsc_storage_class == null &&
+      var.dsc_replicas > 1 &&
+      var.dsc_worker_pool_zones > 1
+    )
+    error_message = "On Classic clusters with `create_dsc_worker_pool = true` and default `dsc_storage_class = null`, all DSC PVCs are pinned to zone-0 (`ibmc-block-silver-<zone-0>`), which deadlocks scheduling when `dsc_replicas > 1` is spread across `dsc_worker_pool_zones > 1`. Set `dsc_worker_pool_zones = 1` or set `dsc_storage_class` explicitly to a cross-zone/file StorageClass."
+  }
 }
 
 variable "dsc_worker_pool_flavor" {

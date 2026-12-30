@@ -1,6 +1,12 @@
 #!/bin/bash
 # Common utility functions for BRS scripts
 
+# Append BINARIES_PATH (default /tmp) so installed jq/kubectl/ibmcloud are found
+# without shadowing system binaries or test mocks earlier on PATH.
+if [[ ":${PATH}:" != *":${BINARIES_PATH:-/tmp}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH:-/tmp}"
+fi
+
 # ---------------------------------------------------------------------------
 # BRS endpoint sanitising.
 #
@@ -187,17 +193,20 @@ get_ibmcloud_api_endpoint() {
 ISOLATED_IBMCLOUD_HOME=""
 init_isolated_ibmcloud_home() {
   local orig_home="${IBMCLOUD_HOME:-${HOME}}"
+  local bin_dir="${BINARIES_PATH:-/tmp}"
   ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
   trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
-  if [ -d "${orig_home}/.bluemix/plugins" ]; then
+  local src_base pdir pname item iname
+  for src_base in "${orig_home}" "${bin_dir}"; do
+    [ -d "${src_base}/.bluemix/plugins" ] || continue
     mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins"
-    if [ -f "${orig_home}/.bluemix/plugins/config.json" ]; then
-      cp "${orig_home}/.bluemix/plugins/config.json" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/config.json"
+    if [ -f "${src_base}/.bluemix/plugins/config.json" ] && [ ! -f "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/config.json" ]; then
+      cp "${src_base}/.bluemix/plugins/config.json" "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/config.json"
     fi
-    local pdir pname item iname
-    for pdir in "${orig_home}/.bluemix/plugins"/*/; do
+    for pdir in "${src_base}/.bluemix/plugins"/*/; do
       [ -d "$pdir" ] || continue
       pname="$(basename "$pdir")"
+      [ -d "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/${pname}" ] && continue
       mkdir -p "${ISOLATED_IBMCLOUD_HOME}/.bluemix/plugins/${pname}"
       for item in "${pdir}"*; do
         [ -e "$item" ] || continue
@@ -209,6 +218,75 @@ init_isolated_ibmcloud_home() {
         fi
       done
     done
-  fi
+  done
   export IBMCLOUD_HOME="${ISOLATED_IBMCLOUD_HOME}"
+}
+
+# Ensure KUBECONFIG points to an existing file on ephemeral destroy runners.
+# Fast path: existing file. Fallback 1: ibmcloud ks cluster config --admin.
+# Fallback 2: minimal 0600 kubeconfig built from CLUSTER_ENDPOINT + CLUSTER_TOKEN.
+ensure_kubeconfig() {
+  if [ -n "${KUBECONFIG:-}" ] && [ -f "${KUBECONFIG}" ]; then
+    return 0
+  fi
+
+  if [ -n "${CLUSTER_ID:-}" ] && [ -n "${CLUSTER_REGION:-}" ] && [ -n "${IBMCLOUD_API_KEY:-}" ] && command -v ibmcloud >/dev/null 2>&1; then # pragma: allowlist secret
+    echo "KUBECONFIG missing/stale — refreshing cluster config for ${CLUSTER_ID} via ibmcloud ks..." >&2
+    init_isolated_ibmcloud_home
+    export IBMCLOUD_API_KEY
+    local -a login_args=(-r "${CLUSTER_REGION}" -q)
+    if [ -n "${CLUSTER_RESOURCE_GROUP_ID:-}" ]; then
+      login_args+=(-g "${CLUSTER_RESOURCE_GROUP_ID}")
+    fi
+    if [ "${CLUSTER_ENDPOINT_TYPE:-}" = "private" ]; then
+      login_args+=(-a "private.cloud.ibm.com")
+    fi
+    if retry_cmd 3 10 ibmcloud login "${login_args[@]}" >&2; then
+      local tmp_kc="${ISOLATED_IBMCLOUD_HOME}/kubeconfig.yml"
+      : > "${tmp_kc}"
+      chmod 600 "${tmp_kc}"
+      export KUBECONFIG="${tmp_kc}"
+      local -a ks_args=(ks cluster config --cluster "${CLUSTER_ID}" --admin -q)
+      if [ -n "${CLUSTER_ENDPOINT_TYPE:-}" ] && [ "${CLUSTER_ENDPOINT_TYPE}" != "default" ]; then
+        ks_args+=(--endpoint "${CLUSTER_ENDPOINT_TYPE}")
+      fi
+      if retry_cmd 3 5 ibmcloud "${ks_args[@]}" >&2 && [ -s "${KUBECONFIG}" ]; then
+        return 0
+      fi
+    fi
+  fi
+
+  if [ -n "${CLUSTER_ENDPOINT:-}" ] && [ -n "${CLUSTER_TOKEN:-}" ]; then
+    echo "KUBECONFIG missing/stale — building temporary kubeconfig from CLUSTER_ENDPOINT + CLUSTER_TOKEN..." >&2
+    if [ -z "${ISOLATED_IBMCLOUD_HOME}" ] || [ ! -d "${ISOLATED_IBMCLOUD_HOME}" ]; then
+      ISOLATED_IBMCLOUD_HOME="$(mktemp -d)"
+      trap 'rm -rf "${ISOLATED_IBMCLOUD_HOME}"' EXIT
+    fi
+    local tmp_kc="${ISOLATED_IBMCLOUD_HOME}/token-kubeconfig.yml"
+    umask 077
+    cat > "${tmp_kc}" <<KCEOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: target
+  cluster:
+    server: ${CLUSTER_ENDPOINT}
+    insecure-skip-tls-verify: true
+contexts:
+- name: target
+  context:
+    cluster: target
+    user: brsagent
+current-context: target
+users:
+- name: brsagent
+  user:
+    token: ${CLUSTER_TOKEN}
+KCEOF
+    chmod 600 "${tmp_kc}"
+    export KUBECONFIG="${tmp_kc}"
+    return 0
+  fi
+
+  return 1
 }

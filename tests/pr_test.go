@@ -82,7 +82,6 @@ func getTarIncludePatternsRecursively(dir string, dirsToExclude []string, fileTy
 		return walk(&r, path, entry, err)
 	})
 	if err != nil {
-		fmt.Println("error")
 		return r.includeDirs, err
 	}
 	return r.includeDirs, nil
@@ -136,8 +135,10 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 	}
 
 	kubectl := func(args ...string) (string, error) {
-		fullArgs := append([]string{"--kubeconfig", kubeconfig}, args...)
-		out, err := exec.CommandContext(context.Background(), "kubectl", fullArgs...).CombinedOutput() // #nosec G204
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		fullArgs := append([]string{"--request-timeout=30s", "--kubeconfig", kubeconfig}, args...)
+		out, err := exec.CommandContext(ctx, "kubectl", fullArgs...).CombinedOutput() // #nosec G204
 		return strings.TrimSpace(string(out)), err
 	}
 
@@ -154,20 +155,21 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 	}
 
 	checkDaemonSetReady := func(ns, name string) (bool, string) {
-		out, err := kubectl("-n", ns, "get", "daemonset", name, "-o", "jsonpath={.status.currentNumberScheduled} {.status.numberReady}")
+		out, err := kubectl("-n", ns, "get", "daemonset", name, "-o", "jsonpath={.status.desiredNumberScheduled} {.status.currentNumberScheduled} {.status.numberReady}")
 		if err != nil {
 			return false, fmt.Sprintf("daemonset %s/%s not found: %s", ns, name, out)
 		}
 		fields := strings.Fields(out)
-		if len(fields) != 2 {
+		if len(fields) != 3 {
 			return false, fmt.Sprintf("daemonset %s/%s unexpected status %q", ns, name, out)
 		}
-		scheduled, err1 := strconv.Atoi(fields[0])
-		ready, err2 := strconv.Atoi(fields[1])
-		if err1 != nil || err2 != nil || scheduled < 1 || ready != scheduled {
-			return false, fmt.Sprintf("daemonset %s/%s ready=%s scheduled=%s", ns, name, fields[1], fields[0])
+		desired, err0 := strconv.Atoi(fields[0])
+		current, err1 := strconv.Atoi(fields[1])
+		ready, err2 := strconv.Atoi(fields[2])
+		if err0 != nil || err1 != nil || err2 != nil || desired < 1 || current != desired || ready != desired {
+			return false, fmt.Sprintf("daemonset %s/%s desired=%s current=%s ready=%s", ns, name, fields[0], fields[1], fields[2])
 		}
-		return true, fmt.Sprintf("daemonset %s/%s ready=%d/%d", ns, name, ready, scheduled)
+		return true, fmt.Sprintf("daemonset %s/%s ready=%d/%d", ns, name, ready, desired)
 	}
 
 	// 1. VPC Block CSI (always enabled in tests/resources).
@@ -321,12 +323,14 @@ func setupTerraformE(t *testing.T, prefix, realTerraformDir string, extraVars ..
 	existingTerraformOptions.TimeBetweenRetries = 30 * time.Second
 
 	if _, err := terraform.InitContextE(t, context.Background(), existingTerraformOptions); err != nil {
+		_ = os.RemoveAll(tempTerraformDir)
 		return nil, fmt.Errorf("terraform init failed for %s: %w", prefix, err)
 	}
 	if _, err := terraform.WorkspaceSelectOrNewContextE(t, context.Background(), existingTerraformOptions, prefix); err != nil {
+		_ = os.RemoveAll(tempTerraformDir)
 		return nil, fmt.Errorf("terraform workspace select/new failed for %s: %w", prefix, err)
 	}
-	if _, err := terraform.InitAndApplyContextE(t, context.Background(), existingTerraformOptions); err != nil {
+	if _, err := terraform.ApplyContextE(t, context.Background(), existingTerraformOptions); err != nil {
 		// Clean up any partially provisioned cluster/VPC/COS before aborting,
 		// since callers register defer cleanupTerraform only after setup returns.
 		if !common.DoNotDestroyOnFailure() {
@@ -384,7 +388,7 @@ func cleanupTerraformE(t *testing.T, options *terraform.Options, prefix string) 
 		return nil
 	}
 	if t.Failed() && common.DoNotDestroyOnFailure() {
-		fmt.Println("Terratest failed. Debug the test and delete resources manually.")
+		logger.Log(t, "Terratest failed. Debug the test and delete resources manually.")
 		return nil
 	}
 	logger.Log(t, "START: Destroy (existing resources)")
@@ -393,6 +397,9 @@ func cleanupTerraformE(t *testing.T, options *terraform.Options, prefix string) 
 	logger.Log(t, "END: Destroy (existing resources)")
 	if destroyErr != nil {
 		return fmt.Errorf("terraform destroy failed for %s: %w", prefix, destroyErr)
+	}
+	if rmErr := os.RemoveAll(options.TerraformDir); rmErr != nil {
+		logger.Log(t, fmt.Sprintf("WARNING: failed to remove temporary Terraform dir %s: %v", options.TerraformDir, rmErr))
 	}
 	if wsErr != nil {
 		return fmt.Errorf("terraform workspace delete failed for %s: %w", prefix, wsErr)
@@ -439,68 +446,70 @@ func getSchematicTerraformVars(t *testing.T, prefix string, options *testschemat
 	}
 }
 
+// defaultDAIgnoreUpdates returns the canonical indexed addresses in
+// solutions/fully-configurable that experience harmless plan-time churn across
+// fresh Schematics runner directories (ephemeral kubeconfig paths, dynamic
+// chart metadata, or rotating registration tokens).
+func defaultDAIgnoreUpdates(includeTarget, includeDSCWorkerPool bool) []string {
+	list := []string{
+		"module.source_cluster_prep.helm_release.data_source_connector[0]",
+		"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
+		"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
+		"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
+		"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
+		"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
+	}
+	if includeDSCWorkerPool {
+		list = append(list, "module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]")
+	}
+	if includeTarget {
+		list = append(list,
+			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
+			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
+			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
+			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
+			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
+		)
+		if includeDSCWorkerPool {
+			list = append(list, "module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]")
+		}
+	}
+	return list
+}
+
+func newDASchematicOptions(t *testing.T, prefix, region string, includeTarget, includeDSCWorkerPool bool) *testschematic.TestSchematicOptions {
+	t.Helper()
+	tarPatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
+	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
+
+	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
+		Testing:               t,
+		Prefix:                prefix,
+		Region:                region,
+		ResourceGroup:         resourceGroup,
+		TarIncludePatterns:    tarPatterns,
+		TemplateFolder:        fullyConfigurableTerraformDir,
+		Tags:                  []string{"test-schematic"},
+		DeleteWorkspaceOnFail: false,
+	})
+	options.IgnoreUpdates = testhelper.Exemptions{
+		List: defaultDAIgnoreUpdates(includeTarget, includeDSCWorkerPool),
+	}
+	return options
+}
+
 func TestRunFullyConfigurableInSchematics(t *testing.T) {
 	t.Parallel()
-
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	// if error producing tar patterns (very unexpected) fail test immediately
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	// Provision resources first
 	prefix := fmt.Sprintf("ocp-brs-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "ocp-fc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
-
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "ocp-fc", clusterRegion, false, true)
 	options.TerraformVars = getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			// The DSC helm release re-updates on every plan because the BRS
-			// registration token rotates by design and the chart version resolves
-			// dynamically. This is expected, non-destructive churn.
-			"module.protect_cluster.helm_release.data_source_connector",
-			// wait_before_helm_destroy stores the kubeconfig path in input for its
-			// destroy-time provisioner. That path differs between Schematics jobs
-			// (each runs in a fresh temp dir), causing a side-effect-free in-place
-			// update (no provisioner runs on update).
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy",
-			// wait_for_dsc_node_ready stores the kubeconfig path in input.
-			// That path differs between Schematics jobs (each runs in a fresh
-			// temp dir), causing a side-effect-free in-place update.
-			"module.protect_cluster.terraform_data.wait_for_dsc_node_ready[0]",
-			// purge_stale_dsc_pvc has registration_token in triggers_replace.
-			// The token rotates by design between Schematics jobs so the resource
-			// shows as [update] (replace) on re-plan. The re-run is a no-op when a
-			// live DSC pod is present (upgrade path guard). Side-effect-free churn.
-			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
-			// dsc_immutable_values stores the kubeconfig path in input for its
-			// destroy-time PVC cleanup provisioner. That path differs between
-			// Schematics jobs, causing a side-effect-free in-place update.
-			"module.protect_cluster.terraform_data.dsc_immutable_values",
-			// check_existing_registration stores the kubeconfig path in input.
-			// That path differs between Schematics jobs (each runs in a fresh
-			// temp dir), causing a side-effect-free in-place update.
-			"module.protect_cluster.terraform_data.check_existing_registration",
-			// wait_for_source_discovery stores the kubeconfig path in input.
-			// Same ephemeral-path churn pattern as the other terraform_data resources.
-			"module.protect_cluster.terraform_data.wait_for_source_discovery",
-		},
-	}
-	// TODO(provider-fix): re-enable these once ibm provider PR #6906 is merged+released.
-	// Schematics runs "terraform refresh" (= apply -refresh-only) before every destroy.
-	// TF_CLI_ARGS_apply=-refresh=false makes it a no-op, preventing CustomizeDiff on
-	// ibm_backup_recovery_connection_registration_token from hard-erroring.
-	// TF_CLI_ARGS_destroy=-refresh=false skips the inline pre-destroy refresh.
-	// options.AddWorkspaceEnvVar("TF_CLI_ARGS_apply", "-refresh=false", false, false)
-	// options.AddWorkspaceEnvVar("TF_CLI_ARGS_destroy", "-refresh=false", false, false)
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
 
@@ -517,23 +526,14 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 		t.Skip("Skipping upgrade test before provisioning prerequisite cluster (short mode or BREAKING CHANGE / SKIP UPGRADE TEST)")
 	}
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	// if error producing tar patterns (very unexpected) fail test immediately
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	// Provision existing resources first
 	prefix := fmt.Sprintf("ocp-existing-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-upg",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-upg", clusterRegion, false, true)
+	options.CheckApplyResultForUpgrade = true
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	// Override connection name to distinguish the upgrade test's connection from
@@ -547,74 +547,12 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 
 	options.IgnoreDestroys = testhelper.Exemptions{
 		List: []string{
-			"module.protect_cluster.time_rotating.token_rotation",
-			"module.protect_cluster.ibm_backup_recovery_connection_registration_token.registration_token",
-			"module.protect_cluster.terraform_data.cleanup_brs_agent_resources",
-			"module.protect_cluster.module.backup_recovery_instance.ibm_backup_recovery_connection_registration_token.registration_token[0]",
-			fmt.Sprintf(`module.protect_cluster.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-test-policy"]`, prefix),
-			// wait_before_helm_destroy moved from triggers_replace to input, which
-			// is a one-time structural change that forces a replace when upgrading
-			// from the base version. Post-merge this becomes a plain in-place update
-			// (covered by IgnoreUpdates below).
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy",
-			// wait_for_source_discovery changed from time_sleep to terraform_data in
-			// this PR. The old time_sleep resource exists in state from the base version
-			// and must be exempted as a destroy.
-			"module.protect_cluster.time_sleep.wait_for_source_discovery",
-			// anyuid_scc_rolebinding was removed in this PR (over-permissive SCC
-			// binding). The upgrade plan shows it as a destroy because it exists
-			// in state from the base version but is no longer in the module.
-			"module.protect_cluster.kubernetes_role_binding_v1.anyuid_scc_rolebinding[0]",
-			// brs_source_deregistration_wait changed from time_sleep to terraform_data
-			// in this PR. The old time_sleep exists in base-version state and will be
-			// planned as a destroy.
-			"module.protect_cluster.time_sleep.brs_source_deregistration_wait",
-			// dsc_worker_pool_flavor default changed from bx2.4x16 → bxf.4x16 in this
-			// PR. Because flavor is an immutable field on ibm_container_vpc_worker_pool,
-			// the upgrade plan shows it as [delete, create]. The worker pool is
-			// immediately recreated so this is a safe one-time replacement.
-			"module.protect_cluster.ibm_container_vpc_worker_pool.data_source_connector[0]",
-			// token_rotation_trigger is nested inside backup_recovery_instance submodule
-			// as of backup-recovery v1.12.4. The triggers_replace.rotation timestamp
-			// shifts on re-plan because rotation_hours was added in v1.12.4, changing
-			// the computed next-rotation time. This is a one-time upgrade-plan artefact.
-			"module.protect_cluster.module.backup_recovery_instance.terraform_data.token_rotation_trigger[0]",
-			// purge_stale_dsc_pvc triggers_replace includes registration_token which is
-			// unknown after apply and produces a different hash on every re-plan. The
-			// resource is already in IgnoreUpdates but the upgrade plan shows it as
-			// [delete create] rather than [update], so it must also be exempted here.
-			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
-			// backup-recovery v2.0.0 disables token rotation by default
-			// (token_rotation_hours = null), so the time_rotating resource is removed
-			// on upgrade from main.
-			"module.brs_instance.time_rotating.token_rotation[0]",
-			// backup-recovery v1.13.0 switches token_rotation to rotation_hours=20 and
-			// moves connectors_metadata discovery into module.brs_instance, causing
-			// one-time replace diffs on the upgrade plan from main (v1.12.3).
-			"module.brs_instance.terraform_data.token_rotation_trigger[0]",
-			"module.brs_instance.ibm_backup_recovery_connection_registration_token.registration_token[0]",
 			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
 			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
 		},
 	}
 	options.IgnoreAdds = testhelper.Exemptions{
 		List: []string{
-			"module.protect_cluster.module.backup_recovery_instance.ibm_backup_recovery_connection_registration_token.registration_token[0]",
-			"module.protect_cluster.module.backup_recovery_instance.ibm_backup_recovery_data_source_connection.connection[0]",
-			fmt.Sprintf(`module.protect_cluster.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-test-policy"]`, prefix),
-			// wait_for_dsc_node_ready is a new resource added in this PR that
-			// does not exist in the base version. The upgrade plan will show it
-			// as an add, which is expected and harmless.
-			"module.protect_cluster.terraform_data.wait_for_dsc_node_ready[0]",
-			// wait_for_source_discovery changed from time_sleep to terraform_data.
-			// The new terraform_data resource appears as an add on upgrade.
-			"module.protect_cluster.terraform_data.wait_for_source_discovery",
-			// brs_source_deregistration_wait changed from time_sleep to terraform_data.
-			// The new terraform_data resource appears as an add on upgrade.
-			"module.protect_cluster.terraform_data.brs_source_deregistration_wait",
-			// check_existing_registration is a new resource added in this PR that
-			// guards against double-registration. Does not exist in the base version.
-			"module.protect_cluster.terraform_data.check_existing_registration",
 			// source_vpc_block_csi_addon replaces the legacy full-addon source_cluster_addons
 			// resource (which is safely dropped from state via a removed block without
 			// uninstalling other cluster addons such as ODF or vpc-file-csi-driver).
@@ -622,70 +560,13 @@ func TestRunUpgradeFullyConfigurable(t *testing.T) {
 		},
 	}
 	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			// The DSC helm release re-updates on every plan because the BRS
-			// registration token rotates by design and the chart version resolves
-			// dynamically. This is expected, non-destructive churn.
-			"module.protect_cluster.helm_release.data_source_connector",
-			// wait_before_helm_destroy stores the kubeconfig path in input for its
-			// destroy-time provisioner. That path differs between Schematics jobs
-			// (each runs in a fresh temp dir), causing a side-effect-free in-place
-			// update (no provisioner runs on update).
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy",
-			// wait_for_dsc_node_ready stores the kubeconfig path in input.
-			// That path differs between Schematics jobs (each runs in a fresh
-			// temp dir), causing a side-effect-free in-place update.
-			"module.protect_cluster.terraform_data.wait_for_dsc_node_ready[0]",
-			// source_registration is updated in-place on upgrade because the new
-			// module version registers updated image versions against the same source.
-			"module.protect_cluster.ibm_backup_recovery_source_registration.source_registration",
-			// Provider binding changes from ibm → ibm.cluster for cluster-side managed
-			// resources. This is a metadata-only in-place update introduced by the
-			// dual-provider alias change in this PR; no resource is replaced.
-			"module.protect_cluster.ibm_resource_tag.cluster_brs_tag[0]",
-			"module.protect_cluster.ibm_container_vpc_worker_pool.data_source_connector[0]",
-			// wait_for_dsc_stabilization create_duration changed from 5m to 10m
-			// to allow the DSC gRPC tunnel to BRS to fully establish before
-			// source_registration is called — in-place update, no replacement.
-			"module.protect_cluster.time_sleep.wait_for_dsc_stabilization",
-			// purge_stale_dsc_pvc was added in the same release cycle; it does not
-			// exist in the previous released version so the upgrade plan shows it
-			// as an in-place update rather than an add.
-			"module.protect_cluster.terraform_data.purge_stale_dsc_pvc",
-			// check_existing_registration stores the kubeconfig path in input.
-			// That path differs between Schematics jobs, causing a side-effect-free
-			// in-place update. Also exempted in TestRunFullyConfigurableInSchematics.
-			"module.protect_cluster.terraform_data.check_existing_registration",
-			// wait_for_source_discovery stores the kubeconfig path in input.
-			// Same ephemeral-path churn pattern as the other terraform_data resources.
-			"module.protect_cluster.terraform_data.wait_for_source_discovery",
-			// brs_source_deregistration_wait no longer identifies the source by
-			// registration_id (that reference inverted the destroy edge and made the
-			// poller run before the deregistration DELETE). It now matches on
-			// connection_id + cluster_endpoint, which is an in-place input update on
-			// upgrade; no provisioner runs on update.
-			"module.protect_cluster.terraform_data.brs_source_deregistration_wait",
-			// token_rotation moved into backup_recovery_instance submodule as of
-			// backup-recovery v1.12.4 and gained rotation_hours=20, shifting the
-			// computed rotation_rfc3339 on every re-plan. This is an in-place update
-			// (no replacement of the BRS instance or policy) and is expected churn
-			// from the new rotation schedule introduced in v1.12.4.
-			"module.protect_cluster.module.backup_recovery_instance.time_rotating.token_rotation[0]",
-			"module.brs_instance.time_rotating.token_rotation[0]",
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			// hashicorp/kubernetes 3.5.0 treats unset metadata.annotations and
-			// metadata.labels as null rather than {} (written by 3.1.0 in v4.1.0),
-			// causing a metadata-only in-place update on upgrade.
+		List: append(defaultDAIgnoreUpdates(false, true),
 			"module.source_cluster_prep.kubernetes_cluster_role_binding_v1.brsagent_admin[0]",
-		},
+			"module.protect_cluster.ibm_backup_recovery_source_registration.source_registration[0]",
+			"module.protect_cluster.terraform_data.brs_source_deregistration_wait[0]",
+		),
 	}
 
-	// TODO(provider-fix): re-enable these once ibm provider PR #6906 is merged+released.
-	// Same reason as TestRunFullyConfigurableInSchematics — prevents the Schematics
-	// pre-destroy refresh and inline destroy refresh from hard-erroring on stale
-	// ibm_backup_recovery_data_source_connection state.
-	// options.AddWorkspaceEnvVar("TF_CLI_ARGS_apply", "-refresh=false", false, false)
-	// options.AddWorkspaceEnvVar("TF_CLI_ARGS_destroy", "-refresh=false", false, false)
 	require.NoError(t, options.RunSchematicUpgradeTest(), "This should not have errored")
 }
 
@@ -865,7 +746,7 @@ func TestRunCrossClusterExample(t *testing.T) {
 	options.TerraformVars["brs_create_new_connection"] = true
 
 	options.IgnoreUpdates.List = append(options.IgnoreUpdates.List,
-		fmt.Sprintf(`module.source_backup_recovery.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
+		fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
 	)
 
 	options.PostApplyHook = func(o *testhelper.TestOptions) error {
@@ -914,15 +795,27 @@ func TestRunCrossClusterExistingConnection(t *testing.T) {
 	options.TerraformVars["region"] = existingRegion
 	options.TerraformVars["existing_brs_instance_crn"] = existing_brs_instance_crn
 	options.TerraformVars["brs_create_new_connection"] = false
-	options.TerraformVars["source_connection_name"] = terraform.OutputContext(t, context.Background(), existingTerraformOptions, "source_connection_name")
-	options.TerraformVars["target_connection_name"] = terraform.OutputContext(t, context.Background(), existingTerraformOptions, "target_connection_name")
+	silentOpts := *existingTerraformOptions
+	silentOpts.Logger = logger.Discard
+	options.TerraformVars["source_connection_name"] = terraform.OutputContext(t, context.Background(), &silentOpts, "source_connection_name")
+	options.TerraformVars["target_connection_name"] = terraform.OutputContext(t, context.Background(), &silentOpts, "target_connection_name")
 
 	// The continuous-backup protection policy re-plans as an in-place update on the
 	// consistency check: its backup_policy value churns by design, so the second plan
 	// always shows a no-op update. Exempt it, exactly as TestRunCrossClusterExample does.
 	options.IgnoreUpdates.List = append(options.IgnoreUpdates.List,
-		fmt.Sprintf(`module.source_backup_recovery.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
+		fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
 	)
+
+	options.PostApplyHook = func(o *testhelper.TestOptions) error {
+		if err := verifyVPEDNSFromDSCPod(t, o, "source_vpe_ips", "source_kubeconfig_file_path"); err != nil {
+			return fmt.Errorf("source cluster VPE DNS check failed: %w", err)
+		}
+		if err := verifyVPEDNSFromDSCPod(t, o, "target_vpe_ips", "target_kubeconfig_file_path"); err != nil {
+			return fmt.Errorf("target cluster VPE DNS check failed: %w", err)
+		}
+		return nil
+	}
 
 	// parallelism=1 on destroy prevents VPC removal from racing worker-node cleanup.
 	options.PreDestroyHook = func(o *testhelper.TestOptions) error {
@@ -932,5 +825,5 @@ func TestRunCrossClusterExistingConnection(t *testing.T) {
 
 	output, err := options.RunTestConsistency()
 	assert.NoError(t, err, "This should not have errored")
-	assert.NotNil(t, output, "Expected some output ")
+	assert.NotNil(t, output, "Expected some output")
 }

@@ -151,6 +151,7 @@ module "brs_instance" {
   resource_tags             = var.resource_tags
   access_tags               = var.access_tags
   endpoint_type             = var.brs_endpoint_type
+  service_endpoints         = var.brs_service_endpoints
   connection_env_type       = var.source_connection_env_type
   policies                  = var.policies
 }
@@ -233,6 +234,7 @@ module "protect_cluster" {
   brs_instance_crn         = module.brs_instance.brs_instance_crn
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  brs_connector_metadata   = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
 
   # brsagent SA token created by module.source_cluster_prep (cluster_prep stage).
@@ -261,6 +263,8 @@ module "protect_cluster" {
   recovery_mode                    = var.recovery_type
   target_cluster_id                = var.target_cluster_id
   target_cluster_resource_group_id = var.target_cluster_resource_group_id
+  backup_run_poll_timeout_minutes  = var.recovery_wait_timeout_minutes
+  backup_run_poll_interval_seconds = var.recovery_poll_interval_seconds
 
   depends_on = [
     module.source_cluster_prep,
@@ -527,14 +531,19 @@ module "target_cluster_prep" {
   ibmcloud_api_key             = var.target_ibmcloud_api_key != null ? var.target_ibmcloud_api_key : (var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key)
 
   # DSC configuration for target
-  dsc_chart_uri          = var.dsc_chart_uri
-  dsc_name               = var.dsc_name
-  dsc_replicas           = var.dsc_replicas
-  dsc_namespace          = var.dsc_namespace
-  dsc_helm_timeout       = var.dsc_helm_timeout
-  dsc_storage_class      = var.target_dsc_storage_class
-  create_dsc_worker_pool = var.target_create_dsc_worker_pool
-  dsc_worker_pool_flavor = var.target_dsc_worker_pool_flavor
+  dsc_chart_uri           = var.dsc_chart_uri
+  dsc_name                = var.dsc_name
+  dsc_replicas            = var.dsc_replicas
+  dsc_namespace           = var.dsc_namespace
+  dsc_helm_timeout        = var.dsc_helm_timeout
+  dsc_storage_class       = var.target_dsc_storage_class
+  create_dsc_worker_pool  = var.target_create_dsc_worker_pool
+  dsc_worker_pool_zones   = var.dsc_worker_pool_zones
+  dsc_worker_pool_flavor  = var.target_dsc_worker_pool_flavor
+  dsc_pod_cpu_limits      = var.dsc_pod_cpu_limits
+  dsc_pod_memory_limits   = var.dsc_pod_memory_limits
+  dsc_pod_cpu_requests    = var.dsc_pod_cpu_requests
+  dsc_pod_memory_requests = var.dsc_pod_memory_requests
 
   # BRS prerequisite inputs for DSC metadata discovery and registration
   brs_endpoint_type      = var.brs_endpoint_type
@@ -561,6 +570,7 @@ module "target_cluster_registration" {
   cluster_endpoint             = local.target_cluster_endpoint
   cluster_resource_group_id    = var.target_cluster_resource_group_id
   cluster_config_endpoint_type = var.target_cluster_config_endpoint_type
+  add_cluster_tags             = var.add_cluster_tags
   kube_type                    = var.target_kube_type != null ? var.target_kube_type : var.source_kube_type
   wait_till                    = var.wait_till
   wait_till_timeout            = var.wait_till_timeout
@@ -577,6 +587,7 @@ module "target_cluster_registration" {
   brs_instance_crn         = module.brs_instance.brs_instance_crn
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  brs_connector_metadata   = local.is_new_brs_instance ? null : module.brs_instance.brs_connector_metadata
   resolved_policy_ids      = null
 
   # brsagent SA token created by module.target_cluster_prep (cluster_prep stage).
@@ -933,11 +944,9 @@ locals {
 #   recovery_id to /tmp. terraform_data.recovery_id reads that file and
 #   stores the recovery_id in .output for use by wait_for_recovery_completion.
 #
-#   ibm_backup_recovery.recovery is retained as a zero-count tombstone so
-#   that existing state records are not destroyed (BRS API rejects DELETE
-#   on recovery records — they are immutable audit history). Remove orphaned
-#   state entries manually if needed:
-#     terraform state rm 'ibm_backup_recovery.recovery[0]'
+#   Legacy state entries for ibm_backup_recovery.recovery are detached without
+#   destroying via the `removed { lifecycle { destroy = false } }` block below
+#   (BRS API rejects DELETE on recovery records — they are immutable audit history).
 ##############################################################################
 
 # Step 1 — Trigger the recovery via script and write recovery_id to a file
@@ -1041,6 +1050,13 @@ resource "terraform_data" "recovery_id" {
 # still exists.  Using `removed` with destroy=false causes Terraform to
 # silently drop the state entry without calling the provider at all.
 # BRS rejects DELETE on recovery records anyway (immutable audit history).
+removed {
+  from = ibm_backup_recovery.recovery
+
+  lifecycle {
+    destroy = false
+  }
+}
 ##############################################################################
 # Wait for Recovery Completion
 ##############################################################################

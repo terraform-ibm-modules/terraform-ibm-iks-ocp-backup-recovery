@@ -37,13 +37,214 @@ const crossAccountVPEExampleDir = "examples/backup-recovery-with-vpe-cross-accou
 const busyboxTestImage = "icr.io/ext/cohesity/busybox:latest"
 
 // destroyTerraformUnlessKeepOnFail destroys local-Terraform test stacks unless
-// the test failed and DO_NOT_DESTROY_ON_FAILURE=true is set for debugging.
+// the test failed and DO_NOT_DESTROY_ON_FAILURE is set for debugging.
 func destroyTerraformUnlessKeepOnFail(t *testing.T, tfOpts *terraform.Options) {
-	if t.Failed() && strings.ToLower(os.Getenv("DO_NOT_DESTROY_ON_FAILURE")) == "true" {
-		t.Log("DO_NOT_DESTROY_ON_FAILURE=true and test failed — skipping terraform destroy")
+	if t.Failed() && common.DoNotDestroyOnFailure() {
+		t.Log("DO_NOT_DESTROY_ON_FAILURE is set and test failed — skipping terraform destroy")
 		return
 	}
 	terraform.DestroyContext(t, context.Background(), tfOpts)
+}
+
+// runCommandCaptureStdout executes cmd while separating stdout and stderr so
+// JSON/ID stdout parsing is never polluted by CLI notices and stderr is always
+// available for diagnostics on failure.
+func runCommandCaptureStdout(cmd *exec.Cmd) ([]byte, string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
+}
+
+// seedPodShell runs an out-of-band shell command inside a running Deployment
+// pod after rollout (avoiding self-seeding startup commands that mask empty
+// restored PVCs).
+func seedPodShell(t *testing.T, kubeconfig, ns, deploy, container, shCmd string) {
+	t.Helper()
+	cmd := exec.Command(
+		"kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig,
+		"-n", ns, "exec", "deployment/"+deploy, "-c", container, "--",
+		"/bin/sh", "-c", shCmd,
+	) // #nosec G204
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, ns)
+	}
+	require.NoError(t, err, "Failed seeding %s/%s (%s): %s", ns, deploy, container, string(out))
+}
+
+// seedPodFile writes content to filePath inside a running Deployment pod and
+// calls sync so data is flushed before backup.
+func seedPodFile(t *testing.T, kubeconfig, ns, deploy, container, filePath, content string) {
+	t.Helper()
+	seedPodShell(t, kubeconfig, ns, deploy, container, fmt.Sprintf("printf '%%s\\n' '%s' > '%s' && sync", content, filePath))
+}
+
+// kubectlExecReadRetry reads filePath from a pod/deployment with retries.
+func kubectlExecReadRetry(t *testing.T, kubeconfig, ns, target, container, filePath string, attempts int, delay time.Duration) (string, error) {
+	t.Helper()
+	var lastOut string
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		args := []string{"--request-timeout=30s", "--kubeconfig", kubeconfig, "-n", ns, "exec", target}
+		if container != "" {
+			args = append(args, "-c", container)
+		}
+		args = append(args, "--", "cat", filePath)
+		out, err := exec.Command("kubectl", args...).CombinedOutput() // #nosec G204
+		lastOut = strings.TrimSpace(string(out))
+		lastErr = err
+		if err == nil {
+			return lastOut, nil
+		}
+		if attempt < attempts {
+			time.Sleep(delay)
+		}
+	}
+	dumpNamespaceDiagnostics(t, kubeconfig, ns)
+	return lastOut, fmt.Errorf("failed reading %s from %s/%s after %d attempts: %w (%s)", filePath, ns, target, attempts, lastErr, lastOut)
+}
+
+// extractSchematicMapOutput unwraps a map[string]string from Schematics'
+// LastTestTerraformOutputs (supporting both {"value": {...}} envelopes and
+// plain maps).
+func extractSchematicMapOutput(outputs map[string]interface{}, key string) map[string]string {
+	result := map[string]string{}
+	raw, ok := outputs[key]
+	if !ok || raw == nil {
+		return result
+	}
+	if env, ok := raw.(map[string]interface{}); ok {
+		if inner, hasVal := env["value"]; hasVal {
+			raw = inner
+		}
+	}
+	switch m := raw.(type) {
+	case map[string]string:
+		for k, v := range m {
+			result[k] = v
+		}
+	case map[string]interface{}:
+		for k, v := range m {
+			if s, ok := v.(string); ok {
+				result[k] = s
+			}
+		}
+	}
+	return result
+}
+
+// extractBRSContextFromSchematic extracts brs_instance_guid, BRS region (from
+// brs_instance_crn), and brs_tenant_id from a Schematics workspace's outputs.
+func extractBRSContextFromSchematic(opts *testschematic.TestSchematicOptions) (string, string, string, error) {
+	if opts == nil {
+		return "", "", "", errors.New("schematic options is nil")
+	}
+	brsGUID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_guid")
+	brsTenant := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_tenant_id")
+	brsCRN := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_crn")
+	if brsGUID == "" || brsTenant == "" || brsCRN == "" {
+		return "", "", "", fmt.Errorf("missing BRS outputs in workspace (guid=%q tenant=%q crn=%q)", brsGUID, brsTenant, brsCRN)
+	}
+	crnParts := strings.Split(brsCRN, ":")
+	if len(crnParts) < 6 || crnParts[5] == "" {
+		return "", "", "", fmt.Errorf("unexpected brs_instance_crn format: %q", brsCRN)
+	}
+	return brsGUID, crnParts[5], brsTenant, nil
+}
+
+// brsAPIGet performs an authenticated HTTP GET against the BRS v2 API.
+func brsAPIGet(brsGUID, brsRegion, brsTenant, apiPath string) ([]byte, error) {
+	apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
+	if apiKey == "" {
+		return nil, errors.New("TF_VAR_ibmcloud_api_key is empty")
+	}
+	token, err := fetchBRSIAMToken(apiKey)
+	if err != nil {
+		return nil, fmt.Errorf("fetch IAM token: %w", err)
+	}
+	reqURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com%s", brsGUID, brsRegion, apiPath)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-IBM-Tenant-Id", brsTenant)
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s failed: %w", apiPath, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", apiPath, resp.StatusCode, string(body))
+	}
+	return body, nil
+}
+
+// numericBRSID strips any "<tenant>::" prefix from a composite BRS resource ID.
+func numericBRSID(compositeID string) string {
+	parts := strings.Split(compositeID, "::")
+	return strings.TrimSpace(parts[len(parts)-1])
+}
+
+// verifyBRSRegistrationExists queries /v2/data-protect/sources/registrations
+// and returns the matching registration's raw JSON object for regID.
+func verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, regID string) (map[string]interface{}, error) {
+	body, err := brsAPIGet(brsGUID, brsRegion, brsTenant, "/v2/data-protect/sources/registrations")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Registrations []map[string]interface{} `json:"registrations"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse BRS registrations JSON: %w", err)
+	}
+	wantNum := numericBRSID(regID)
+	for _, r := range resp.Registrations {
+		if idVal, ok := r["id"]; ok {
+			if fmt.Sprintf("%v", idVal) == wantNum || fmt.Sprintf("%v", idVal) == regID {
+				return r, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("registration %q (numeric %s) not found in BRS instance %s", regID, wantNum, brsGUID)
+}
+
+// verifyDSCPodResolvesBRSPrivateDNS checks that <guid>.private.<region>.backup-recovery.cloud.ibm.com
+// resolves to an RFC1918 private IP from inside dsc-0 (confirming VPE routing).
+func verifyDSCPodResolvesBRSPrivateDNS(t *testing.T, kubeconfig, brsGUID, brsRegion string) error {
+	t.Helper()
+	host := fmt.Sprintf("%s.private.%s.backup-recovery.cloud.ibm.com", brsGUID, brsRegion)
+	var lastOut string
+	for attempt := 1; attempt <= 6; attempt++ {
+		out, err := exec.Command(
+			"kubectl", "--request-timeout=15s", "--kubeconfig", kubeconfig,
+			"exec", "-n", "ibm-brs-data-source-connector", "dsc-0", "--",
+			"getent", "hosts", host,
+		).CombinedOutput() // #nosec G204
+		lastOut = strings.TrimSpace(string(out))
+		if err == nil {
+			for _, line := range strings.Split(lastOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 && (strings.HasPrefix(fields[0], "10.") || strings.HasPrefix(fields[0], "172.") || strings.HasPrefix(fields[0], "192.168.")) {
+					t.Logf("Verified VPE private DNS inside dsc-0: %s -> %s", host, fields[0])
+					return nil
+				}
+			}
+		}
+		if attempt < 6 {
+			time.Sleep(10 * time.Second)
+		}
+	}
+	return fmt.Errorf("expected %s to resolve to a private VPE IP inside dsc-0, last output: %q", host, lastOut)
 }
 
 // fetchBRSIAMToken exchanges an IBM Cloud API key for an IAM bearer token.
@@ -82,20 +283,35 @@ func fetchBRSIAMToken(apiKey string) (string, error) {
 	return tokenResp.AccessToken, nil
 }
 
+func hasClassicIaaSCredentials() bool {
+	user := os.Getenv("IAAS_CLASSIC_USERNAME")
+	if user == "" {
+		user = os.Getenv("TF_VAR_iaas_classic_username")
+	}
+	key := os.Getenv("IAAS_CLASSIC_API_KEY")
+	if key == "" {
+		key = os.Getenv("TF_VAR_iaas_classic_api_key")
+	}
+	return user != "" && key != ""
+}
+
 func TestRunIKSClassicExample(t *testing.T) {
 	t.Parallel()
 
-	region := validRegions[common.CryptoIntn(len(validRegions))]
-	options := setupOptions(t, "brs-iksc", iksClassicExampleDir, []string{
-		"module.backup_recover_protect_iks.ibm_backup_recovery_source_registration.source_registration",
-		"module.iks_base[0].ibm_container_vpc_cluster.cluster[0]",
+	if !hasClassicIaaSCredentials() {
+		t.Skip("Skipping IKS Classic example test: Classic IaaS credentials (IAAS_CLASSIC_USERNAME / IAAS_CLASSIC_API_KEY) are not set")
+	}
+
+	prefix := fmt.Sprintf("brs-iksc-%s", strings.ToLower(random.UniqueID()))
+	options := setupOptions(t, prefix, iksClassicExampleDir, []string{
+		"module.backup_recover_protect_iks.ibm_backup_recovery_source_registration.source_registration[0]",
 		"ibm_container_cluster.classic_cluster[0]",
 	})
-
+	options.Region = "us-south"
 	options.TerraformVars = map[string]interface{}{
 		"classic_cluster":           true,
-		"prefix":                    "brs-iks-classic",
-		"region":                    region,
+		"prefix":                    prefix,
+		"region":                    "us-south",
 		"resource_group":            resourceGroup,
 		"existing_brs_instance_crn": existing_brs_instance_crn,
 	}
@@ -108,17 +324,20 @@ func TestRunIKSClassicExample(t *testing.T) {
 func TestRunOCPClassicExample(t *testing.T) {
 	t.Parallel()
 
-	region := validRegions[common.CryptoIntn(len(validRegions))]
-	options := setupOptions(t, "brs-ocpc", ocpClassicExampleDir, []string{
-		"module.backup_recover_protect_ocp.ibm_backup_recovery_source_registration.source_registration",
-		"module.ocp_base[0].ibm_container_vpc_cluster.cluster[0]",
+	if !hasClassicIaaSCredentials() {
+		t.Skip("Skipping OCP Classic example test: Classic IaaS credentials (IAAS_CLASSIC_USERNAME / IAAS_CLASSIC_API_KEY) are not set")
+	}
+
+	prefix := fmt.Sprintf("brs-ocpc-%s", strings.ToLower(random.UniqueID()))
+	options := setupOptions(t, prefix, ocpClassicExampleDir, []string{
+		"module.backup_recover_protect_ocp.ibm_backup_recovery_source_registration.source_registration[0]",
 		"ibm_container_cluster.classic_cluster[0]",
 	})
-
+	options.Region = "us-south"
 	options.TerraformVars = map[string]interface{}{
 		"classic_cluster":           true,
-		"prefix":                    "brs-ocp-classic",
-		"region":                    region,
+		"prefix":                    prefix,
+		"region":                    "us-south",
 		"resource_group":            resourceGroup,
 		"existing_brs_instance_crn": existing_brs_instance_crn,
 	}
@@ -138,7 +357,7 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 	options.TerraformVars["enable_recovery"] = true
 
 	options.IgnoreUpdates.List = append(options.IgnoreUpdates.List,
-		fmt.Sprintf(`module.source_backup_recovery.module.backup_recovery_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
+		fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s-continuous-backup"]`, options.Prefix),
 	)
 
 	options.PostApplyHook = func(o *testhelper.TestOptions) error {
@@ -240,14 +459,12 @@ func TestRunCrossClusterRecovery(t *testing.T) {
 func TestRunFullyConfigurableSameClusterRecovery(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-rec-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	sourceNS := fmt.Sprintf("%s-rec-ns", prefix)
 	restoredNS := fmt.Sprintf("restored-%s", sourceNS)
 	const payloadValue = "cov-02-same-cluster-intact"
@@ -295,7 +512,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "if [ ! -f /data/payload.txt ]; then echo '%[2]s' > /data/payload.txt && sha256sum /data/payload.txt > /data/payload.sha256; fi && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -308,7 +525,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: rec-data
-`, sourceNS, payloadValue)
+`, sourceNS)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, recManifest, fmt.Sprintf("seed same-cluster recovery workload in %s", sourceNS), 15, 10*time.Second)
@@ -318,15 +535,9 @@ spec:
 	}()
 	recRolloutOut, recRolloutErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/rec-app", "--timeout=360s").CombinedOutput() // #nosec G204
 	require.NoError(t, recRolloutErr, "Source rec-app deployment did not become ready in %s: %s", sourceNS, string(recRolloutOut))
+	seedPodShell(t, kubeconfig, sourceNS, "rec-app", "app", fmt.Sprintf("printf '%%s\\n' '%s' > /data/payload.txt && sha256sum /data/payload.txt > /data/payload.sha256 && sync", payloadValue))
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-rec",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-rec", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -344,17 +555,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "rec-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
@@ -396,6 +596,10 @@ func TestRunCrossAccountVPEExample(t *testing.T) {
 	delete(options.TerraformVars, "resource_group")
 	options.TerraformVars["target_resource_group"] = resourceGroup
 
+	options.PostApplyHook = func(o *testhelper.TestOptions) error {
+		return verifyVPEDNSFromDSCPod(t, o, "brs_vpe_ips")
+	}
+
 	options.PreDestroyHook = func(o *testhelper.TestOptions) error {
 		o.TerraformOptions.ExtraArgs.Destroy = append(o.TerraformOptions.ExtraArgs.Destroy, "-parallelism=1")
 		return nil
@@ -411,9 +615,6 @@ func TestRunCrossAccountVPEExample(t *testing.T) {
 // clusters with a shared BRS instance without triggering backup or recovery (COV-05).
 func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
 	t.Parallel()
-
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	uid := strings.ToLower(random.UniqueID())
 	srcPrefix := fmt.Sprintf("ocp-cc-s-%s", uid)
@@ -461,14 +662,10 @@ func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
 	require.NotNil(t, srcOpts, "Source cluster setup did not return terraform options")
 	require.NotNil(t, tgtOpts, "Target cluster setup did not return terraform options")
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-cc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	srcKC := terraform.OutputContext(t, context.Background(), srcOpts, "kubeconfig_file_path")
+	tgtKC := terraform.OutputContext(t, context.Background(), tgtOpts, "kubeconfig_file_path")
+	srcRegion := terraform.OutputContext(t, context.Background(), srcOpts, "region")
+	options := newDASchematicOptions(t, "fc-cc", srcRegion, true, true)
 
 	vars := getSchematicTerraformVars(t, srcPrefix, options, srcOpts)
 	for i, v := range vars {
@@ -485,24 +682,41 @@ func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
 		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
-			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
-			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
-			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
-			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		srcRegID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		tgtRegID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "target_cluster_registration_id")
+		if srcRegID == "" || tgtRegID == "" {
+			return fmt.Errorf("expected non-empty source/target registration IDs (src=%q, tgt=%q)", srcRegID, tgtRegID)
+		}
+		pgMap := extractSchematicMapOutput(opts.LastTestTerraformOutputs, "protection_group_ids")
+		if len(pgMap) != 0 {
+			return fmt.Errorf("expected empty protection_group_ids in connected_component mode, got %v", pgMap)
+		}
+		if err := verifyDSCPVCAndPod(t, srcKC, "ibm-brs-data-source-connector", "ibmc-vpc-block-metro-5iops-tier", "vpc.block.csi.ibm.io"); err != nil {
+			return fmt.Errorf("source DSC check failed: %w", err)
+		}
+		if err := verifyDSCPVCAndPod(t, tgtKC, "ibm-brs-data-source-connector", "ibmc-vpc-block-metro-5iops-tier", "vpc.block.csi.ibm.io"); err != nil {
+			return fmt.Errorf("target DSC check failed: %w", err)
+		}
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		if err := verifyDSCPodResolvesBRSPrivateDNS(t, srcKC, brsGUID, brsRegion); err != nil {
+			return fmt.Errorf("source VPE DNS check failed: %w", err)
+		}
+		if err := verifyDSCPodResolvesBRSPrivateDNS(t, tgtKC, brsGUID, brsRegion); err != nil {
+			return fmt.Errorf("target VPE DNS check failed: %w", err)
+		}
+		if _, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, srcRegID); err != nil {
+			return fmt.Errorf("source registration API check failed: %w", err)
+		}
+		if _, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, tgtRegID); err != nil {
+			return fmt.Errorf("target registration API check failed: %w", err)
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -512,14 +726,12 @@ func TestRunFullyConfigurableConnectedComponent(t *testing.T) {
 func TestRunFullyConfigurableQuiesceHooks(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-qsc-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
-	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+	t.Cleanup(func() { cleanupTerraform(t, existingTerraformOptions, prefix) })
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	quiesceNS := fmt.Sprintf("%s-quiesce-ns", prefix)
@@ -587,14 +799,7 @@ spec:
 	qOut, qErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=300s").CombinedOutput() // #nosec G204
 	require.NoError(t, qErr, "Quiesce app-primary deployment did not become ready in %s: %s", quiesceNS, string(qOut))
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-qsc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-qsc", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -655,29 +860,28 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		postOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", quiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-post.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(postOut), "post-hook-ran") {
 			return fmt.Errorf("expected post-snapshot hook marker in source %s, got %q (err=%v)", quiesceNS, string(postOut), err)
 		}
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "get", "pvc", "quiesce-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored PVC quiesce-data in %s to be Bound, got %q (err=%v)", restoredQuiesceNS, string(pvcPhase), err)
+		}
 		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "rollout", "status", "deployment/app-primary", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			dumpNamespaceDiagnostics(t, kubeconfig, restoredQuiesceNS)
 			return fmt.Errorf("restored app-primary deployment did not become ready in %s: %w (%s)", restoredQuiesceNS, err, string(out))
 		}
 		preOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "cat", "/data/quiesce-pre.txt").CombinedOutput() // #nosec G204
 		if err != nil || !strings.Contains(string(preOut), "pre-hook-ran") {
 			return fmt.Errorf("expected pre-snapshot hook marker in restored %s, got %q (err=%v)", restoredQuiesceNS, string(preOut), err)
+		}
+		// Negative assertion: post-snapshot marker must NOT exist in the restored snapshot
+		// (proving pre-hook ran before snapshot and post-hook ran after snapshot).
+		if absentOut, absentErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredQuiesceNS, "exec", "deployment/app-primary", "--", "test", "!", "-f", "/data/quiesce-post.txt").CombinedOutput(); absentErr != nil { // #nosec G204
+			return fmt.Errorf("expected /data/quiesce-post.txt to be ABSENT in restored %s (proving snapshot ordering), got: %w (%s)", restoredQuiesceNS, absentErr, string(absentOut))
 		}
 		return nil
 	})
@@ -687,12 +891,9 @@ spec:
 
 // TestRunFullyConfigurableMultiZoneHADSC exercises a 3-zone HA Data Source
 // Connector deployment (dsc_replicas = 3, dsc_worker_pool_zones = 3) with
-// custom pod CPU/memory sizing on a 3-zone ROKS VPC cluster (COV-08).
+// non-default pod CPU/memory sizing on a 3-zone ROKS VPC cluster (COV-08).
 func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 	t.Parallel()
-
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	prefix := fmt.Sprintf("ocp-ha-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
@@ -700,14 +901,9 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-ha",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-ha", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -718,25 +914,59 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 			vars[i].Value = fmt.Sprintf("%s-ha-conn", prefix)
 		}
 	}
+	// Use non-default CPU/memory values (defaults are 2/4 CPU, 5Gi/8Gi memory)
+	// so PostApplyHook proves custom sizing actually propagated to the DSC pods.
 	vars = append(vars,
 		testschematic.TestSchematicTerraformVar{Name: "dsc_worker_pool_zones", Value: "3", DataType: "number"},
-		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_requests", Value: "2", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_limits", Value: "4", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_requests", Value: "5Gi", DataType: "string"},
-		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_limits", Value: "8Gi", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_requests", Value: "1", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_cpu_limits", Value: "3", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_requests", Value: "4Gi", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "dsc_pod_memory_limits", Value: "7Gi", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
+		const dscNS = "ibm-brs-data-source-connector"
+		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(readyOut)) != "3" {
+			return fmt.Errorf("expected statefulset/dsc readyReplicas=3, got %q (err=%v)", string(readyOut), err)
+		}
+		zones := map[string]bool{}
+		for i := 0; i < 3; i++ {
+			podName := fmt.Sprintf("dsc-%d", i)
+			pvcName := fmt.Sprintf("primary-vol-%s", podName)
+			pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pvc", pvcName, "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+			if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+				return fmt.Errorf("expected PVC %s to be Bound, got %q (err=%v)", pvcName, string(pvcPhase), err)
+			}
+			podReady, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+			if err != nil || strings.TrimSpace(string(podReady)) != "True" {
+				return fmt.Errorf("expected pod %s Ready=True, got %q (err=%v)", podName, string(podReady), err)
+			}
+			nodeNameOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", podName, "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+			if err != nil || strings.TrimSpace(string(nodeNameOut)) == "" {
+				return fmt.Errorf("failed reading nodeName for %s: %q (err=%v)", podName, string(nodeNameOut), err)
+			}
+			zoneOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", strings.TrimSpace(string(nodeNameOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput() // #nosec G204
+			if err != nil || strings.TrimSpace(string(zoneOut)) == "" {
+				return fmt.Errorf("failed reading zone label for node %s: %q (err=%v)", string(nodeNameOut), string(zoneOut), err)
+			}
+			zones[strings.TrimSpace(string(zoneOut))] = true
+		}
+		if len(zones) != 3 {
+			return fmt.Errorf("expected 3 DSC pods spread across 3 distinct zones, got %v", zones)
+		}
+		resOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.containers[0].resources.requests.cpu} {.spec.containers[0].resources.requests.memory} {.spec.containers[0].resources.limits.cpu} {.spec.containers[0].resources.limits.memory}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed reading dsc-0 resources: %w (%s)", err, string(resOut))
+		}
+		fields := strings.Fields(string(resOut))
+		if len(fields) != 4 || fields[0] != "1" || fields[1] != "4Gi" || fields[2] != "3" || fields[3] != "7Gi" {
+			return fmt.Errorf("expected dsc-0 resources [1 4Gi 3 7Gi], got %v", fields)
+		}
+		t.Logf("Verified 3-zone HA DSC across zones %v with custom resources %v", zones, fields)
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -747,21 +977,13 @@ func TestRunFullyConfigurableMultiZoneHADSC(t *testing.T) {
 func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-shr-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-shr",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-shr", clusterRegion, false, false)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -773,16 +995,44 @@ func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
 		testschematic.TestSchematicTerraformVar{Name: "source_create_dsc_worker_pool", Value: "false", DataType: "bool"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		const dscNS = "ibm-brs-data-source-connector"
+		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
+			return fmt.Errorf("expected dsc-0 Ready=True, got %q (err=%v)", string(readyOut), err)
+		}
+		nodeOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+		nodeName := strings.TrimSpace(string(nodeOut))
+		if err != nil || nodeName == "" {
+			return fmt.Errorf("failed reading dsc-0 nodeName: %q (err=%v)", nodeName, err)
+		}
+		poolOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", nodeName, "-o", `jsonpath={.metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(poolOut)) != "default" {
+			return fmt.Errorf("expected dsc-0 to run on 'default' worker pool, got %q (err=%v)", string(poolOut), err)
+		}
+		allPoolsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "nodes", "-o", `jsonpath={.items[*].metadata.labels.ibm-cloud\.kubernetes\.io/worker-pool-name}`).CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed listing node worker pools: %w (%s)", err, string(allPoolsOut))
+		}
+		for _, pool := range strings.Fields(string(allPoolsOut)) {
+			if strings.HasPrefix(pool, "dsc-pool-") {
+				return fmt.Errorf("unexpected dedicated DSC worker pool %q found when source_create_dsc_worker_pool=false", pool)
+			}
+		}
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		regID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		if regID == "" {
+			return errors.New("expected non-empty source_registration_id output")
+		}
+		if _, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, regID); err != nil {
+			return err
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -793,23 +1043,15 @@ func TestRunFullyConfigurableSharedWorkerPoolDSC(t *testing.T) {
 func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-tnt-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
 		"create_tainted_worker_pool": true,
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-tnt",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-tnt", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -832,17 +1074,83 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
+		dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+		dsNS := strings.TrimSpace(string(dsNSOut))
+		if err != nil || dsNS == "" {
+			return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
+		}
+		tolOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.tolerations}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed reading cohesity-dm tolerations in %s: %w (%s)", dsNS, err, string(tolOut))
+		}
+		var tolerations []struct {
+			Key      string `json:"key"`
+			Operator string `json:"operator"`
+			Value    string `json:"value"`
+			Effect   string `json:"effect"`
+		}
+		if err := json.Unmarshal(tolOut, &tolerations); err != nil {
+			return fmt.Errorf("parse cohesity-dm tolerations JSON (%s): %w", string(tolOut), err)
+		}
+		foundTol := false
+		for _, tol := range tolerations {
+			if tol.Key == "workload" && tol.Operator == "Equal" && tol.Value == "dedicated" && tol.Effect == "NoSchedule" {
+				foundTol = true
+				break
+			}
+		}
+		if !foundTol {
+			return fmt.Errorf("expected cohesity-dm toleration workload=dedicated:NoSchedule in %s, got %s", dsNS, string(tolOut))
+		}
+		taintedNodesOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "nodes", "-l", "workload=dedicated", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		taintedNodes := strings.Fields(string(taintedNodesOut))
+		if err != nil || len(taintedNodes) == 0 {
+			return fmt.Errorf("expected at least one tainted node with label workload=dedicated, got %q (err=%v)", string(taintedNodesOut), err)
+		}
+		taintedSet := map[string]bool{}
+		for _, n := range taintedNodes {
+			taintedSet[n] = true
+		}
+		podsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "pods", "-l", "name=cohesity-dm", "-o", "json").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed listing cohesity-dm pods in %s: %w (%s)", dsNS, err, string(podsOut))
+		}
+		var podList struct {
+			Items []struct {
+				Spec struct {
+					NodeName string `json:"nodeName"`
+				} `json:"spec"`
+				Status struct {
+					Conditions []struct {
+						Type   string `json:"type"`
+						Status string `json:"status"`
+					} `json:"conditions"`
+				} `json:"status"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(podsOut, &podList); err != nil {
+			return fmt.Errorf("parse cohesity-dm pods JSON: %w", err)
+		}
+		foundReadyOnTainted := false
+		for _, p := range podList.Items {
+			if !taintedSet[p.Spec.NodeName] {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == "Ready" && c.Status == "True" {
+					foundReadyOnTainted = true
+					break
+				}
+			}
+		}
+		if !foundReadyOnTainted {
+			return fmt.Errorf("expected a Ready cohesity-dm pod scheduled on tainted node(s) %v in %s", taintedNodes, dsNS)
+		}
+		t.Logf("Verified cohesity-dm toleration and Ready pod on tainted node(s) %v in %s", taintedNodes, dsNS)
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -868,21 +1176,13 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-			require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 			prefix := fmt.Sprintf("ocp-%s-%s", tc.shortTag, strings.ToLower(random.UniqueID()))
 			existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 			defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-			options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-				Testing:               t,
-				Prefix:                fmt.Sprintf("fc-%s", tc.shortTag),
-				TarIncludePatterns:    tarIncludePatterns,
-				TemplateFolder:        fullyConfigurableTerraformDir,
-				Tags:                  []string{"test-schematic"},
-				DeleteWorkspaceOnFail: false,
-			})
+			kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+			clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+			options := newDASchematicOptions(t, fmt.Sprintf("fc-%s", tc.shortTag), clusterRegion, false, true)
 
 			vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 			for i, v := range vars {
@@ -899,17 +1199,55 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 				)
 			}
 			options.TerraformVars = vars
-			options.IgnoreUpdates = testhelper.Exemptions{
-				List: []string{
-					"module.source_cluster_prep.helm_release.data_source_connector[0]",
-					"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-					"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-					"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-					"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-					"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-					"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-				},
-			}
+
+			options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+				brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+				if err != nil {
+					return err
+				}
+				regID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+				if regID == "" {
+					return errors.New("expected non-empty source_registration_id output")
+				}
+				regObj, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, regID)
+				if err != nil {
+					return err
+				}
+				k8sParams, _ := regObj["kubernetesParams"].(map[string]interface{})
+				gotSvcType, _ := k8sParams["datamoverServiceType"].(string)
+				if gotSvcType != tc.serviceType {
+					return fmt.Errorf("expected BRS registration datamoverServiceType=%q, got %q", tc.serviceType, gotSvcType)
+				}
+				if tc.hostPort > 0 {
+					if hp, ok := k8sParams["datamoverHostPortNumber"].(float64); !ok || int(hp) != tc.hostPort {
+						return fmt.Errorf("expected BRS registration datamoverHostPortNumber=%d, got %v", tc.hostPort, k8sParams["datamoverHostPortNumber"])
+					}
+				}
+				// Verify on-cluster datamover DaemonSet/Service wiring in brs-backup-agent-*.
+				dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+				dsNS := strings.TrimSpace(string(dsNSOut))
+				if err != nil || dsNS == "" {
+					return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
+				}
+				switch tc.serviceType {
+				case "kHostPort":
+					hpOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}").CombinedOutput() // #nosec G204
+					if err != nil || !strings.Contains(string(hpOut), fmt.Sprintf("%d", tc.hostPort)) {
+						return fmt.Errorf("expected cohesity-dm hostPort %d in %s, got %q (err=%v)", tc.hostPort, dsNS, string(hpOut), err)
+					}
+				case "kLoadBalancer", "kClusterIp":
+					wantK8sType := "LoadBalancer"
+					if tc.serviceType == "kClusterIp" {
+						wantK8sType = "ClusterIP"
+					}
+					svcOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "svc", "-o", "jsonpath={.items[*].spec.type}").CombinedOutput() // #nosec G204
+					if err != nil || !strings.Contains(string(svcOut), wantK8sType) {
+						return fmt.Errorf("expected Service type %s in %s, got %q (err=%v)", wantK8sType, dsNS, string(svcOut), err)
+					}
+				}
+				t.Logf("Verified datamover service type %s (hostPort=%d) in BRS API and namespace %s", tc.serviceType, tc.hostPort, dsNS)
+				return nil
+			})
 
 			require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 		})
@@ -917,31 +1255,91 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 }
 
 // TestRunFullyConfigurableNonCSIBackup exercises protection groups configured
-// for non-CSI / non-snapshot backups with volume_backup_failure = true and
-// enable_indexing = false (COV-12).
+// for non-CSI / non-snapshot volume backups with volume_backup_failure = true
+// and enable_indexing = false, plus full backup & restore verification (COV-12).
 func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-ncsi-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
-	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+	t.Cleanup(func() { cleanupTerraform(t, existingTerraformOptions, prefix) })
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
-	nonCSINS := fmt.Sprintf("%s-noncsi-ns", prefix)
-	seedSimpleNamespace(t, kubeconfig, nonCSINS)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-ncsi",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
+	nonCSINS := fmt.Sprintf("%s-noncsi-ns", prefix)
+	restoredNS := fmt.Sprintf("restored-%s", nonCSINS)
+	const markerValue = "cov-12-non-csi-volume-intact"
+	nonCSIManifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: noncsi-data
+  namespace: %[1]s
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ibmc-vpc-block-metro-5iops-tier
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noncsi-app
+  namespace: %[1]s
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: noncsi-app
+  template:
+    metadata:
+      labels:
+        app: noncsi-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: `+busyboxTestImage+`
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: noncsi-data
+`, nonCSINS)
+	assertProtectableNamespace(t, nonCSINS)
+	applyManifestWithRetry(t, kubeconfig, nonCSIManifest, fmt.Sprintf("seed non-CSI PVC workload in %s", nonCSINS), 15, 10*time.Second)
+	t.Cleanup(func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", nonCSINS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	})
+	rollOut, rollErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", nonCSINS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s").CombinedOutput() // #nosec G204
+	if rollErr != nil {
+		dumpNamespaceDiagnostics(t, kubeconfig, nonCSINS)
+	}
+	require.NoError(t, rollErr, "Source noncsi-app deployment did not become ready in %s: %s", nonCSINS, string(rollOut))
+	seedPodFile(t, kubeconfig, nonCSINS, "noncsi-app", "app", "/data/marker.txt", markerValue)
+
+	options := newDASchematicOptions(t, "fc-ncsi", clusterRegion, false, true)
+	nonCSIPGName := fmt.Sprintf("%s-non-csi-pg", prefix)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -950,12 +1348,15 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 		}
 	}
 	vars = append(vars,
+		testschematic.TestSchematicTerraformVar{Name: "deployment_mode", Value: "full_backup_recovery", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_type", Value: "same-cluster", DataType: "string"},
+		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 		testschematic.TestSchematicTerraformVar{
 			Name:     "protection_groups",
 			DataType: "list",
 			Value: []map[string]interface{}{
 				{
-					"name":                  fmt.Sprintf("%s-non-csi-pg", prefix),
+					"name":                  nonCSIPGName,
 					"policy_name":           fmt.Sprintf("%s-test-policy", prefix),
 					"description":           "Non-CSI / non-snapshot backup with fail-on-volume-error and indexing disabled",
 					"leverage_csi_snapshot": false,
@@ -973,17 +1374,51 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		pgMap := extractSchematicMapOutput(opts.LastTestTerraformOutputs, "protection_group_ids")
+		pgID := numericBRSID(pgMap[nonCSIPGName])
+		if pgID == "" {
+			return fmt.Errorf("missing protection_group_ids[%q] in outputs: %v", nonCSIPGName, pgMap)
+		}
+		pgBody, err := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s", pgID))
+		if err != nil {
+			return err
+		}
+		var pgResp struct {
+			KubernetesParams struct {
+				LeverageCSISnapshot bool `json:"leverageCsiSnapshot"`
+				NonSnapshotBackup   bool `json:"nonSnapshotBackup"`
+				VolumeBackupFailure bool `json:"volumeBackupFailure"`
+				EnableIndexing      bool `json:"enableIndexing"`
+			} `json:"kubernetesParams"`
+		}
+		if err := json.Unmarshal(pgBody, &pgResp); err != nil {
+			return fmt.Errorf("parse PG JSON: %w", err)
+		}
+		kp := pgResp.KubernetesParams
+		if kp.LeverageCSISnapshot || !kp.NonSnapshotBackup || !kp.VolumeBackupFailure || kp.EnableIndexing {
+			return fmt.Errorf("unexpected non-CSI PG flags: %+v", kp)
+		}
+		// Verify restored PVC + pod + out-of-band marker survived non-CSI backup & restore.
+		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "noncsi-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(pvcPhase)) != "Bound" {
+			return fmt.Errorf("expected restored PVC noncsi-data in %s to be Bound, got %q (err=%v)", restoredNS, string(pvcPhase), err)
+		}
+		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/noncsi-app", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
+			dumpNamespaceDiagnostics(t, kubeconfig, restoredNS)
+			return fmt.Errorf("restored noncsi-app deployment did not become ready in %s: %w (%s)", restoredNS, err, string(out))
+		}
+		got, err := kubectlExecReadRetry(t, kubeconfig, restoredNS, "deployment/noncsi-app", "app", "/data/marker.txt", 6, 10*time.Second)
+		if err != nil || got != markerValue {
+			return fmt.Errorf("expected restored non-CSI marker %q in %s, got %q (err=%v)", markerValue, restoredNS, got, err)
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -994,29 +1429,27 @@ func TestRunFullyConfigurableNonCSIBackup(t *testing.T) {
 func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-mpg-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
-	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+	t.Cleanup(func() { cleanupTerraform(t, existingTerraformOptions, prefix) })
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 	primaryNS := fmt.Sprintf("%s-mpg-pri", prefix)
 	secondaryNS := fmt.Sprintf("%s-mpg-sec", prefix)
 	seedSimpleNamespace(t, kubeconfig, primaryNS)
 	seedSimpleNamespace(t, kubeconfig, secondaryNS)
-
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-mpg",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
+	restoredPrimaryNS := fmt.Sprintf("restored-sec-%s", primaryNS)
+	restoredSecondaryNS := fmt.Sprintf("restored-sec-%s", secondaryNS)
+	t.Cleanup(func() {
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredSecondaryNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", restoredPrimaryNS, "--ignore-not-found", "--wait=false").Run()   // #nosec G204
 	})
 
+	options := newDASchematicOptions(t, "fc-mpg", clusterRegion, false, true)
+
+	primaryPGName := fmt.Sprintf("%s-pg-primary", prefix)
 	secondaryPGName := fmt.Sprintf("%s-pg-secondary", prefix)
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -1034,7 +1467,7 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 			DataType: "list",
 			Value: []map[string]interface{}{
 				{
-					"name":             fmt.Sprintf("%s-pg-primary", prefix),
+					"name":             primaryPGName,
 					"policy_name":      fmt.Sprintf("%s-test-policy", prefix),
 					"delete_snapshots": true,
 					"objects":          []map[string]interface{}{{"name": primaryNS}},
@@ -1049,17 +1482,26 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		gotRecPG := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "recovery_protection_group_name")
+		if gotRecPG != secondaryPGName {
+			return fmt.Errorf("expected recovery_protection_group_name=%q, got %q", secondaryPGName, gotRecPG)
+		}
+		pgMap := extractSchematicMapOutput(opts.LastTestTerraformOutputs, "protection_group_ids")
+		if pgMap[primaryPGName] == "" || pgMap[secondaryPGName] == "" {
+			return fmt.Errorf("expected both %s and %s in protection_group_ids, got %v", primaryPGName, secondaryPGName, pgMap)
+		}
+		if cmOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredSecondaryNS, "get", "configmap", "brs-seed").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("expected ConfigMap/brs-seed in restored secondary namespace %s: %w (%s)", restoredSecondaryNS, err, string(cmOut))
+		}
+		// Negative assertion: primary PG's namespace must NOT have been restored.
+		if priOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", restoredPrimaryNS).CombinedOutput(); err == nil { // #nosec G204
+			return fmt.Errorf("expected primary namespace NOT to be restored as %s, but it exists: %s", restoredPrimaryNS, string(priOut))
+		}
+		t.Logf("Verified multi-PG recovery restored %s and did NOT restore %s", restoredSecondaryNS, restoredPrimaryNS)
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -1071,9 +1513,6 @@ func TestRunFullyConfigurableMultiPGRecoverySelection(t *testing.T) {
 // restored PVC + data integrity on the target ROKS cluster (COV-15).
 func TestRunFullyConfigurableHeterogeneousIKSToROKS(t *testing.T) {
 	t.Parallel()
-
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	uid := strings.ToLower(random.UniqueID())
 	srcPrefix := fmt.Sprintf("iks-het-s-%s", uid)
@@ -1223,14 +1662,8 @@ spec:
 	require.NoError(t, writeErr, "Failed to write out-of-band marker on source IKS pod: %s", string(writeOut))
 	t.Logf("Seeded IKS source namespace %s with out-of-band PVC marker %s", srcNS, markerValue)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-het",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	srcRegion := terraform.OutputContext(t, context.Background(), srcOpts, "region")
+	options := newDASchematicOptions(t, "fc-het", srcRegion, true, true)
 
 	vars := getSchematicTerraformVars(t, srcPrefix, options, srcOpts)
 	for i, v := range vars {
@@ -1273,24 +1706,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_before_helm_destroy[0]",
-			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
-			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
-			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
-			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(o *testschematic.TestSchematicOptions) error {
 		// 1. Verify restored namespace exists on target ROKS cluster
@@ -1347,21 +1762,13 @@ spec:
 func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-img-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-img",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-img", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -1388,17 +1795,39 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
+		const dscNS = "ibm-brs-data-source-connector"
+		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
+			return fmt.Errorf("expected dsc-0 Ready=True, got %q (err=%v)", string(readyOut), err)
+		}
+		helmOut, helmStderr, err := runCommandCaptureStdout(exec.Command("helm", "list", "-n", dscNS, "--kubeconfig", kubeconfig, "-o", "json")) // #nosec G204
+		if err != nil {
+			return fmt.Errorf("helm list failed in %s: %w (%s)", dscNS, err, helmStderr)
+		}
+		if !strings.Contains(string(helmOut), "7.3.13-release-20261002-46146703") {
+			return fmt.Errorf("expected pinned Helm chart version 7.3.13-release-20261002-46146703 in %s, got: %s", dscNS, string(helmOut))
+		}
+		dsNSOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput() // #nosec G204
+		dsNS := strings.TrimSpace(string(dsNSOut))
+		if err != nil || dsNS == "" {
+			return fmt.Errorf("cohesity-dm namespace not found: %q (err=%v)", dsNS, err)
+		}
+		imgOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dsNS, "get", "pods", "-o", "jsonpath={.items[*].spec.containers[*].image} {.items[*].spec.initContainers[*].image}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed listing pod images in %s: %w (%s)", dsNS, err, string(imgOut))
+		}
+		for _, wantImg := range []string{
+			"icr.io/ext/brs/cohesity-datamover:7.3.13",
+			"icr.io/ext/brs/oadp-velero:1.6.0",
+		} {
+			if !strings.Contains(string(imgOut), wantImg) {
+				return fmt.Errorf("expected custom image %q in %s pods, got: %s", wantImg, dsNS, string(imgOut))
+			}
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -1410,26 +1839,17 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-pol-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
-	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+	t.Cleanup(func() { cleanupTerraform(t, existingTerraformOptions, prefix) })
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 	polNS := fmt.Sprintf("%s-pol-ns", prefix)
 	seedSimpleNamespace(t, kubeconfig, polNS)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-pol",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-pol", clusterRegion, false, true)
 
 	advPolicyName := fmt.Sprintf("%s-adv-policy", prefix)
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
@@ -1501,64 +1921,23 @@ func TestRunFullyConfigurableAdvancedPolicies(t *testing.T) {
 		},
 	})
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-			// ibm v2.12.0 reports drift on blackout_window.config_id (non-empty -> null)
-			// and start_time/end_time.time_zone (+ "UTC") during the consistency plan.
-			// testhelper.Exemptions only supports whole-resource addresses, so PostApplyHook
-			// below reads the live policy back from the BRS API to verify schedule, WORM
-			// DataLock, and blackout_window fields directly.
-			fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s"]`, advPolicyName),
-		},
-	}
+	options.IgnoreUpdates.List = append(options.IgnoreUpdates.List,
+		// ibm v2.12.0 reports drift on blackout_window.config_id (non-empty -> null)
+		// and start_time/end_time.time_zone (+ "UTC") during the consistency plan.
+		// testhelper.Exemptions only supports whole-resource addresses, so PostApplyHook
+		// below reads the live policy back from the BRS API to verify schedule, WORM
+		// DataLock, and blackout_window fields directly.
+		fmt.Sprintf(`module.brs_instance.ibm_backup_recovery_protection_policy.protection_policy["%s"]`, advPolicyName),
+	)
 
 	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
-		apiKey := os.Getenv("TF_VAR_ibmcloud_api_key")
-		if apiKey == "" {
-			return errors.New("TF_VAR_ibmcloud_api_key is empty in PostApplyHook")
-		}
-		brsGUID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_guid")
-		brsTenant := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_tenant_id")
-		brsCRN := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_crn")
-		if brsGUID == "" || brsTenant == "" || brsCRN == "" {
-			return fmt.Errorf("missing BRS outputs in workspace (guid=%q tenant=%q crn=%q)", brsGUID, brsTenant, brsCRN)
-		}
-		crnParts := strings.Split(brsCRN, ":")
-		if len(crnParts) < 6 {
-			return fmt.Errorf("unexpected brs_instance_crn format: %q", brsCRN)
-		}
-		brsRegion := crnParts[5]
-		token, err := fetchBRSIAMToken(apiKey)
-		if err != nil {
-			return fmt.Errorf("fetch IAM token: %w", err)
-		}
-		policiesURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com/v2/data-protect/policies", brsGUID, brsRegion)
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, policiesURL, nil)
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("X-IBM-Tenant-Id", brsTenant)
-		req.Header.Set("Accept", "application/json")
-		client := &http.Client{Timeout: 30 * time.Second}
-		resp, err := client.Do(req)
-		if err != nil {
-			return fmt.Errorf("GET BRS policies failed: %w", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, err := io.ReadAll(resp.Body)
+		body, err := brsAPIGet(brsGUID, brsRegion, brsTenant, "/v2/data-protect/policies")
 		if err != nil {
 			return err
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("GET BRS policies returned HTTP %d: %s", resp.StatusCode, string(body))
 		}
 
 		var policiesResp struct {
@@ -1663,21 +2042,13 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 	}
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-brs-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-newbrs",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
+	options := newDASchematicOptions(t, "fc-newbrs", clusterRegion, false, true)
 
 	baseVars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	vars := make([]testschematic.TestSchematicTerraformVar, 0, len(baseVars)+3)
@@ -1708,17 +2079,29 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		brsCRN := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "brs_instance_crn")
+		if brsCRN == "" || brsCRN == existing_brs_instance_crn {
+			return fmt.Errorf("expected newly provisioned brs_instance_crn distinct from %q, got %q", existing_brs_instance_crn, brsCRN)
+		}
+		regID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		if regID == "" {
+			return errors.New("expected non-empty source_registration_id on new BRS instance")
+		}
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		if _, err := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, regID); err != nil {
+			return err
+		}
+		readyOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
+			return fmt.Errorf("expected dsc-0 Ready=True on new BRS instance, got %q (err=%v)", string(readyOut), err)
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -1729,26 +2112,19 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-flt-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
-	defer cleanupTerraform(t, existingTerraformOptions, prefix)
+	t.Cleanup(func() { cleanupTerraform(t, existingTerraformOptions, prefix) })
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterCRN := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_crn")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 	fltNS := fmt.Sprintf("%s-flt-ns", prefix)
 	seedSimpleNamespace(t, kubeconfig, fltNS)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-flt",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-flt", clusterRegion, false, true)
+	advPGName := fmt.Sprintf("%s-adv-flt-pg", prefix)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -1763,7 +2139,7 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 			DataType: "list(object)",
 			Value: []map[string]interface{}{
 				{
-					"name":               fmt.Sprintf("%s-adv-flt-pg", prefix),
+					"name":               advPGName,
 					"policy_name":        fmt.Sprintf("%s-test-policy", prefix),
 					"priority":           "kHigh",
 					"abort_in_blackouts": true,
@@ -1803,17 +2179,46 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 		},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		brsGUID, brsRegion, brsTenant, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		pgMap := extractSchematicMapOutput(opts.LastTestTerraformOutputs, "protection_group_ids")
+		pgID := numericBRSID(pgMap[advPGName])
+		if pgID == "" {
+			return fmt.Errorf("missing protection_group_ids[%q]: %v", advPGName, pgMap)
+		}
+		pgBody, err := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s", pgID))
+		if err != nil {
+			return err
+		}
+		pgStr := string(pgBody)
+		for _, want := range []string{`"kHigh"`, `"abortInBlackouts":true`, `"kGranularSelection"`, `"ClusterRole"`, `"backup"`, `"skip"`, `"k8s_velero_timeout_mins"`, `"90"`} {
+			if !strings.Contains(pgStr, want) {
+				return fmt.Errorf("expected BRS PG %s response to contain %s, got: %s", advPGName, want, pgStr)
+			}
+		}
+		// Verify cluster_brs_tag tags were attached to the cluster CRN.
+		regID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		sourceNumID := numericBRSID(regID)
+		tagsOut, err := exec.Command("ibmcloud", "resource", "tags", "--resource-id", clusterCRN, "--output", "json").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed reading tags for cluster %s: %w (%s)", clusterCRN, err, string(tagsOut))
+		}
+		tagsStr := string(tagsOut)
+		for _, wantTag := range []string{
+			fmt.Sprintf("brs-region:%s", brsRegion),
+			fmt.Sprintf("brs-guid:%s", brsGUID),
+			fmt.Sprintf("brs-source-id:%s", sourceNumID),
+		} {
+			if !strings.Contains(tagsStr, wantTag) {
+				return fmt.Errorf("expected cluster tag %q on %s, got: %s", wantTag, clusterCRN, tagsStr)
+			}
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -1825,9 +2230,6 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 // create_target_cluster_brs_vpe_gateway = true (COV-20).
 func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
 	t.Parallel()
-
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
 
 	prefix := fmt.Sprintf("ocp-xreg-%s", strings.ToLower(random.UniqueID()))
 	srcPrefix := fmt.Sprintf("%s-src", prefix)
@@ -1883,14 +2285,9 @@ func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
 	require.NotNil(t, srcOpts, "Source cluster setup did not return terraform options")
 	require.NotNil(t, tgtOpts, "Target cluster setup did not return terraform options")
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-xreg",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	srcKC := terraform.OutputContext(t, context.Background(), srcOpts, "kubeconfig_file_path")
+	tgtKC := terraform.OutputContext(t, context.Background(), tgtOpts, "kubeconfig_file_path")
+	options := newDASchematicOptions(t, "fc-xreg", srcRegion, true, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, srcOpts)
 	for i, v := range vars {
@@ -1910,23 +2307,33 @@ func TestRunFullyConfigurableCrossRegionAndToggles(t *testing.T) {
 		testschematic.TestSchematicTerraformVar{Name: "create_target_cluster_brs_vpe_gateway", Value: "true", DataType: "bool"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		srcRegID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		tgtRegID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "target_cluster_registration_id")
+		if srcRegID == "" || tgtRegID == "" {
+			return fmt.Errorf("expected non-empty source/target registration IDs (src=%q, tgt=%q)", srcRegID, tgtRegID)
+		}
+		vpeMap := extractSchematicMapOutput(opts.LastTestTerraformOutputs, "brs_vpe_ips")
+		if len(vpeMap) != 0 {
+			return fmt.Errorf("expected empty brs_vpe_ips when create_source_cluster_brs_vpe_gateway=false, got %v", vpeMap)
+		}
+		for label, kc := range map[string]string{"source": srcKC, "target": tgtKC} {
+			readyOut, err := exec.Command("kubectl", "--kubeconfig", kc, "-n", "ibm-brs-data-source-connector", "get", "pod", "dsc-0", "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`).CombinedOutput() // #nosec G204
+			if err != nil || strings.TrimSpace(string(readyOut)) != "True" {
+				return fmt.Errorf("expected %s dsc-0 Ready=True, got %q (err=%v)", label, string(readyOut), err)
+			}
+		}
+		brsGUID, brsRegion, _, err := extractBRSContextFromSchematic(opts)
+		if err != nil {
+			return err
+		}
+		// Target cluster has create_target_cluster_brs_vpe_gateway=true -> private DNS must resolve to target VPE.
+		if err := verifyDSCPodResolvesBRSPrivateDNS(t, tgtKC, brsGUID, brsRegion); err != nil {
+			return fmt.Errorf("target VPE DNS check failed: %w", err)
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -2250,9 +2657,6 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 		t.Skip("Skipping Classic->VPC migration test: TF_VAR_classic_source_cluster_id, TF_VAR_iaas_classic_username, and TF_VAR_iaas_classic_api_key must be set")
 	}
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("cls-vpc-%s", strings.ToLower(random.UniqueID()))
 	tgtPrefix := fmt.Sprintf("%s-tgt", prefix)
 
@@ -2265,15 +2669,9 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 	tgtRegion := terraform.OutputContext(t, context.Background(), tgtOpts, "region")
 	tgtClusterID := terraform.OutputContext(t, context.Background(), tgtOpts, "workload_cluster_id")
 	tgtRGID := terraform.OutputContext(t, context.Background(), tgtOpts, "cluster_resource_group_id")
+	tgtKC := terraform.OutputContext(t, context.Background(), tgtOpts, "kubeconfig_file_path")
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-clsvpc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-clsvpc", tgtRegion, true, true)
 
 	options.TerraformVars = []testschematic.TestSchematicTerraformVar{
 		{Name: "ibmcloud_api_key", Value: options.RequiredEnvironmentVars["TF_VAR_ibmcloud_api_key"], DataType: "string", Secure: true},
@@ -2312,23 +2710,43 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 			},
 		},
 	}
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.target_cluster_prep[0].helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.target_cluster_prep[0].terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.target_cluster_prep[0].terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.target_cluster_prep[0].terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.target_cluster_prep[0].terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-			"module.target_cluster_registration[0].terraform_data.wait_for_source_discovery[0]",
-		},
-	}
+
+	options.PostApplyHook = failOnHookErr(t, func(opts *testschematic.TestSchematicOptions) error {
+		srcReg := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
+		tgtReg := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "target_cluster_registration_id")
+		snapID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "recovery_snapshot_id")
+		if srcReg == "" || tgtReg == "" || snapID == "" {
+			return fmt.Errorf("expected non-empty source/target registration and snapshot outputs (src=%q, tgt=%q, snap=%q)", srcReg, tgtReg, snapID)
+		}
+		nsOut, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		if err != nil {
+			return fmt.Errorf("failed listing target namespaces: %w (%s)", err, string(nsOut))
+		}
+		var migratedNS []string
+		for _, ns := range strings.Fields(string(nsOut)) {
+			if strings.HasPrefix(ns, "migrated-") {
+				migratedNS = append(migratedNS, ns)
+			}
+		}
+		if len(migratedNS) == 0 {
+			return fmt.Errorf("expected at least one migrated-* namespace on target VPC cluster, got: %s", string(nsOut))
+		}
+		for _, ns := range migratedNS {
+			pvcOut, err := exec.Command("kubectl", "--kubeconfig", tgtKC, "-n", ns, "get", "pvc", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.phase}:{.spec.storageClassName} {end}").CombinedOutput() // #nosec G204
+			if err != nil {
+				return fmt.Errorf("failed listing PVCs in %s: %w (%s)", ns, err, string(pvcOut))
+			}
+			for _, entry := range strings.Fields(string(pvcOut)) {
+				if strings.Contains(entry, "ibmc-block-") {
+					return fmt.Errorf("PVC in %s was NOT remapped off Classic StorageClass: %s", ns, entry)
+				}
+				if !strings.Contains(entry, "=Bound:") {
+					return fmt.Errorf("expected migrated PVC in %s to be Bound, got: %s", ns, entry)
+				}
+			}
+		}
+		return nil
+	})
 
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
@@ -2341,14 +2759,12 @@ func TestRunFullyConfigurableClassicToVPCStorageClassMapping(t *testing.T) {
 func TestRunFullyConfigurableOCPNativeWorkloads(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-nat-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources")
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	sourceNS := fmt.Sprintf("%s-ocp-native", prefix)
@@ -2558,14 +2974,7 @@ spec:
 	sourceRouteHost := strings.TrimSpace(string(srcHostBytes))
 	require.NotEmpty(t, sourceRouteHost, "Expected source OpenShift Route to have an admitted ingress host")
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-ocpnat",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-ocpnat", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -2594,17 +3003,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	// Verify restored OpenShift-native resources before Schematics destroys the stack.
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
@@ -2612,7 +3010,10 @@ spec:
 		if out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "wait", "--for=condition=Ready", "pod", "-l", "app=ocp-web", "--timeout=300s").CombinedOutput(); err != nil { // #nosec G204
 			return fmt.Errorf("restored ocp-web pod did not become Ready in %s: %w (%s)", restoredNS, err, string(out))
 		}
-		// 2. Restored Route is admitted with a distinct host (no HostAlreadyClaimed collision).
+		if sccAnn, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pod", "-l", "app=ocp-web", "-o", `jsonpath={.items[0].metadata.annotations.openshift\.io/scc}`).CombinedOutput(); err != nil || strings.TrimSpace(string(sccAnn)) == "" { // #nosec G204
+			return fmt.Errorf("expected openshift.io/scc annotation on restored pod in %s, got %q (err=%v)", restoredNS, string(sccAnn), err)
+		}
+		// 2. Restored Route is admitted with TLS edge termination and a distinct host (no HostAlreadyClaimed collision).
 		hostOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.status.ingress[0].host}").CombinedOutput() // #nosec G204
 		if err != nil {
 			return fmt.Errorf("failed to get restored Route in %s: %w (%s)", restoredNS, err, string(hostOut))
@@ -2621,16 +3022,32 @@ spec:
 		if restoredHost == "" || restoredHost == sourceRouteHost {
 			return fmt.Errorf("expected restored Route host in %s to be non-empty and distinct from %q, got %q", restoredNS, sourceRouteHost, restoredHost)
 		}
-		// 3. Restored ImageStream preserves the 'latest' tag.
-		isOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name}").CombinedOutput() // #nosec G204
-		if err != nil || strings.TrimSpace(string(isOut)) != "latest" {
-			return fmt.Errorf("expected restored ImageStream tag 'latest' in %s, got %q (err=%v)", restoredNS, string(isOut), err)
+		tlsOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "route", "ocp-web", "-o", "jsonpath={.spec.tls.termination}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(tlsOut)) != "edge" {
+			return fmt.Errorf("expected restored Route TLS termination 'edge' in %s, got %q (err=%v)", restoredNS, string(tlsOut), err)
 		}
-		// 4. Restored RoleBinding referencing custom SCC exists.
-		if rbOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc").CombinedOutput(); err != nil { // #nosec G204
-			return fmt.Errorf("expected restored RoleBinding use-custom-scc in %s: %w (%s)", restoredNS, err, string(rbOut))
+		// 3. Restored ServiceAccount and Service exist.
+		if saOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "sa", "ocp-web-sa").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("expected restored ServiceAccount ocp-web-sa in %s: %w (%s)", restoredNS, err, string(saOut))
 		}
-		// 5. Restored custom Widget CR preserves its spec.payload.
+		if svcOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "svc", "ocp-web").CombinedOutput(); err != nil { // #nosec G204
+			return fmt.Errorf("expected restored Service ocp-web in %s: %w (%s)", restoredNS, err, string(svcOut))
+		}
+		// 4. Restored ImageStream preserves tag name and source image reference.
+		isOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "imagestream", "ocp-web-is", "-o", "jsonpath={.spec.tags[0].name} {.spec.tags[0].from.name}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(isOut)) != "latest "+busyboxTestImage {
+			return fmt.Errorf("expected restored ImageStream tag 'latest %s' in %s, got %q (err=%v)", busyboxTestImage, restoredNS, string(isOut), err)
+		}
+		// 5. Restored Role references custom SCC and RoleBinding binds to restoredNS ServiceAccount.
+		roleResOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "role", "use-custom-scc", "-o", "jsonpath={.rules[0].resourceNames[0]}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(roleResOut)) != sccName {
+			return fmt.Errorf("expected restored Role use-custom-scc resourceNames[0]=%q in %s, got %q (err=%v)", sccName, restoredNS, string(roleResOut), err)
+		}
+		rbSubjOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "rolebinding", "use-custom-scc", "-o", "jsonpath={.roleRef.name} {.subjects[0].namespace}").CombinedOutput() // #nosec G204
+		if err != nil || strings.TrimSpace(string(rbSubjOut)) != "use-custom-scc "+restoredNS {
+			return fmt.Errorf("expected restored RoleBinding use-custom-scc subject namespace %q, got %q (err=%v)", restoredNS, string(rbSubjOut), err)
+		}
+		// 6. Restored custom Widget CR preserves its spec.payload.
 		crOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "widget", "sample-widget", "-o", "jsonpath={.spec.payload}").CombinedOutput() // #nosec G204
 		if err != nil || strings.TrimSpace(string(crOut)) != "cov-23-preserved" {
 			return fmt.Errorf("expected restored Widget CR payload 'cov-23-preserved' in %s, got %q (err=%v)", restoredNS, string(crOut), err)
@@ -2649,12 +3066,10 @@ spec:
 func TestRunFullyConfigurableRWXFileStorage(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-rwx-%s", strings.ToLower(random.UniqueID()))
+	rwxRegion := rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))]
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
-		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
+		"region":              rwxRegion,
 		"enable_vpc_file_csi": true,
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
@@ -2745,7 +3160,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "echo '%[3]s' > /shared/cov-25-rwx.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -2758,7 +3173,7 @@ spec:
         - name: shared-vol
           persistentVolumeClaim:
             claimName: rwx-shared-data
-`, sourceNS, rwxStorageClass, markerValue)
+`, sourceNS, rwxStorageClass)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, rwxManifest, fmt.Sprintf("seed RWX File Storage workload in %s", sourceNS), 15, 10*time.Second)
@@ -2773,15 +3188,9 @@ spec:
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
 	require.NoError(t, err, "Source 2-replica rwx-writer deployment did not become ready: %s", string(out))
+	seedPodFile(t, kubeconfig, sourceNS, "rwx-writer", "writer", "/shared/cov-25-rwx.txt", markerValue)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-rwx",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-rwx", rwxRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -2811,17 +3220,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		// 1. Verify restored PVC is Bound with ReadWriteMany access mode.
@@ -2837,10 +3235,17 @@ spec:
 		if rolloutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "rollout", "status", "deployment/rwx-writer", "--timeout=360s").CombinedOutput(); err != nil { // #nosec G204
 			return fmt.Errorf("restored rwx-writer deployment did not become ready in %s: %w (%s)", restoredNS, err, string(rolloutOut))
 		}
-		// 3. Verify shared RWX data file survived backup & restore intact.
-		dataOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "exec", "deployment/rwx-writer", "--", "cat", "/shared/cov-25-rwx.txt").CombinedOutput() // #nosec G204
-		if err != nil || !strings.Contains(string(dataOut), markerValue) {
-			return fmt.Errorf("expected restored RWX marker %q in %s, got %q (err=%v)", markerValue, restoredNS, string(dataOut), err)
+		// 3. Verify both restored pods read the shared RWX marker file intact.
+		podNamesOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pods", "-l", "app=rwx-writer", "-o", "jsonpath={.items[*].metadata.name}").CombinedOutput() // #nosec G204
+		podNames := strings.Fields(string(podNamesOut))
+		if err != nil || len(podNames) < 2 {
+			return fmt.Errorf("expected 2 restored rwx-writer pods in %s, got %v (err=%v)", restoredNS, podNames, err)
+		}
+		for _, podName := range podNames {
+			got, readErr := kubectlExecReadRetry(t, kubeconfig, restoredNS, "pod/"+podName, "writer", "/shared/cov-25-rwx.txt", 3, 5*time.Second)
+			if readErr != nil || !strings.Contains(got, markerValue) {
+				return fmt.Errorf("expected restored RWX marker %q in %s/%s, got %q (err=%v)", markerValue, restoredNS, podName, got, readErr)
+			}
 		}
 		return nil
 	})
@@ -2953,14 +3358,61 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	// Step 1: Baseline apply (dsc_replicas=1, older chart, [nsA], is_paused=false)
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
+	brsGUID := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_guid")
+	brsTenant := terraform.OutputContext(t, context.Background(), tfOpts, "brs_tenant_id")
+	brsCRN := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_crn")
+	crnParts := strings.Split(brsCRN, ":")
+	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
+	brsRegion := crnParts[5]
+
 	pgIDsStep1 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	pgID1 := pgIDsStep1[pgName]
 	require.NotEmpty(t, pgID1, "Expected protection_group_ids[%s] after Step 1", pgName)
+	apiPgID := numericBRSID(pgID1)
 
-	pvcUIDBytes1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
-	require.NoError(t, err, "Failed to read DSC PVC UID after Step 1: %s", string(pvcUIDBytes1))
+	verifyDay2State := func(stepLabel, wantChartVer string, wantReplicas int, wantPaused bool, wantNS []string, absentNS []string) {
+		const dscNS = "ibm-brs-data-source-connector"
+		repOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput() // #nosec G204
+		require.NoError(t, err, "[%s] Failed reading statefulset/dsc readyReplicas: %s", stepLabel, string(repOut))
+		assert.Equal(t, fmt.Sprintf("%d", wantReplicas), strings.TrimSpace(string(repOut)), "[%s] Expected statefulset/dsc readyReplicas=%d", stepLabel, wantReplicas)
+
+		helmOut, helmStderr, err := runCommandCaptureStdout(exec.Command("helm", "list", "-n", dscNS, "--kubeconfig", kubeconfig, "-o", "json")) // #nosec G204
+		require.NoError(t, err, "[%s] helm list failed: %s", stepLabel, helmStderr)
+		assert.Contains(t, string(helmOut), wantChartVer, "[%s] Expected Helm chart version %s", stepLabel, wantChartVer)
+
+		if wantReplicas >= 3 {
+			zones := map[string]bool{}
+			for i := 0; i < wantReplicas; i++ {
+				nodeOut, nErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", dscNS, "get", "pod", fmt.Sprintf("dsc-%d", i), "-o", "jsonpath={.spec.nodeName}").CombinedOutput() // #nosec G204
+				require.NoError(t, nErr, "[%s] Failed reading nodeName for dsc-%d: %s", stepLabel, i, string(nodeOut))
+				zOut, zErr := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "node", strings.TrimSpace(string(nodeOut)), "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`).CombinedOutput() // #nosec G204
+				require.NoError(t, zErr, "[%s] Failed reading zone for node %s: %s", stepLabel, string(nodeOut), string(zOut))
+				zones[strings.TrimSpace(string(zOut))] = true
+			}
+			assert.Equal(t, 3, len(zones), "[%s] Expected 3 DSC pods across 3 distinct zones, got %v", stepLabel, zones)
+		}
+
+		pgBody, err := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s", apiPgID))
+		require.NoError(t, err, "[%s] Failed reading BRS PG %s", stepLabel, apiPgID)
+		var pgState struct {
+			IsPaused bool `json:"isPaused"`
+		}
+		require.NoError(t, json.Unmarshal(pgBody, &pgState), "[%s] Failed parsing BRS PG JSON: %s", stepLabel, string(pgBody))
+		assert.Equal(t, wantPaused, pgState.IsPaused, "[%s] Expected PG isPaused=%v", stepLabel, wantPaused)
+		pgStr := string(pgBody)
+		for _, ns := range wantNS {
+			assert.Contains(t, pgStr, ns, "[%s] Expected PG to include namespace %s", stepLabel, ns)
+		}
+		for _, ns := range absentNS {
+			assert.NotContains(t, pgStr, ns, "[%s] Expected PG NOT to include namespace %s", stepLabel, ns)
+		}
+	}
+
+	pvcUIDBytes1, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 1: %s", string(pvcUIDBytes1))
 	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
-	require.NotEmpty(t, pvcUID1, "Expected non-empty DSC PVC UID after Step 1")
+	require.NotEmpty(t, pvcUID1, "Expected non-empty primary-vol-dsc-0 UID after Step 1")
+	verifyDay2State("step-1-baseline", "7.3.13-release-20260917-27d89876", 1, false, []string{nsA}, []string{nsB})
 
 	// Step 2: In-place DSC chart upgrade + scale 1->3 + pause PG + add nsB
 	tfOpts.Vars = buildVars(chartNew, 3, 3, true, []string{nsA, nsB})
@@ -2969,9 +3421,10 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	pgIDsStep2 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	assert.Equal(t, pgID1, pgIDsStep2[pgName], "Expected PG ID to remain unchanged (in-place update) after pausing and adding namespace")
 
-	pvcUIDBytes2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "-o", "jsonpath={.items[0].metadata.uid}").CombinedOutput() // #nosec G204
-	require.NoError(t, err, "Failed to read DSC PVC UID after Step 2: %s", string(pvcUIDBytes2))
-	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected DSC PVC UID to survive in-place Helm upgrade without PVC loss")
+	pvcUIDBytes2, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
+	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 2: %s", string(pvcUIDBytes2))
+	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected primary-vol-dsc-0 UID to survive in-place Helm upgrade without PVC loss")
+	verifyDay2State("step-2-scale-upgrade-pause", "7.3.13-release-20261002-46146703", 3, true, []string{nsA, nsB}, nil)
 
 	// Step 3: Unpause PG + remove nsB back to [nsA]
 	tfOpts.Vars = buildVars(chartNew, 3, 3, false, []string{nsA})
@@ -2979,6 +3432,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 
 	pgIDsStep3 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	assert.Equal(t, pgID1, pgIDsStep3[pgName], "Expected PG ID to remain unchanged after unpausing and removing namespace")
+	verifyDay2State("step-3-unpause-shrink", "7.3.13-release-20261002-46146703", 3, false, []string{nsA}, []string{nsB})
 }
 
 // TestRunMultiSnapshotPointInTimeRecovery runs 2 sequential backups on a
@@ -3051,7 +3505,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "if [ ! -f /data/version.txt ]; then echo '%[2]s' > /data/version.txt; fi && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -3064,7 +3518,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: pit-data
-`, sourceNS, v1Marker)
+`, sourceNS)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, pitManifest, fmt.Sprintf("seed point-in-time workload in %s", sourceNS), 15, 10*time.Second)
@@ -3075,6 +3529,7 @@ spec:
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "rollout", "status", "deployment/pit-app", "--timeout=300s").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Source pit-app deployment did not become ready: %s", string(out))
+	seedPodFile(t, kubeconfig, sourceNS, "pit-app", "app", "/data/version.txt", v1Marker)
 
 	tempRepoDir, err := files.CopyTerraformFolderToTemp("..", prefix)
 	require.NoError(t, err, "Failed to copy repository to temp folder")
@@ -3156,13 +3611,13 @@ spec:
 			waitEnv = append(waitEnv, fmt.Sprintf("IGNORE_SNAPSHOT_ID=%s", ignoreSnapshotID))
 		}
 		waitCmd.Env = waitEnv
-		waitOut, waitErr := waitCmd.Output()
-		require.NoError(t, waitErr, "wait_for_backup_run.sh failed: %s", string(waitOut))
+		waitOut, waitStderr, waitErr := runCommandCaptureStdout(waitCmd)
+		require.NoError(t, waitErr, "wait_for_backup_run.sh failed: %s (stderr: %s)", string(waitOut), waitStderr)
 
 		var res struct {
 			SnapshotID string `json:"snapshot_id"`
 		}
-		require.NoError(t, json.Unmarshal(waitOut, &res), "Failed to parse wait_for_backup_run.sh JSON: %s", string(waitOut))
+		require.NoError(t, json.Unmarshal(waitOut, &res), "Failed to parse wait_for_backup_run.sh JSON: %s (stderr: %s)", string(waitOut), waitStderr)
 		require.NotEmpty(t, res.SnapshotID, "Expected non-empty snapshot_id")
 		return res.SnapshotID
 	}
@@ -3171,7 +3626,7 @@ spec:
 	snapshotID1 := runBackupAndGetSnapshot("")
 
 	// Mutate data on the live PVC to v2-mutated-state
-	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/version.txt", v2Marker)).CombinedOutput() // #nosec G204
+	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", sourceNS, "exec", "deployment/pit-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/version.txt && sync", v2Marker)).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to mutate data before incremental backup #2: %s", string(mutOut))
 
 	// Backup #2 (incremental backup capturing v2-mutated-state)
@@ -3181,8 +3636,8 @@ spec:
 	// Trigger point-in-time recovery specifically from Snapshot #1
 	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, pgID, snapshotID1, fmt.Sprintf("pit-v1-%s", prefix), "pit-v1-", "") // #nosec G204
 	recCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                                                      // pragma: allowlist secret
-	recOut, err := recCmd.Output()
-	require.NoError(t, err, "trigger_recovery.sh for snapshot #1 failed: %s", string(recOut))
+	recOut, recStderr, err := runCommandCaptureStdout(recCmd)
+	require.NoError(t, err, "trigger_recovery.sh for snapshot #1 failed: %s (stderr: %s)", string(recOut), recStderr)
 	lines := strings.Split(strings.TrimSpace(string(recOut)), "\n")
 	recoveryID := strings.TrimSpace(lines[len(lines)-1])
 	require.NotEmpty(t, recoveryID, "Expected non-empty recovery_id from trigger_recovery.sh")
@@ -3209,9 +3664,6 @@ spec:
 func TestRunFullyConfigurableKMSEncryptedPVCs(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-kms-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
 		"enable_kms_encryption": true,
@@ -3219,6 +3671,7 @@ func TestRunFullyConfigurableKMSEncryptedPVCs(t *testing.T) {
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	clusterID := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "workload_cluster_id")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 	kmsKeyCRN := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kms_key_crn")
 	require.NotEmpty(t, kmsKeyCRN, "Expected non-empty kms_key_crn output when enable_kms_encryption = true")
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
@@ -3286,7 +3739,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "echo '%[4]s' > /data/secret.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -3299,7 +3752,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: kms-secret-data
-`, scName, kmsKeyCRN, sourceNS, markerValue)
+`, scName, kmsKeyCRN, sourceNS)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, kmsManifest, fmt.Sprintf("seed KMS-encrypted workload in %s", sourceNS), 25, 10*time.Second)
@@ -3314,15 +3767,9 @@ spec:
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
 	require.NoError(t, err, "Source kms-app deployment did not become ready: %s", string(out))
+	seedPodFile(t, kubeconfig, sourceNS, "kms-app", "app", "/data/secret.txt", markerValue)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-kms",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-kms", clusterRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -3352,17 +3799,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		pvcPhase, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", restoredNS, "get", "pvc", "kms-secret-data", "-o", "jsonpath={.status.phase}").CombinedOutput() // #nosec G204
@@ -3413,6 +3849,7 @@ func TestRunFullyConfigurableLabelNamesAnd7313Features(t *testing.T) {
 	kubeconfig := fetchClusterKubeconfig(t, clusterID)
 
 	incNS := fmt.Sprintf("%s-lbl-inc", prefix)
+	inc2NS := fmt.Sprintf("%s-lbl-tier", prefix)
 	excNS := fmt.Sprintf("%s-lbl-exc", prefix)
 	const (
 		v1Marker = "v1-before-delete"
@@ -3423,8 +3860,6 @@ func TestRunFullyConfigurableLabelNamesAnd7313Features(t *testing.T) {
 kind: Namespace
 metadata:
   name: %[1]s
-  labels:
-    backup-tier: gold
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -3464,7 +3899,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "if [ ! -f /data/marker.txt ]; then echo '%[3]s' > /data/marker.txt; fi && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -3484,19 +3919,45 @@ metadata:
   name: %[2]s
   labels:
     backup-tier: gold
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tier-seed
+  namespace: %[2]s
+data:
+  purpose: label-or-match
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[3]s
+  labels:
+    backup-tier: gold
     backup-skip: "true"
-`, incNS, excNS, v1Marker)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: exc-seed
+  namespace: %[3]s
+data:
+  purpose: exclude-label-verification
+`, incNS, inc2NS, excNS)
 
 	assertProtectableNamespace(t, incNS)
+	assertProtectableNamespace(t, inc2NS)
 	assertProtectableNamespace(t, excNS)
 	applyManifestWithRetry(t, kubeconfig, nsManifest, "seed labeled namespaces and workload", 15, 10*time.Second)
 	defer func() {
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
-		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", incNS, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", inc2NS, "--ignore-not-found", "--wait=false").Run() // #nosec G204
+		_ = exec.Command("kubectl", "--kubeconfig", kubeconfig, "delete", "namespace", excNS, "--ignore-not-found", "--wait=false").Run()  // #nosec G204
 	}()
 
 	out, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "rollout", "status", "deployment/lbl-app", "--timeout=300s").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Source lbl-app deployment did not become ready in %s: %s", incNS, string(out))
+	seedPodFile(t, kubeconfig, incNS, "lbl-app", "app", "/data/marker.txt", v1Marker)
 
 	origUIDOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "get", "namespace", incNS, "-o", "jsonpath={.metadata.uid}").CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to read original UID of %s: %s", incNS, string(origUIDOut))
@@ -3552,6 +4013,7 @@ metadata:
 					"delete_snapshots":                         true,
 					"label_names": [][]string{
 						{fmt.Sprintf("kubernetes.io/metadata.name:%s", incNS)},
+						{"backup-tier:gold"},
 					},
 					"exclude_label_names": [][]string{
 						{"backup-skip:true"},
@@ -3567,16 +4029,27 @@ metadata:
 	brsGUID := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_guid")
 	brsTenant := terraform.OutputContext(t, context.Background(), tfOpts, "brs_tenant_id")
 	brsCRN := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_crn")
+	srcRegID := terraform.OutputContext(t, context.Background(), tfOpts, "source_registration_id")
 	pgIDs := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	pgID := pgIDs[pgName]
 	require.NotEmpty(t, pgID, "Expected protection_group_ids[%s]", pgName)
 
-	pgParts := strings.Split(pgID, "::")
-	apiPgID := pgParts[len(pgParts)-1]
+	apiPgID := numericBRSID(pgID)
 
 	crnParts := strings.Split(brsCRN, ":")
 	require.GreaterOrEqual(t, len(crnParts), 6, "Unexpected BRS CRN format: %s", brsCRN)
-	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, crnParts[5])
+	brsRegion := crnParts[5]
+	brsURL := fmt.Sprintf("https://%s.%s.backup-recovery.cloud.ibm.com", brsGUID, brsRegion)
+
+	// Verify v2.12.0 registration upgradeMode and PG clusterScopedResourceInclusionPolicy via BRS API.
+	regObj, regErr := verifyBRSRegistrationExists(brsGUID, brsRegion, brsTenant, srcRegID)
+	require.NoError(t, regErr, "Failed verifying source registration in BRS API")
+	k8sParams, _ := regObj["kubernetesParams"].(map[string]interface{})
+	assert.Equal(t, "kAlwaysAsk", k8sParams["upgradeMode"], "Expected upgradeMode=kAlwaysAsk on BRS registration")
+
+	pgBody, pgErr := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s", apiPgID))
+	require.NoError(t, pgErr, "Failed fetching PG %s from BRS API", apiPgID)
+	assert.Contains(t, string(pgBody), `"kDependentOnly"`, "Expected clusterScopedResourceInclusionPolicy=kDependentOnly on BRS PG")
 
 	runBackupAndVerify := func(phase, ignoreSnapshotID string) string {
 		trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID) // #nosec G204
@@ -3590,28 +4063,19 @@ metadata:
 			waitEnv = append(waitEnv, fmt.Sprintf("IGNORE_SNAPSHOT_ID=%s", ignoreSnapshotID))
 		}
 		waitCmd.Env = waitEnv
-		waitOut, waitErr := waitCmd.Output()
-		require.NoError(t, waitErr, "[%s] wait_for_backup_run.sh failed: %s", phase, string(waitOut))
+		waitOut, waitStderr, waitErr := runCommandCaptureStdout(waitCmd)
+		require.NoError(t, waitErr, "[%s] wait_for_backup_run.sh failed: %s (stderr: %s)", phase, string(waitOut), waitStderr)
 
 		var res struct {
 			SnapshotID string `json:"snapshot_id"`
 		}
-		require.NoError(t, json.Unmarshal(waitOut, &res), "[%s] Failed to parse wait_for_backup_run.sh JSON: %s", phase, string(waitOut))
+		require.NoError(t, json.Unmarshal(waitOut, &res), "[%s] Failed to parse wait_for_backup_run.sh JSON: %s (stderr: %s)", phase, string(waitOut), waitStderr)
 		require.NotEmpty(t, res.SnapshotID, "[%s] Expected non-empty snapshot_id", phase)
 
-		// Inspect latest run object details to verify incNS (not excNS) was backed up
+		// Inspect latest run object details to verify incNS & inc2NS (not excNS) were backed up
 		// with non-zero bytes (catches silent 0-byte [1-10-8] failures after restore).
-		inspectScript := fmt.Sprintf(`
-set -euo pipefail
-source "%s/common_utils.sh"
-TOKEN=$(get_iam_token "$IBMCLOUD_API_KEY" "public")
-curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
-  "%s/v2/data-protect/protection-groups/%s/runs?includeObjectDetails=true&numRuns=1"
-`, scriptsDir, brsTenant, brsURL, apiPgID)
-		inspCmd := exec.Command("/bin/bash", "-c", inspectScript)                      // #nosec G204
-		inspCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey)) // pragma: allowlist secret
-		inspOut, inspErr := inspCmd.Output()
-		require.NoError(t, inspErr, "[%s] Failed to inspect latest backup run: %s", phase, string(inspOut))
+		inspOut, inspErr := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s/runs?includeObjectDetails=true&numRuns=1", apiPgID))
+		require.NoError(t, inspErr, "[%s] Failed to inspect latest backup run", phase)
 
 		var runsResp struct {
 			Runs []struct {
@@ -3647,6 +4111,7 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 		require.NotEmpty(t, runsResp.Runs, "[%s] Expected at least 1 backup run", phase)
 
 		foundInc := false
+		foundInc2 := false
 		foundExc := false
 		var incBytes int64
 		for _, obj := range runsResp.Runs[0].Objects {
@@ -3664,12 +4129,16 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 					}
 				}
 			}
+			if obj.Object.Name == inc2NS {
+				foundInc2 = true
+			}
 			if obj.Object.Name == excNS {
 				foundExc = true
 			}
 		}
 		assert.True(t, foundInc, "[%s] Expected included namespace %s in backup run objects", phase, incNS)
-		assert.False(t, foundExc, "[%s] Expected excluded namespace %s NOT to be in backup run objects", phase, excNS)
+		assert.True(t, foundInc2, "[%s] Expected backup-tier:gold namespace %s in backup run objects (proves OR label_names matched)", phase, inc2NS)
+		assert.False(t, foundExc, "[%s] Expected excluded namespace %s NOT to be in backup run objects (proves exclude_label_names filtered backup-tier:gold)", phase, excNS)
 		if incBytes == 0 {
 			if rawRun, mErr := json.Marshal(runsResp.Runs[0]); mErr == nil {
 				t.Logf("[diag] [%s] zero backup stats for %s; raw runs[0]=%s", phase, incNS, string(rawRun))
@@ -3689,8 +4158,8 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 
 	recCmd := exec.Command(filepath.Join(scriptsDir, "trigger_recovery.sh"), brsURL, brsTenant, "public", brsGUID, apiPgID, snapshotID1, fmt.Sprintf("lbl-inplace-%s", prefix), "", "") // #nosec G204
 	recCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                                                                       // pragma: allowlist secret
-	recOut, err := recCmd.Output()
-	require.NoError(t, err, "trigger_recovery.sh (in-place restore of %s) failed: %s", incNS, string(recOut))
+	recOut, recStderr, err := runCommandCaptureStdout(recCmd)
+	require.NoError(t, err, "trigger_recovery.sh (in-place restore of %s) failed: %s (stderr: %s)", incNS, string(recOut), recStderr)
 	recLines := strings.Split(strings.TrimSpace(string(recOut)), "\n")
 	recoveryID := strings.TrimSpace(recLines[len(recLines)-1])
 	require.NotEmpty(t, recoveryID, "Expected non-empty recovery_id from trigger_recovery.sh")
@@ -3714,7 +4183,7 @@ curl -sS -H "Authorization: Bearer ${TOKEN}" -H "X-IBM-Tenant-Id: %s" \
 	assert.Equal(t, v1Marker, strings.TrimSpace(string(restoredData)), "Expected restored PVC to preserve v1-before-delete marker")
 
 	// Mutate data post-restore before running Backup #2
-	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "sh", "-c", fmt.Sprintf("echo '%s' > /data/marker.txt", v2Marker)).CombinedOutput() // #nosec G204
+	mutOut, err := exec.Command("kubectl", "--kubeconfig", kubeconfig, "-n", incNS, "exec", "deployment/lbl-app", "--", "sh", "-c", fmt.Sprintf("printf '%%s\\n' '%s' > /data/marker.txt && sync", v2Marker)).CombinedOutput() // #nosec G204
 	require.NoError(t, err, "Failed to mutate data after restore: %s", string(mutOut))
 
 	// Phase 3 — Re-backup on the SAME unchanged label-based PG (no manual repoint!)
@@ -3825,12 +4294,10 @@ func TestRunFullyConfigurableDSCOnVPCFileStorage(t *testing.T) {
 	}
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-dscf-%s", strings.ToLower(random.UniqueID()))
+	dscfRegion := rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))]
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
-		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
+		"region":              dscfRegion,
 		"enable_vpc_file_csi": true,
 	})
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
@@ -3917,7 +4384,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "echo '%[3]s' > /data/marker.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -3930,7 +4397,7 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: dscf-shared-data
-`, sourceNS, workloadFileSC, markerValue)
+`, sourceNS, workloadFileSC)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, workloadManifest, fmt.Sprintf("seed VPC File workload in %s", sourceNS), 15, 10*time.Second)
@@ -3944,15 +4411,9 @@ spec:
 		dumpNamespaceDiagnostics(t, kubeconfig, sourceNS)
 	}
 	require.NoError(t, err, "Source file-app deployment did not become ready in %s: %s", sourceNS, string(rolloutOut))
+	seedPodFile(t, kubeconfig, sourceNS, "file-app", "app", "/data/marker.txt", markerValue)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-dscf",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-dscf", dscfRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -3983,17 +4444,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", dscFileSC, "vpc.file.csi.ibm.io"); err != nil {
@@ -4030,9 +4480,6 @@ spec:
 func TestRunFullyConfigurableDSCOnODFStorage(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("ocp-odf-%s", strings.ToLower(random.UniqueID()))
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
 		"multi_zone":       true,
@@ -4043,6 +4490,7 @@ func TestRunFullyConfigurableDSCOnODFStorage(t *testing.T) {
 	defer cleanupTerraform(t, existingTerraformOptions, prefix)
 
 	kubeconfig := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "kubeconfig_file_path")
+	clusterRegion := terraform.OutputContext(t, context.Background(), existingTerraformOptions, "region")
 
 	const odfRBDSC = "ocs-storagecluster-ceph-rbd"
 	const odfCephFSSC = "ocs-storagecluster-cephfs"
@@ -4094,7 +4542,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "echo '%[4]s' > /data/rbd.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -4146,7 +4594,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - "echo '%[5]s' > /shared/cephfs.txt && sleep infinity"
+            - "sleep infinity"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -4159,7 +4607,7 @@ spec:
         - name: shared
           persistentVolumeClaim:
             claimName: cephfs-data
-`, sourceNS, odfRBDSC, odfCephFSSC, rbdMarker, cephfsMarker)
+`, sourceNS, odfRBDSC, odfCephFSSC)
 
 	assertProtectableNamespace(t, sourceNS)
 	applyManifestWithRetry(t, kubeconfig, odfManifest, fmt.Sprintf("seed ODF RBD and CephFS workloads in %s", sourceNS), 15, 10*time.Second)
@@ -4175,15 +4623,10 @@ spec:
 		}
 		require.NoError(t, err, "Source %s deployment did not become ready in %s: %s", deploy, sourceNS, string(out))
 	}
+	seedPodFile(t, kubeconfig, sourceNS, "odf-rbd-app", "app", "/data/rbd.txt", rbdMarker)
+	seedPodFile(t, kubeconfig, sourceNS, "odf-cephfs-app", "app", "/shared/cephfs.txt", cephfsMarker)
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-odf",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-odf", clusterRegion, false, false)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -4215,16 +4658,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", odfRBDSC, "openshift-storage.rbd.csi.ceph.com"); err != nil {
@@ -4288,12 +4721,10 @@ spec:
 func TestRunFullyConfigurableIKSDSCFileAndBlock(t *testing.T) {
 	t.Parallel()
 
-	tarIncludePatterns, recurseErr := getTarIncludePatternsRecursively("..", excludeDirs, includeFiletypes)
-	require.NoError(t, recurseErr, "Schematic Test had unexpected error traversing directory tree")
-
 	prefix := fmt.Sprintf("iks-dscf-%s", strings.ToLower(random.UniqueID()))
+	iksRegion := rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))]
 	existingTerraformOptions := setupTerraform(t, prefix, "./resources", map[string]interface{}{
-		"region":              rfsValidRegions[common.CryptoIntn(len(rfsValidRegions))],
+		"region":              iksRegion,
 		"use_iks":             true,
 		"enable_vpc_file_csi": true,
 	})
@@ -4496,14 +4927,7 @@ spec:
 		require.NoError(t, seedErr, "Failed seeding %s in %s/%s: %s", seed.path, sourceNS, seed.deploy, string(seedOut))
 	}
 
-	options := testschematic.TestSchematicOptionsDefault(&testschematic.TestSchematicOptions{
-		Testing:               t,
-		Prefix:                "fc-iksdsc",
-		TarIncludePatterns:    tarIncludePatterns,
-		TemplateFolder:        fullyConfigurableTerraformDir,
-		Tags:                  []string{"test-schematic"},
-		DeleteWorkspaceOnFail: false,
-	})
+	options := newDASchematicOptions(t, "fc-iksdsc", iksRegion, false, true)
 
 	vars := getSchematicTerraformVars(t, prefix, options, existingTerraformOptions)
 	for i, v := range vars {
@@ -4539,17 +4963,6 @@ spec:
 		testschematic.TestSchematicTerraformVar{Name: "recovery_namespace_prefix", Value: "restored-", DataType: "string"},
 	)
 	options.TerraformVars = vars
-	options.IgnoreUpdates = testhelper.Exemptions{
-		List: []string{
-			"module.source_cluster_prep.helm_release.data_source_connector[0]",
-			"module.protect_cluster.terraform_data.wait_before_helm_destroy[0]",
-			"module.source_cluster_prep.terraform_data.wait_for_dsc_node_ready[0]",
-			"module.source_cluster_prep.terraform_data.purge_stale_dsc_pvc[0]",
-			"module.source_cluster_prep.terraform_data.dsc_immutable_values[0]",
-			"module.source_cluster_prep.terraform_data.check_existing_registration[0]",
-			"module.protect_cluster.terraform_data.wait_for_source_discovery[0]",
-		},
-	}
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
 		if err := verifyDSCPVCAndPod(t, kubeconfig, "ibm-brs-data-source-connector", dscFileSC, "vpc.file.csi.ibm.io"); err != nil {
@@ -4731,7 +5144,7 @@ spec:
 		Upgrade:      true,
 	})
 	defer func() {
-		if t.Failed() && strings.ToLower(os.Getenv("DO_NOT_DESTROY_ON_FAILURE")) == "true" {
+		if t.Failed() && common.DoNotDestroyOnFailure() {
 			return
 		}
 		// BRS recovery audit records are immutable and reject DELETE; drop from state before destroy.
@@ -4741,7 +5154,9 @@ spec:
 		terraform.DestroyContext(t, context.Background(), tfOpts)
 	}()
 
-	// Phase 1 — Deploy backup_recovery with protection group (no recovery yet) and take a backup.
+	// Phase 1 — Deploy backup_recovery with deployment_mode = "full_backup_recovery"
+	// and recoveries = [] so Terraform itself triggers and completes Backup #1 once
+	// (preventing a redundant Backup #2 when Phase 2 adds var.recoveries).
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
 
 	brsURL := terraform.OutputContext(t, context.Background(), tfOpts, "brs_instance_url")
@@ -4752,25 +5167,15 @@ spec:
 	pgID := pgIDs[pgName]
 	require.NotEmpty(t, pgID, "Expected protection_group_ids[%q] to be populated", pgName)
 
-	trigCmd := exec.Command(filepath.Join(scriptsDir, "trigger_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID) // #nosec G204
-	trigCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                          // pragma: allowlist secret
-	trigOut, err := trigCmd.CombinedOutput()
-	require.NoError(t, err, "trigger_backup_run.sh failed: %s", string(trigOut))
-
 	waitCmd := exec.Command(filepath.Join(scriptsDir, "wait_for_backup_run.sh"), brsURL, brsTenant, "public", brsGUID, pgID, "45", "30", "/tmp") // #nosec G204
 	waitCmd.Env = append(os.Environ(), fmt.Sprintf("IBMCLOUD_API_KEY=%s", apiKey))                                                               // pragma: allowlist secret
-	waitOut, err := waitCmd.Output()
-	var waitStderr string
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		waitStderr = string(exitErr.Stderr)
-	}
+	waitOut, waitStderr, err := runCommandCaptureStdout(waitCmd)
 	require.NoError(t, err, "wait_for_backup_run.sh failed: %s (stderr: %s)", string(waitOut), waitStderr)
 
 	var snapResult struct {
 		SnapshotID string `json:"snapshot_id"`
 	}
-	require.NoError(t, json.Unmarshal(waitOut, &snapResult), "Failed to parse wait_for_backup_run.sh JSON: %s", string(waitOut))
+	require.NoError(t, json.Unmarshal(waitOut, &snapResult), "Failed to parse wait_for_backup_run.sh JSON: %s (stderr: %s)", string(waitOut), waitStderr)
 	snapshotID := snapResult.SnapshotID
 	require.NotEmpty(t, snapshotID, "Expected non-empty snapshot_id from wait_for_backup_run.sh")
 

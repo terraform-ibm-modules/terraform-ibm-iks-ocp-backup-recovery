@@ -190,6 +190,10 @@ resource "kubernetes_deployment_v1" "test_workloads" {
   spec {
     replicas = 1
 
+    strategy {
+      type = each.value.pvc_name != null ? "Recreate" : "RollingUpdate"
+    }
+
     selector {
       match_labels = {
         app = each.value.name
@@ -203,6 +207,10 @@ resource "kubernetes_deployment_v1" "test_workloads" {
 
       spec {
         security_context {
+          run_as_non_root = true
+          run_as_user     = 10000
+          run_as_group    = 10000
+          fs_group        = 10000
           seccomp_profile {
             type = "RuntimeDefault"
           }
@@ -214,6 +222,7 @@ resource "kubernetes_deployment_v1" "test_workloads" {
           command = ["sh", "-c"]
 
           security_context {
+            run_as_non_root            = true
             allow_privilege_escalation = false
             read_only_root_filesystem  = true
             capabilities {
@@ -223,9 +232,13 @@ resource "kubernetes_deployment_v1" "test_workloads" {
 
           args = [
             each.value.pvc_name != null ? <<-EOT
-              echo "Generating 10MB test data...";
-              dd if=/dev/zero of=/data/testfile.dat bs=1M count=10 && sync;
-              echo "Data generation complete. Calculating MD5 checksum...";
+              if [ ! -f /data/testfile.dat ]; then
+                echo "Generating 10MB test data...";
+                dd if=/dev/urandom of=/data/testfile.dat bs=1M count=10 && sync;
+                echo "Data generation complete. Calculating MD5 checksum...";
+              else
+                echo "Existing test data found — skipping generation.";
+              fi
               md5sum /data/testfile.dat;
               echo "Pod is ready. Sleeping...";
               sleep infinity

@@ -30,9 +30,13 @@ locals {
   # caller-supplied overrides (used in cross-account brs_management invocations
   # where the provider cannot reach the source cluster).
   cluster_crn                  = var.cluster_crn != null ? var.cluster_crn : (local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].crn, null) : try(data.ibm_container_cluster.classic_cluster[0].crn, null))
+  cluster_region               = try(element(split(":", local.cluster_crn), 5), local.brs_instance_region, "")
   cluster_private_endpoint_url = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null)
   cluster_public_endpoint_url  = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null) : try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null)
   cluster_private_available    = local.is_vpc ? try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint, false) : try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint, false)
+  cluster_config_endpoint_type_effective = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : (
+    local.stage_cluster_infra_prep && try(coalesce(local.cluster_public_endpoint_url), "") == "" ? "private" : "default"
+  )
   cluster_endpoint = var.cluster_endpoint != null ? var.cluster_endpoint : (
     (var.cluster_config_endpoint_type != "default" || var.use_private_cluster_endpoint) && local.cluster_private_available
     ? try(coalesce(local.cluster_private_endpoint_url, local.cluster_public_endpoint_url), null)
@@ -131,7 +135,7 @@ locals {
       length(local.vpc_non_dsc_pools) > 0 ? local.vpc_non_dsc_pools[0] : try(data.ibm_container_vpc_cluster.vpc_cluster[0].worker_pools[0].name, "default")
     )
   ) : null
-  num_zones     = local.is_vpc && var.create_dsc_worker_pool ? var.dsc_worker_pool_zones : 0
+  num_zones     = local.is_vpc && var.create_dsc_worker_pool ? min(var.dsc_worker_pool_zones, var.dsc_replicas) : 0
   zones_list    = local.is_vpc && var.create_dsc_worker_pool ? try([for zone in data.ibm_container_vpc_worker_pool.pool[0].zones : zone], []) : []
   base_workers  = local.num_zones > 0 ? floor(var.dsc_replicas / local.num_zones) : 0
   extra_workers = local.num_zones > 0 ? var.dsc_replicas % local.num_zones : 0
@@ -150,7 +154,7 @@ locals {
   classic_default_pools = [for p in local.classic_non_dsc_pools : p if p.name == "default"]
   classic_base_pool     = length(local.classic_default_pools) > 0 ? local.classic_default_pools[0] : (length(local.classic_non_dsc_pools) > 0 ? local.classic_non_dsc_pools[0] : try(data.ibm_container_cluster.classic_cluster[0].worker_pools[0], null))
   classic_all_zones     = local.is_classic && var.create_dsc_worker_pool ? try(local.classic_base_pool.zones, []) : []
-  classic_zones_list    = slice(local.classic_all_zones, 0, min(var.dsc_worker_pool_zones, length(local.classic_all_zones)))
+  classic_zones_list    = slice(local.classic_all_zones, 0, min(var.dsc_worker_pool_zones, var.dsc_replicas, length(local.classic_all_zones)))
   classic_num_zones     = length(local.classic_zones_list)
   classic_base_workers  = local.classic_num_zones > 0 ? floor(var.dsc_replicas / local.classic_num_zones) : 1
   classic_extra_workers = local.classic_num_zones > 0 ? var.dsc_replicas % local.classic_num_zones : 0
@@ -178,12 +182,6 @@ resource "terraform_data" "install_dependencies" {
     binaries_path = local.binaries_path
   }
   provisioner "local-exec" {
-    command     = "${path.module}/scripts/install-binaries.sh ${self.input.binaries_path}"
-    interpreter = ["/bin/bash", "-c"]
-  }
-
-  provisioner "local-exec" {
-    when        = destroy
     command     = "${path.module}/scripts/install-binaries.sh ${self.input.binaries_path}"
     interpreter = ["/bin/bash", "-c"]
   }
@@ -221,10 +219,8 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = var.cluster_id
   resource_group_id = var.cluster_resource_group_id
   config_dir        = "${path.module}/kubeconfig"
-  endpoint_type = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : (
-    local.stage_cluster_infra_prep && try(coalesce(local.cluster_public_endpoint_url), "") == "" ? "private" : null
-  )
-  admin = true
+  endpoint_type     = local.cluster_config_endpoint_type_effective != "default" ? local.cluster_config_endpoint_type_effective : null
+  admin             = true
 
   # Wait for cluster to be ready before fetching config
   # This prevents timeouts when cluster is still provisioning
@@ -256,9 +252,12 @@ resource "ibm_container_vpc_worker_pool" "data_source_connector" {
   worker_count      = count.index < local.extra_workers ? local.base_workers + 1 : local.base_workers
   resource_group_id = var.cluster_resource_group_id
 
-  zones {
-    name      = local.zones_list[min(count.index, length(local.zones_list) - 1)].name
-    subnet_id = local.zones_list[min(count.index, length(local.zones_list) - 1)].subnet_id
+  dynamic "zones" {
+    for_each = length(local.zones_list) > 0 ? [local.zones_list[min(count.index, length(local.zones_list) - 1)]] : []
+    content {
+      name      = zones.value.name
+      subnet_id = zones.value.subnet_id
+    }
   }
 
   labels = {
@@ -272,6 +271,11 @@ resource "ibm_container_vpc_worker_pool" "data_source_connector" {
   }
 
   lifecycle {
+    precondition {
+      condition     = length(local.zones_list) > 0
+      error_message = "No zones were returned for base VPC worker pool '${coalesce(local.vpc_base_worker_pool_name, "default")}'. Verify the cluster has at least one active zone/subnet."
+    }
+
     # The IBM IKS API returns the zones block with computed subnet_id/name values
     # that differ from config after apply, causing a forced replace on every plan.
     # Ignoring zones prevents this perpetual destroy+recreate cycle.
@@ -393,6 +397,7 @@ resource "terraform_data" "wait_for_dsc_node_ready" {
   count = local.stage_cluster_infra_prep && var.create_dsc_worker_pool && (local.is_vpc || local.is_classic) ? 1 : 0
 
   depends_on = [
+    terraform_data.install_dependencies,
     ibm_container_vpc_worker_pool.data_source_connector,
     ibm_container_worker_pool.data_source_connector,
     ibm_container_worker_pool_zone_attachment.data_source_connector,
@@ -400,6 +405,7 @@ resource "terraform_data" "wait_for_dsc_node_ready" {
 
   input = {
     kubeconfig_path = data.ibm_container_cluster_config.cluster_config[0].config_file_path
+    binaries_path   = local.binaries_path
   }
 
   # kubeconfig_path is stored in input so it is available to the provisioner
@@ -424,6 +430,7 @@ resource "terraform_data" "wait_for_dsc_node_ready" {
     # the node unschedulable, the DSC pod stays Pending for the entire Helm timeout,
     # and the install fails with "context deadline exceeded".
     command     = <<-EOT
+      export PATH="$${PATH}:${try(coalesce(try(self.input.binaries_path, null)), "/tmp")}"
       echo "Waiting for DSC node to appear (label dedicated=data-source-connector)..."
       for i in $(seq 1 90); do
         if kubectl get nodes --selector='dedicated=data-source-connector' --no-headers 2>/dev/null | grep -q .; then
@@ -487,10 +494,16 @@ resource "terraform_data" "dsc_immutable_values" {
   count = local.stage_dsc_helm_deployment ? 1 : 0
 
   input = {
-    storage_class   = local.dsc_storage_class
-    namespace       = kubernetes_namespace_v1.dsc_namespace[0].metadata[0].name
-    kubeconfig_path = data.ibm_container_cluster_config.cluster_config[0].config_file_path
-    dsc_name        = var.dsc_name
+    storage_class                = local.dsc_storage_class
+    namespace                    = kubernetes_namespace_v1.dsc_namespace[0].metadata[0].name
+    kubeconfig_path              = data.ibm_container_cluster_config.cluster_config[0].config_file_path
+    dsc_name                     = var.dsc_name
+    cluster_id                   = var.cluster_id
+    cluster_resource_group_id    = var.cluster_resource_group_id
+    cluster_config_endpoint_type = local.cluster_config_endpoint_type_effective
+    cluster_region               = local.cluster_region
+    ibmcloud_api_key             = sensitive(var.ibmcloud_api_key)
+    binaries_path                = local.binaries_path
   }
 
   lifecycle {
@@ -508,9 +521,15 @@ resource "terraform_data" "dsc_immutable_values" {
     on_failure  = continue
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      KUBECONFIG = self.input.kubeconfig_path
+      KUBECONFIG                = try(coalesce(try(self.input.kubeconfig_path, null)), "")
+      CLUSTER_ID                = try(coalesce(try(self.input.cluster_id, null)), "")
+      CLUSTER_RESOURCE_GROUP_ID = try(coalesce(try(self.input.cluster_resource_group_id, null)), "")
+      CLUSTER_ENDPOINT_TYPE     = try(coalesce(try(self.input.cluster_config_endpoint_type, null)), "")
+      CLUSTER_REGION            = try(coalesce(try(self.input.cluster_region, null)), "")
+      IBMCLOUD_API_KEY          = try(coalesce(try(self.input.ibmcloud_api_key, null)), "") # pragma: allowlist secret
+      BINARIES_PATH             = try(coalesce(try(self.input.binaries_path, null)), "/tmp")
     }
-    command = "${path.module}/scripts/purge-stale-dsc-pvc.sh '${self.input.namespace}' '${self.input.dsc_name}' destroy"
+    command = "${path.module}/scripts/purge-stale-dsc-pvc.sh '${try(coalesce(try(self.input.namespace, null)), "ibm-brs-data-source-connector")}' '${try(coalesce(try(self.input.dsc_name, null)), "dsc")}' destroy"
   }
 
   depends_on = [
@@ -547,7 +566,10 @@ resource "terraform_data" "check_existing_registration" {
     command = "${path.module}/scripts/check-existing-registration.sh"
   }
 
-  depends_on = [data.ibm_container_cluster_config.cluster_config]
+  depends_on = [
+    data.ibm_container_cluster_config.cluster_config,
+    terraform_data.install_dependencies,
+  ]
 }
 
 
@@ -589,7 +611,8 @@ resource "terraform_data" "purge_stale_dsc_pvc" {
 
   depends_on = [
     kubernetes_namespace_v1.dsc_namespace,
-    terraform_data.check_existing_registration
+    terraform_data.check_existing_registration,
+    terraform_data.install_dependencies,
   ]
 }
 
@@ -665,6 +688,7 @@ resource "helm_release" "data_source_connector" {
   ]
 
   depends_on = [
+    terraform_data.install_dependencies,
     terraform_data.dsc_immutable_values,
     terraform_data.wait_for_dsc_node_ready,
     terraform_data.check_existing_registration,
@@ -685,13 +709,14 @@ resource "helm_release" "data_source_connector" {
     }
   }
 
-  # Collect pod, event, PVC, and node diagnostics when the Helm install fails.
-  # on_failure = continue ensures output is visible even when helm times out.
+  # Post-install diagnostics snapshot (runs after helm_release succeeds;
+  # on_failure = continue ensures diagnostics never fail an otherwise healthy install).
   provisioner "local-exec" {
     on_failure  = continue
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      KUBECONFIG = data.ibm_container_cluster_config.cluster_config[0].config_file_path
+      KUBECONFIG    = data.ibm_container_cluster_config.cluster_config[0].config_file_path
+      BINARIES_PATH = local.binaries_path
     }
     command = "${path.module}/scripts/dsc-helm-diagnostics.sh '${self.namespace}' '${local.dsc_storage_class}'"
   }
@@ -918,17 +943,23 @@ resource "terraform_data" "wait_before_helm_destroy" {
   # into a spurious replacement. An input change is only ever an in-place update
   # that runs no provisioner, so it is side-effect free.
   input = {
-    kubeconfig_path = try(data.ibm_container_cluster_config.cluster_config[0].config_file_path, "")
-    dsc_namespace   = var.dsc_namespace
-    binaries_path   = local.binaries_path
+    kubeconfig_path              = try(data.ibm_container_cluster_config.cluster_config[0].config_file_path, "")
+    dsc_namespace                = var.dsc_namespace
+    binaries_path                = local.binaries_path
+    cluster_id                   = var.cluster_id
+    cluster_resource_group_id    = var.cluster_resource_group_id
+    cluster_config_endpoint_type = local.cluster_config_endpoint_type_effective
+    cluster_region               = local.cluster_region
+    cluster_endpoint             = try(coalesce(local.cluster_endpoint), "")
+    cluster_token                = sensitive(try(chomp(kubernetes_secret_v1.brsagent_token[0].data["token"]), chomp(var.brsagent_token), ""))
+    ibmcloud_api_key             = sensitive(var.ibmcloud_api_key)
   }
 
   # self.input is wrapped in try() so the destroy provisioner stays safe when the
   # resource instance was created by an older module version that stored these
   # values in triggers_replace instead of input (in that case self.input is null
-  # in state). An empty KUBECONFIG makes the script report that it cannot check
-  # the cluster and exit cleanly, which is the correct behaviour during that
-  # one-time migration.
+  # in state). When KUBECONFIG is missing or stale on a fresh destroy runner,
+  # ensure_kubeconfig refreshes credentials via ibmcloud ks or brsagent token.
   provisioner "local-exec" {
     when        = destroy
     interpreter = ["/bin/bash", "-c"]
@@ -936,7 +967,14 @@ resource "terraform_data" "wait_before_helm_destroy" {
     # Always exits 0 — an unreachable cluster must not block destroy — but says so.
     command = "${path.module}/scripts/wait_for_namespace_cleanup.sh '${try(coalesce(try(self.input.dsc_namespace, null)), "ibm-brs-data-source-connector")}' 30 '${try(coalesce(try(self.input.binaries_path, null)), "/tmp")}'"
     environment = {
-      KUBECONFIG = try(coalesce(try(self.input.kubeconfig_path, null)), "")
+      KUBECONFIG                = try(coalesce(try(self.input.kubeconfig_path, null)), "")
+      CLUSTER_ID                = try(coalesce(try(self.input.cluster_id, null)), "")
+      CLUSTER_RESOURCE_GROUP_ID = try(coalesce(try(self.input.cluster_resource_group_id, null)), "")
+      CLUSTER_ENDPOINT_TYPE     = try(coalesce(try(self.input.cluster_config_endpoint_type, null)), "")
+      CLUSTER_REGION            = try(coalesce(try(self.input.cluster_region, null)), "")
+      CLUSTER_ENDPOINT          = try(coalesce(try(self.input.cluster_endpoint, null)), "")
+      CLUSTER_TOKEN             = try(coalesce(try(self.input.cluster_token, null)), "")
+      IBMCLOUD_API_KEY          = try(coalesce(try(self.input.ibmcloud_api_key, null)), "") # pragma: allowlist secret
     }
   }
 }
@@ -1009,7 +1047,8 @@ resource "terraform_data" "patch_datamover_tolerations" {
   input = {
     kubeconfig_path  = try(data.ibm_container_cluster_config.cluster_config[0].config_file_path, "")
     cluster_endpoint = local.cluster_endpoint
-    token            = try(chomp(kubernetes_secret_v1.brsagent_token[0].data["token"]), chomp(var.brsagent_token), "")
+    ca_certificate   = try(data.ibm_container_cluster_config.cluster_config[0].ca_certificate, "")
+    token            = sensitive(try(chomp(kubernetes_secret_v1.brsagent_token[0].data["token"]), chomp(var.brsagent_token), ""))
     tolerations_json = jsonencode(var.datamover_tolerations)
     binaries_path    = local.binaries_path
   }
@@ -1020,6 +1059,7 @@ resource "terraform_data" "patch_datamover_tolerations" {
     environment = {
       KUBECONFIG       = self.input.kubeconfig_path
       CLUSTER_ENDPOINT = self.input.cluster_endpoint
+      CLUSTER_CA_CERT  = try(coalesce(try(self.input.ca_certificate, null)), "")
       CLUSTER_TOKEN    = self.input.token
       TOLERATIONS_JSON = self.input.tolerations_json
       BINARIES_PATH    = self.input.binaries_path
@@ -1546,12 +1586,19 @@ resource "ibm_backup_recovery_protection_group" "protection_group" {
       EOT
     }
 
-    # Ignore changes to include_params within objects when it's returned as empty by the API.
-    # Also ignore kubernetes_params broadly to prevent perpetual drift caused by the BRS API
-    # returning server-side object IDs and other computed fields that differ from config values.
+    # Narrow ignore_changes to the specific BRS server-mutated sub-fields that
+    # drift on read (objects ordering/empty include_params, top-level filter
+    # defaults, perform_source_side_deduplication, snapshot_timeout_seconds,
+    # source_id) so Day-2 updates to label_names, exclude_label_names, label_ids,
+    # exclude_object_ids, leverage_csi_snapshot, non_snapshot_backup, and
+    # cluster_scoped_resource_inclusion_policy apply cleanly.
     ignore_changes = [
-      kubernetes_params[0].objects[0].include_params,
-      kubernetes_params
+      kubernetes_params[0].objects,
+      kubernetes_params[0].include_params,
+      kubernetes_params[0].exclude_params,
+      kubernetes_params[0].perform_source_side_deduplication,
+      kubernetes_params[0].snapshot_timeout_seconds,
+      kubernetes_params[0].source_id,
     ]
   }
 }
@@ -1600,11 +1647,15 @@ resource "terraform_data" "cancel_pg_runs" {
 # Adds BRS tags to identify which instance is protecting this cluster.
 # Set add_cluster_tags = false to prevent tag drift when cluster tags are managed externally.
 resource "ibm_resource_tag" "cluster_brs_tag" {
-  count = local.stage_protection_groups && var.add_cluster_tags ? 1 : 0
+  count = local.stage_protection_groups && var.add_cluster_tags && local.cluster_crn != null ? 1 : 0
 
   resource_id = local.cluster_crn
   tag_type    = "user"
-  tags        = ["brs-region:${local.brs_instance_region}", "brs-guid:${var.brs_instance_guid}", "brs-source-id:${split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]}"]
+  tags = compact([
+    local.brs_instance_region != null ? "brs-region:${local.brs_instance_region}" : "",
+    var.brs_instance_guid != null ? "brs-guid:${var.brs_instance_guid}" : "",
+    try(split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1], "") != "" ? "brs-source-id:${split("::", ibm_backup_recovery_source_registration.source_registration[0].id)[1]}" : "",
+  ])
 }
 
 ##############################################################################
@@ -1615,8 +1666,7 @@ resource "ibm_resource_tag" "cluster_brs_tag" {
 # group that is not currently deletable via terraform. This resource uses a
 # local-exec provisioner to call a script that deletes the protection group.
 resource "terraform_data" "delete_auto_protect_pg" {
-  depends_on = [terraform_data.install_dependencies]
-  count      = local.stage_protection_groups && var.enable_auto_protect && var.auto_protect_policy_name != null ? 1 : 0
+  count = local.stage_protection_groups && var.enable_auto_protect && var.auto_protect_policy_name != null ? 1 : 0
 
   input = {
     region = local.brs_instance_region
@@ -1668,12 +1718,37 @@ locals {
 
   # Map of protection group name to the latest successful snapshot ID.
   # Populated only after wait_for_backup_run confirms a completed run exists.
+  # Checks CloudArchiveDirect object archival_info, object local_snapshot_info,
+  # and run-level archival_info (matching ibm provider v2.12.0 schema).
   latest_snapshots = local.deploy_recovery ? {
     for pg_name, runs in data.ibm_backup_recovery_protection_group_runs.backup_runs :
-    pg_name => (
-      length(try(runs.runs, [])) > 0 ? (
-        try(runs.runs[0].local_backup_info[0].snapshot_info[0].snapshot_id, try(runs.runs[0].id, null))
-      ) : null
+    pg_name => try(
+      compact(concat(
+        flatten([
+          for obj in coalesce(try(runs.runs[0].objects, null), []) : [
+            for ai in coalesce(try(obj.archival_info, null), []) : [
+              for tr in coalesce(try(ai.archival_target_results, null), []) :
+              try(tr.snapshot_id, "")
+              if contains(["Succeeded", "SucceededWithWarning", "kSuccess", "kWarning"], try(tr.status, "")) || try(tr.snapshot_id, "") != ""
+            ]
+          ]
+        ]),
+        flatten([
+          for obj in coalesce(try(runs.runs[0].objects, null), []) : [
+            for lsi in coalesce(try(obj.local_snapshot_info, null), []) : [
+              for si in coalesce(try(lsi.snapshot_info, null), []) :
+              try(si.snapshot_id, "")
+            ]
+          ]
+        ]),
+        flatten([
+          for ai in coalesce(try(runs.runs[0].archival_info, null), []) : [
+            for tr in coalesce(try(ai.archival_target_results, null), []) :
+            try(tr.snapshot_id, "")
+          ]
+        ]),
+      ))[0],
+      null
     )
   } : {}
 
@@ -1688,7 +1763,7 @@ locals {
 
 # Small delay to ensure protection group is fully registered before triggering backup
 resource "time_sleep" "wait_for_pg_registration" {
-  count = local.stage_backup_and_recovery && local.deploy_recovery ? 1 : 0
+  count = local.stage_backup_and_recovery && local.stage_protection_groups && local.deploy_recovery && length(var.protection_groups) > 0 ? 1 : 0
 
   depends_on = [
     ibm_backup_recovery_protection_group.protection_group,
@@ -1708,7 +1783,7 @@ resource "time_sleep" "wait_for_pg_registration" {
 # Blindly firing a second kRegular run while a CloudArchiveDirect archival task is in
 # progress causes: "CloudArchiveDirect job has an active archival task for primary target".
 resource "terraform_data" "trigger_backup_run" {
-  for_each = local.stage_backup_and_recovery && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
+  for_each = local.stage_backup_and_recovery && local.stage_protection_groups && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
 
   depends_on = [
     ibm_backup_recovery_protection_group.protection_group,
@@ -1747,7 +1822,7 @@ resource "terraform_data" "trigger_backup_run" {
 # Actively poll for backup completion instead of blind waiting
 # This script checks backup status every 30 seconds until completion or timeout
 resource "terraform_data" "wait_for_backup_run" {
-  for_each = local.stage_backup_and_recovery && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
+  for_each = local.stage_backup_and_recovery && local.stage_protection_groups && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
 
   depends_on = [
     ibm_backup_recovery_protection_group.protection_group,
@@ -1789,7 +1864,7 @@ resource "terraform_data" "wait_for_backup_run" {
 
 # Data source to discover completed backup snapshots after polling confirms they exist
 data "ibm_backup_recovery_protection_group_runs" "backup_runs" {
-  for_each = local.stage_backup_and_recovery && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
+  for_each = local.stage_backup_and_recovery && local.stage_protection_groups && local.deploy_recovery ? { for pg in var.protection_groups : pg.name => pg } : {}
 
   x_ibm_tenant_id        = var.brs_tenant_id
   protection_group_id    = local.numeric_pg_ids[each.key]
@@ -1991,13 +2066,28 @@ resource "ibm_backup_recovery" "recover_snapshot" {
     ignore_changes = all
 
     precondition {
-      condition     = length(local.latest_snapshots) > 0
+      condition = (
+        length([for v in values(local.latest_snapshots) : v if v != null && v != ""]) > 0 ||
+        (
+          length(coalesce(try(each.value.kubernetes_params.objects, null), [])) > 0 &&
+          alltrue([
+            for o in coalesce(try(each.value.kubernetes_params.objects, null), []) :
+            try(trimspace(o.snapshot_id), "") != ""
+          ])
+        ) ||
+        (
+          length(coalesce(try(each.value.kubernetes_params.recover_namespace_params.kubernetes_target_params.objects, null), [])) > 0 &&
+          alltrue([
+            for o in coalesce(try(each.value.kubernetes_params.recover_namespace_params.kubernetes_target_params.objects, null), []) :
+            try(trimspace(o.snapshot_id), "") != ""
+          ])
+        )
+      )
       error_message = <<-EOT
-        No backup snapshots found. Recovery cannot proceed without completed backups.
-        The module actively polls for backup completion (up to backup_run_poll_timeout_minutes).
+        No backup snapshots found and no explicit snapshot_id was supplied on the recovery objects.
         Either:
-        1. Increase backup_run_poll_timeout_minutes to allow more time for backups to complete
-        2. Ensure protection groups have run at least one successful backup before recovery
+        1. Provide explicit snapshot_id values in recoveries[*].kubernetes_params.objects (or recover_namespace_params.kubernetes_target_params.objects)
+        2. Increase backup_run_poll_timeout_minutes and ensure protection groups have run at least one successful backup before recovery
       EOT
     }
 
@@ -2010,4 +2100,34 @@ resource "ibm_backup_recovery" "recover_snapshot" {
     }
   }
 
+}
+
+##############################################################################
+# Destroy-Time Binary Installer (Leaf Resource — Runs First on Destroy)
+##############################################################################
+
+# Because Terraform destroys dependencies in reverse order of depends_on,
+# placing this leaf resource downstream of all destroy-provisioner resources
+# guarantees jq, kubectl, ibmcloud, br, and ks plugins are installed on fresh
+# ephemeral runners BEFORE any destroy script runs.
+resource "terraform_data" "install_destroy_dependencies" {
+  count = var.install_required_binaries ? 1 : 0
+
+  input = {
+    binaries_path = local.binaries_path
+  }
+
+  provisioner "local-exec" {
+    when        = destroy
+    command     = "${path.module}/scripts/install-binaries.sh ${try(coalesce(try(self.input.binaries_path, null)), "/tmp")}"
+    interpreter = ["/bin/bash", "-c"]
+  }
+
+  depends_on = [
+    terraform_data.dsc_immutable_values,
+    terraform_data.brs_source_deregistration_wait,
+    terraform_data.wait_before_helm_destroy,
+    terraform_data.cancel_pg_runs,
+    terraform_data.delete_auto_protect_pg,
+  ]
 }

@@ -187,7 +187,13 @@ module "ocp_base" {
   network_plugin       = var.network_plugin
   access_tags          = []
   addons               = local.ocp_addons
-  depends_on           = [time_sleep.wait_for_subnet, terraform_data.validate_odf_prerequisites]
+  depends_on = [
+    time_sleep.wait_for_subnet,
+    terraform_data.validate_odf_prerequisites,
+    ibm_resource_instance.kms,
+    ibm_kms_key.pvc_root_key,
+    ibm_iam_authorization_policy.block_storage_kms,
+  ]
 }
 
 module "iks_base" {
@@ -204,7 +210,13 @@ module "iks_base" {
   worker_pools         = local.worker_pools
   access_tags          = []
   addons               = local.iks_addons
-  depends_on           = [time_sleep.wait_for_subnet, terraform_data.validate_odf_prerequisites]
+  depends_on = [
+    time_sleep.wait_for_subnet,
+    terraform_data.validate_odf_prerequisites,
+    ibm_resource_instance.kms,
+    ibm_kms_key.pvc_root_key,
+    ibm_iam_authorization_policy.block_storage_kms,
+  ]
 }
 
 data "ibm_container_cluster_config" "cluster_config" {

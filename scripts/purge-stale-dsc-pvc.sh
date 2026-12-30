@@ -44,6 +44,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/common_utils.sh
+source "${SCRIPT_DIR}/common_utils.sh"
+
 NS="${1:-ibm-brs-data-source-connector}"
 DSC_NAME="${2:-dsc}"
 MODE="${3:-}"
@@ -52,6 +56,7 @@ if [[ "$MODE" == "destroy" ]]; then
   # -------------------------------------------------------------------------
   # DESTROY mode — delete all DSC PVCs unconditionally after helm uninstall.
   # -------------------------------------------------------------------------
+  ensure_kubeconfig || true
   echo "Deleting DSC PVCs in namespace $NS after helm uninstall ..."
 
   pvcs=$(kubectl get pvc -n "$NS" -o name 2>/dev/null \

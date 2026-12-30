@@ -40,7 +40,7 @@ jobs:
 
       - name: Validate test fixtures and resources
         run: |
-          for dir in tests/resources tests/fixtures/restore-hooks; do
+          for dir in tests/resources tests/resources-cross-cluster tests/fixtures/restore-hooks; do
             echo "=== Validating ${dir} ==="
             terraform -chdir="${dir}" init -backend=false
             terraform -chdir="${dir}" validate
@@ -82,4 +82,4 @@ jobs:
         working-directory: tests
         run: |
           go vet ./...
-          go test -v -run '^TestExtractSchematicStringOutput$' ./...
+          go test -v -run '^TestExtractSchematic' ./...

@@ -33,3 +33,9 @@ variable "existing_brs_instance_crn" {
   description = "CRN of an existing BRS instance to use."
   default     = null
 }
+
+variable "pre_connection_delete_wait_duration" {
+  type        = string
+  description = "Duration to wait during destroy before deleting BRS connections so async deregistration settles."
+  default     = "60s"
+}

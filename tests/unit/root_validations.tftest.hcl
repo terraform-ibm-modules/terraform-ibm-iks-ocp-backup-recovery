@@ -456,3 +456,30 @@ run "non_empty_exclude_pvcs_fails_validation" {
 
   expect_failures = [var.protection_groups]
 }
+
+run "dsc_replicas_less_than_worker_pool_zones_fails" {
+  command = plan
+
+  variables {
+    create_dsc_worker_pool = true
+    dsc_replicas           = 1
+    dsc_worker_pool_zones  = 3
+  }
+
+  expect_failures = [var.dsc_worker_pool_zones]
+}
+
+run "classic_ha_multizone_default_storage_class_fails" {
+  command = plan
+
+  variables {
+    kube_type              = "kubernetes"
+    connection_env_type    = "kIksClassic"
+    create_dsc_worker_pool = true
+    dsc_replicas           = 3
+    dsc_worker_pool_zones  = 3
+    dsc_storage_class      = null
+  }
+
+  expect_failures = [var.dsc_worker_pool_zones]
+}

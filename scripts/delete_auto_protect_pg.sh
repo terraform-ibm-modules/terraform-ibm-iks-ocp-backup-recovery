@@ -75,7 +75,8 @@ ibmcloud_login() {
   local api_endpoint
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
   echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2
-  retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${api_endpoint}" -r "${REGION}" -q >&2  # pragma: allowlist secret
+  export IBMCLOUD_API_KEY
+  retry_cmd 3 10 ibmcloud login -a "${api_endpoint}" -r "${REGION}" -q >&2
 
   # Set the BRS service URL so all backup-recovery CLI commands reach the
   # correct instance. Without this step every 'ibmcloud backup-recovery'

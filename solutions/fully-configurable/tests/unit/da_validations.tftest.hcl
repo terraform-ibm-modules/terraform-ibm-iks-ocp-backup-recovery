@@ -616,13 +616,20 @@ run "heterogeneous_roks_to_iks_cross_cluster_recovery" {
   }
 
   assert {
-    condition     = output.recovery_type == "cross-cluster"
-    error_message = "Expected recovery_type output to be cross-cluster."
+    condition     = output.recovery_type == "cross-cluster" && local.is_vpc == true && local.target_is_vpc == true
+    error_message = "Expected recovery_type output to be cross-cluster with VPC source and target."
   }
 
   assert {
-    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
-    error_message = "Expected target IKS prep and registration modules to be created for ROKS->IKS recovery."
+    condition = (
+      length(module.target_cluster_prep) == 1 &&
+      length(module.target_cluster_registration) == 1 &&
+      module.source_cluster_prep.dsc_storage_class == "ibmc-vpc-block-metro-5iops-tier" &&
+      module.target_cluster_prep[0].dsc_storage_class == "ibmc-vpc-block-metro-5iops-tier" &&
+      length(terraform_data.recovery_trigger) == 1 &&
+      terraform_data.recovery_trigger[0].input.recovery_type == "cross-cluster"
+    )
+    error_message = "Expected target IKS prep/registration modules, VPC metro storage classes, and cross-cluster recovery_trigger for ROKS->IKS recovery."
   }
 }
 
@@ -643,13 +650,20 @@ run "heterogeneous_iks_to_roks_cross_cluster_recovery" {
   }
 
   assert {
-    condition     = output.recovery_type == "cross-cluster"
-    error_message = "Expected recovery_type output to be cross-cluster."
+    condition     = output.recovery_type == "cross-cluster" && local.is_vpc == true && local.target_is_vpc == true
+    error_message = "Expected recovery_type output to be cross-cluster with VPC source and target."
   }
 
   assert {
-    condition     = length(module.target_cluster_prep) == 1 && length(module.target_cluster_registration) == 1
-    error_message = "Expected target ROKS prep and registration modules to be created for IKS->ROKS recovery."
+    condition = (
+      length(module.target_cluster_prep) == 1 &&
+      length(module.target_cluster_registration) == 1 &&
+      module.source_cluster_prep.dsc_storage_class == "ibmc-vpc-block-metro-5iops-tier" &&
+      module.target_cluster_prep[0].dsc_storage_class == "ibmc-vpc-block-metro-5iops-tier" &&
+      length(terraform_data.recovery_trigger) == 1 &&
+      terraform_data.recovery_trigger[0].input.recovery_type == "cross-cluster"
+    )
+    error_message = "Expected target ROKS prep/registration modules, VPC metro storage classes, and cross-cluster recovery_trigger for IKS->ROKS recovery."
   }
 }
 
@@ -731,8 +745,8 @@ run "advanced_protection_policies_worm_extended_blackout_timeouts" {
   }
 
   assert {
-    condition     = length(var.policies) == 3
-    error_message = "Expected all 3 advanced and existing policy definitions to pass validation."
+    condition     = length(var.policies) == 3 && contains(keys(module.brs_instance.resolved_policy_ids), "adv-worm-policy") && contains(keys(module.brs_instance.resolved_policy_ids), "monthly-compliance-policy") && contains(keys(module.brs_instance.resolved_policy_ids), "Basic")
+    error_message = "Expected all 3 advanced and existing policy definitions to pass validation and wire into module.brs_instance.resolved_policy_ids."
   }
 
   assert {
@@ -952,8 +966,12 @@ run "v212_label_names_cluster_scoped_and_upgrade_mode" {
   }
 
   assert {
-    condition     = contains(keys(module.protect_cluster.protection_group_ids), "v212-pg")
-    error_message = "Expected DA to wire label_names protection group 'v212-pg' into module.protect_cluster."
+    condition = (
+      contains(keys(module.protect_cluster.protection_group_ids), "v212-pg") &&
+      contains(keys(output.protection_group_ids), "v212-pg") &&
+      length(module.protect_cluster.protection_group_ids) == 1
+    )
+    error_message = "Expected DA to wire label_names protection group 'v212-pg' into module.protect_cluster and expose it via output.protection_group_ids."
   }
 }
 
@@ -1037,8 +1055,8 @@ run "iks_source_with_vpc_file_dsc_storage_class_cov34" {
   }
 
   assert {
-    condition     = var.source_dsc_storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
-    error_message = "Expected source_dsc_storage_class to accept VPC File StorageClass for IKS source cluster."
+    condition     = module.source_cluster_prep.dsc_storage_class == "ibmc-vpc-file-regional-max-bandwidth-sds-uid1000"
+    error_message = "Expected source_dsc_storage_class to wire VPC File StorageClass through module.source_cluster_prep.dsc_storage_class."
   }
 
   assert {
@@ -1118,8 +1136,15 @@ run "connected_component_with_empty_policies_allows_default_auto_protect" {
   }
 
   assert {
-    condition     = local.deploy_target_cluster == true
-    error_message = "Expected connected_component mode with policies = [] to pass auto_protect_policy_name validation."
+    condition = (
+      local.deploy_target_cluster == true &&
+      length(module.target_cluster_prep) == 1 &&
+      length(module.target_cluster_registration) == 1 &&
+      length(module.protect_cluster.protection_group_ids) == 0 &&
+      length(terraform_data.wait_for_backup) == 0 &&
+      length(terraform_data.recovery_trigger) == 0
+    )
+    error_message = "Expected connected_component mode with policies = [] to deploy target cluster without protection groups or recovery resources."
   }
 }
 
@@ -1136,8 +1161,15 @@ run "connected_component_with_null_policies_does_not_crash" {
   }
 
   assert {
-    condition     = local.deploy_target_cluster == true
-    error_message = "Expected connected_component mode with policies = null to pass auto_protect_policy_name validation without crashing."
+    condition = (
+      local.deploy_target_cluster == true &&
+      length(module.target_cluster_prep) == 1 &&
+      length(module.target_cluster_registration) == 1 &&
+      length(module.protect_cluster.protection_group_ids) == 0 &&
+      length(terraform_data.wait_for_backup) == 0 &&
+      length(terraform_data.recovery_trigger) == 0
+    )
+    error_message = "Expected connected_component mode with policies = null to pass validation without crashing and suppress protection groups/recovery."
   }
 }
 
@@ -1354,4 +1386,31 @@ run "da_non_empty_exclude_pvcs_fails_validation" {
   }
 
   expect_failures = [var.protection_groups]
+}
+
+run "brs_service_endpoints_private_valid" {
+  command = plan
+
+  variables {
+    existing_brs_instance_crn = null
+    create_new_brs_instance   = true
+    brs_instance_name         = "mock-private-brs"
+    region                    = "us-south"
+    brs_service_endpoints     = "private"
+  }
+
+  assert {
+    condition     = local.is_new_brs_instance == true && var.brs_service_endpoints == "private"
+    error_message = "Expected brs_service_endpoints = 'private' to plan cleanly for a new BRS instance."
+  }
+}
+
+run "invalid_brs_service_endpoints_fails" {
+  command = plan
+
+  variables {
+    brs_service_endpoints = "invalid-endpoint"
+  }
+
+  expect_failures = [var.brs_service_endpoints]
 }

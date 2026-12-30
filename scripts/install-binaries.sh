@@ -48,6 +48,8 @@ echo "Installing ibmcloud."
 install_ibmcloud "latest" "${DIRECTORY}" "true" || true
 echo "Installing ibmcloud br plugin."
 install_ibmcloud_plugins "br" "${DIRECTORY}" "true" || true
+echo "Installing ibmcloud ks plugin."
+install_ibmcloud_plugins "ks" "${DIRECTORY}" "true" || true
 
 rm -rf "$TMP_DIR"
 

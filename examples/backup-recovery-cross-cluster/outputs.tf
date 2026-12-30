@@ -24,12 +24,12 @@ output "brs_instance_guid" {
 
 output "brs_instance_url" {
   description = "Public API endpoint URL for the BRS instance."
-  value       = "https://${module.source_backup_recovery.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com"
+  value       = module.source_backup_recovery.brs_instance_url
 }
 
 output "brs_private_hostname" {
   description = "BRS private hostname that should resolve to the VPEG reserved IP inside each cluster VPC. Run 'getent hosts <value>' from inside a DSC pod to verify VPE routing."
-  value       = "${module.source_backup_recovery.brs_instance_guid}.private.${local.brs_region}.backup-recovery.cloud.ibm.com"
+  value       = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
 }
 
 output "source_vpe_ips" {
@@ -81,24 +81,9 @@ output "source_workload_namespace" {
   value       = local.source_namespace
 }
 
-output "recovery_ids" {
-  description = "Recovery operation IDs (empty if enable_recovery is false)."
-  value       = module.source_backup_recovery.recovery_ids
-}
-
-output "recovery_status" {
-  description = "Recovery operation status (empty if enable_recovery is false)."
-  value       = module.source_backup_recovery.recovery_status
-}
-
-output "latest_snapshots" {
-  description = "Latest snapshot IDs per protection group (empty if enable_recovery is false)."
-  value       = module.source_backup_recovery.latest_snapshots
-}
-
-output "backup_runs_summary" {
-  description = "Summary of backup runs per protection group (empty if enable_recovery is false)."
-  value       = module.source_backup_recovery.backup_runs_summary
+output "recovery_snapshot_id" {
+  description = "Snapshot ID selected for cross-cluster recovery (null if enable_recovery is false)."
+  value       = var.enable_recovery ? try(local.snapshot_data.snapshot_id, null) : null
 }
 
 output "cross_cluster_recovery_status" {
@@ -109,13 +94,14 @@ output "cross_cluster_recovery_status" {
 output "recovery_command_example" {
   description = "Example command to manually trigger cross-cluster recovery from the command line."
   value = var.enable_recovery ? format(
-    "%s '%s' '%s' 'public' '%s' '%s' '%s' 'latest' '$IBMCLOUD_API_KEY' 'manual-recovery' '/tmp'",
+    "IBMCLOUD_API_KEY=\"$IBMCLOUD_API_KEY\" %s '%s' '%s' 'public' '%s' '%s' '%s' '%s' 'manual-recovery' 'restored-' '/tmp'",
     "${path.module}/../../scripts/trigger_cross_cluster_recovery.sh",
-    "https://${module.source_backup_recovery.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com",
+    module.source_backup_recovery.brs_instance_url,
     module.source_backup_recovery.brs_tenant_id,
     module.source_backup_recovery.brs_instance_guid,
     split("::", module.source_backup_recovery.protection_group_ids["${var.prefix}-source-pg"])[1],
-    split("::", module.target_backup_recovery.source_registration_id)[1]
+    split("::", module.target_backup_recovery.source_registration_id)[1],
+    try(local.snapshot_data.snapshot_id, "<snapshot-id>")
   ) : "Recovery disabled"
   sensitive = true
 }

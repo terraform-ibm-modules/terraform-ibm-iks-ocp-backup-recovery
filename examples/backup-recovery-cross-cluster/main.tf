@@ -44,36 +44,49 @@ locals {
   # region/CRN validation always passes regardless of what var.region is set to.
   brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : var.region
 
-  source_cluster_id = var.source_cluster_name_id != null ? var.source_cluster_name_id : ibm_container_vpc_cluster.source_cluster[0].id
-  target_cluster_id = var.target_cluster_name_id != null ? var.target_cluster_name_id : ibm_container_vpc_cluster.target_cluster[0].id
+  source_cluster_id = var.source_cluster_name_id != null ? data.ibm_container_vpc_cluster.source_cluster_data[0].id : ibm_container_vpc_cluster.source_cluster[0].id
+  target_cluster_id = var.target_cluster_name_id != null ? data.ibm_container_vpc_cluster.target_cluster_data[0].id : ibm_container_vpc_cluster.target_cluster[0].id
+
+  source_cluster_subnet_ids = var.source_cluster_name_id != null ? distinct(flatten(
+    data.ibm_container_vpc_cluster.source_cluster_data[0].worker_pools[*].zones[*].subnets[*].id
+  )) : []
+  target_cluster_subnet_ids = var.target_cluster_name_id != null ? distinct(flatten(
+    data.ibm_container_vpc_cluster.target_cluster_data[0].worker_pools[*].zones[*].subnets[*].id
+  )) : []
 
   # VPC ID and subnet list for the source VPE Gateway.
-  # Supplied explicitly so plan-time values are known when the cluster is
-  # created in the same apply (worker-pool auto-discovery only works post-apply).
-  source_vpc_id = ibm_is_vpc.source_vpc[0].id
-  source_vpc_subnets = [
+  source_vpc_id = var.source_cluster_name_id == null ? ibm_is_vpc.source_vpc[0].id : try(data.ibm_is_subnet.source_cluster_subnet[0].vpc, null)
+  source_vpc_subnets = var.source_cluster_name_id == null ? [
     {
       name = ibm_is_subnet.source_subnet[0].name
       id   = ibm_is_subnet.source_subnet[0].id
       zone = ibm_is_subnet.source_subnet[0].zone
     }
-  ]
+    ] : [for s in data.ibm_is_subnet.source_cluster_subnet : {
+      name = s.name
+      id   = s.id
+      zone = s.zone
+  }]
 
   # VPC ID and subnet list for the target VPE Gateway.
-  target_vpc_id = ibm_is_vpc.target_vpc[0].id
-  target_vpc_subnets = [
+  target_vpc_id = var.target_cluster_name_id == null ? ibm_is_vpc.target_vpc[0].id : try(data.ibm_is_subnet.target_cluster_subnet[0].vpc, null)
+  target_vpc_subnets = var.target_cluster_name_id == null ? [
     {
       name = ibm_is_subnet.target_subnet[0].name
       id   = ibm_is_subnet.target_subnet[0].id
       zone = ibm_is_subnet.target_subnet[0].zone
     }
-  ]
+    ] : [for s in data.ibm_is_subnet.target_cluster_subnet : {
+      name = s.name
+      id   = s.id
+      zone = s.zone
+  }]
 
   # Namespace created on the source cluster for the test workload.
   source_namespace = kubernetes_namespace_v1.source_app.metadata[0].name
 
-  # Snapshot metadata written by wait_for_source_backup; null when recovery is disabled.
-  snapshot_data = var.enable_recovery ? jsondecode(data.local_file.snapshot_info[0].content) : null
+  # Snapshot metadata persisted in Terraform state by backup_run_result; null when recovery is disabled.
+  snapshot_data = var.enable_recovery ? terraform_data.backup_run_result[0].output : null
 }
 
 ##############################################################################
@@ -120,6 +133,12 @@ resource "ibm_is_subnet" "source_subnet" {
   public_gateway           = ibm_is_public_gateway.source_gateway[0].id
 }
 
+resource "time_sleep" "wait_for_source_subnet" {
+  count           = var.source_cluster_name_id == null ? 1 : 0
+  depends_on      = [ibm_is_subnet.source_subnet]
+  create_duration = "30s"
+}
+
 ##############################################################################
 # Target VPC + subnet + gateway  (created when target_cluster_name_id = null)
 ##############################################################################
@@ -153,6 +172,12 @@ resource "ibm_is_subnet" "target_subnet" {
   public_gateway           = ibm_is_public_gateway.target_gateway[0].id
 }
 
+resource "time_sleep" "wait_for_target_subnet" {
+  count           = var.target_cluster_name_id == null ? 1 : 0
+  depends_on      = [ibm_is_subnet.target_subnet]
+  create_duration = "30s"
+}
+
 ##############################################################################
 # Source IKS cluster  (created when source_cluster_name_id = null)
 ##############################################################################
@@ -177,6 +202,8 @@ resource "ibm_container_vpc_cluster" "source_cluster" {
   lifecycle {
     ignore_changes = [tags]
   }
+
+  depends_on = [time_sleep.wait_for_source_subnet]
 }
 
 # Install / upgrade vpc-block-csi-driver to 5.2 on the source cluster immediately
@@ -222,6 +249,8 @@ resource "ibm_container_vpc_cluster" "target_cluster" {
   lifecycle {
     ignore_changes = [tags]
   }
+
+  depends_on = [time_sleep.wait_for_target_subnet]
 }
 
 # Install / upgrade vpc-block-csi-driver to 5.2 on the target cluster immediately
@@ -244,8 +273,30 @@ resource "ibm_container_addons" "target_cluster_addons" {
 }
 
 ##############################################################################
-# Existing cluster addon upgrade (only when existing clusters are provided)
+# Existing cluster lookup & addon upgrade (only when existing clusters are provided)
 ##############################################################################
+
+data "ibm_container_vpc_cluster" "source_cluster_data" {
+  count             = var.source_cluster_name_id != null ? 1 : 0
+  name              = var.source_cluster_name_id
+  resource_group_id = module.resource_group.resource_group_id
+}
+
+data "ibm_is_subnet" "source_cluster_subnet" {
+  count      = length(local.source_cluster_subnet_ids)
+  identifier = local.source_cluster_subnet_ids[count.index]
+}
+
+data "ibm_container_vpc_cluster" "target_cluster_data" {
+  count             = var.target_cluster_name_id != null ? 1 : 0
+  name              = var.target_cluster_name_id
+  resource_group_id = module.resource_group.resource_group_id
+}
+
+data "ibm_is_subnet" "target_cluster_subnet" {
+  count      = length(local.target_cluster_subnet_ids)
+  identifier = local.target_cluster_subnet_ids[count.index]
+}
 
 # Drop legacy full-addon state entries on upgrade without disabling other addons.
 removed {
@@ -305,6 +356,7 @@ data "ibm_container_cluster_config" "source_cluster_config" {
   cluster_name_id   = local.source_cluster_id
   resource_group_id = module.resource_group.resource_group_id
   admin             = true
+  config_dir        = "${path.module}/kubeconfig"
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
@@ -312,6 +364,7 @@ data "ibm_container_cluster_config" "target_cluster_config" {
   cluster_name_id   = local.target_cluster_id
   resource_group_id = module.resource_group.resource_group_id
   admin             = true
+  config_dir        = "${path.module}/kubeconfig"
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
@@ -400,10 +453,30 @@ resource "kubernetes_stateful_set_v1" "source_app" {
         }
       }
       spec {
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 10000
+          run_as_group    = 10000
+          fs_group        = 10000
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+
         init_container {
           name    = "data-writer"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c"]
+
+          security_context {
+            run_as_non_root            = true
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+
           args = [
             <<-EOT
               if [ ! -f /data/backup-info.txt ]; then
@@ -420,12 +493,32 @@ resource "kubernetes_stateful_set_v1" "source_app" {
             name       = "data-storage"
             mount_path = "/data"
           }
+          resources {
+            requests = {
+              cpu    = "50m"
+              memory = "64Mi"
+            }
+            limits = {
+              cpu    = "250m"
+              memory = "256Mi"
+            }
+          }
         }
 
         container {
           name    = "app"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c", "echo 'App running'; sleep infinity"]
+
+          security_context {
+            run_as_non_root            = true
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+
           volume_mount {
             name       = "data-storage"
             mount_path = "/data"
@@ -454,16 +547,27 @@ resource "terraform_data" "wait_for_source_workload" {
   triggers_replace = {
     namespace   = local.source_namespace
     statefulset = kubernetes_stateful_set_v1.source_app.metadata[0].name
+  }
+
+  input = {
+    namespace   = local.source_namespace
+    statefulset = kubernetes_stateful_set_v1.source_app.metadata[0].name
     kubeconfig  = data.ibm_container_cluster_config.source_cluster_config.config_file_path
   }
 
+  lifecycle {
+    ignore_changes = [input]
+  }
+
   provisioner "local-exec" {
-    command = <<-EOT
-      export KUBECONFIG="${self.triggers_replace.kubeconfig}"
-      echo "Waiting for StatefulSet ${self.triggers_replace.statefulset} in namespace ${self.triggers_replace.namespace}..."
+    interpreter = ["/bin/bash", "-c"]
+    command     = <<-EOT
+      set -euo pipefail
+      export KUBECONFIG="${self.input.kubeconfig}"
+      echo "Waiting for StatefulSet ${self.input.statefulset} in namespace ${self.input.namespace}..."
       kubectl wait --for=jsonpath='{.status.readyReplicas}'=1 --timeout=300s \
-        statefulset/${self.triggers_replace.statefulset} \
-        -n ${self.triggers_replace.namespace}
+        statefulset/${self.input.statefulset} \
+        -n ${self.input.namespace}
       echo "StatefulSet is ready!"
     EOT
   }
@@ -605,10 +709,14 @@ module "source_backup_recovery" {
     }]
   }]
 
-  recovery_mode                    = var.recovery_mode
   target_cluster_id                = local.target_cluster_id
   target_cluster_resource_group_id = module.resource_group.resource_group_id
   recoveries                       = []
+
+  depends_on = [
+    terraform_data.wait_for_source_workload,
+    ibm_is_virtual_endpoint_gateway_ip.source_vpe,
+  ]
 }
 
 ##############################################################################
@@ -651,6 +759,11 @@ module "target_backup_recovery" {
   # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []
   recoveries        = []
+
+  depends_on = [
+    time_sleep.wait_clusters,
+    ibm_is_virtual_endpoint_gateway_ip.target_vpe,
+  ]
 }
 
 ##############################################################################
@@ -661,8 +774,8 @@ module "target_backup_recovery" {
 locals {
   source_vpe_name    = "${var.prefix}-source-vpe"
   target_vpe_name    = "${var.prefix}-target-vpe"
-  source_vpe_subnets = { for s in local.source_vpc_subnets : s.zone => s }
-  target_vpe_subnets = { for s in local.target_vpc_subnets : s.zone => s }
+  source_vpe_subnets = { for s in local.source_vpc_subnets : s.zone => s... }
+  target_vpe_subnets = { for s in local.target_vpc_subnets : s.zone => s... }
   brs_instance_crn   = module.brs_instance.brs_instance_crn
 }
 
@@ -671,6 +784,7 @@ data "ibm_is_security_group" "source_kube_vpeg_sg" {
 
   depends_on = [
     ibm_container_vpc_cluster.source_cluster,
+    data.ibm_container_vpc_cluster.source_cluster_data,
   ]
 }
 
@@ -679,12 +793,13 @@ data "ibm_is_security_group" "target_kube_vpeg_sg" {
 
   depends_on = [
     ibm_container_vpc_cluster.target_cluster,
+    data.ibm_container_vpc_cluster.target_cluster_data,
   ]
 }
 
 locals {
-  source_vpe_subnets_list = values(local.source_vpe_subnets)
-  target_vpe_subnets_list = values(local.target_vpe_subnets)
+  source_vpe_subnets_list = [for v in values(local.source_vpe_subnets) : v[0]]
+  target_vpe_subnets_list = [for v in values(local.target_vpe_subnets) : v[0]]
 }
 
 resource "ibm_is_subnet_reserved_ip" "source_vpe" {
@@ -707,7 +822,6 @@ resource "ibm_is_virtual_endpoint_gateway" "source_vpe" {
   }
 
   depends_on = [
-    module.source_backup_recovery,
     ibm_is_subnet_reserved_ip.source_vpe,
   ]
 }
@@ -739,8 +853,6 @@ resource "ibm_is_virtual_endpoint_gateway" "target_vpe" {
   }
 
   depends_on = [
-    module.source_backup_recovery,
-    module.target_backup_recovery,
     ibm_is_subnet_reserved_ip.target_vpe,
   ]
 }
@@ -768,13 +880,17 @@ resource "time_sleep" "wait_for_target_registration" {
 resource "terraform_data" "wait_for_source_backup" {
   count = var.enable_recovery ? 1 : 0
 
+  triggers_replace = {
+    protection_group_id = module.source_backup_recovery.protection_group_ids["${var.prefix}-source-pg"]
+  }
+
   depends_on = [
     module.source_backup_recovery,
     time_sleep.wait_for_target_registration,
   ]
 
   input = {
-    url                   = "https://${module.brs_instance.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com"
+    url                   = module.source_backup_recovery.brs_instance_url
     tenant                = module.brs_instance.tenant_id
     endpoint_type         = "public"
     instance_id           = module.brs_instance.brs_instance_guid
@@ -786,7 +902,7 @@ resource "terraform_data" "wait_for_source_backup" {
   }
 
   provisioner "local-exec" {
-    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' '${self.input.protection_group_id}' '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /tmp/backup_snapshot_${self.input.instance_id}.json"
+    command     = "${path.module}/../../scripts/wait_for_backup_run.sh '${self.input.url}' '${self.input.tenant}' '${self.input.endpoint_type}' '${self.input.instance_id}' '${self.input.protection_group_id}' '${self.input.timeout_minutes}' '${self.input.poll_interval_seconds}' '${self.input.binaries_path}' > /tmp/backup_snapshot_${self.id}.json"
     interpreter = ["/bin/bash", "-c"]
     environment = {
       IBMCLOUD_API_KEY = self.input.api_key # pragma: allowlist secret
@@ -794,10 +910,17 @@ resource "terraform_data" "wait_for_source_backup" {
   }
 }
 
-data "local_file" "snapshot_info" {
+resource "terraform_data" "backup_run_result" {
   count = var.enable_recovery ? 1 : 0
 
-  filename   = "/tmp/backup_snapshot_${module.brs_instance.brs_instance_guid}.json"
+  triggers_replace = [terraform_data.wait_for_source_backup[0].id]
+
+  input = try(jsondecode(file("/tmp/backup_snapshot_${terraform_data.wait_for_source_backup[0].id}.json")), null)
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+
   depends_on = [terraform_data.wait_for_source_backup]
 }
 
@@ -805,8 +928,13 @@ data "local_file" "snapshot_info" {
 resource "terraform_data" "cross_cluster_recovery" {
   count = var.enable_recovery ? 1 : 0
 
+  triggers_replace = {
+    wait_for_backup     = terraform_data.wait_for_source_backup[0].id
+    target_registration = module.target_backup_recovery.source_registration_id
+  }
+
   input = {
-    url              = "https://${module.brs_instance.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com"
+    url              = module.source_backup_recovery.brs_instance_url
     tenant           = module.brs_instance.tenant_id
     endpoint_type    = "public"
     instance_id      = module.brs_instance.brs_instance_guid
@@ -843,5 +971,6 @@ resource "terraform_data" "cross_cluster_recovery" {
     module.source_backup_recovery,
     module.target_backup_recovery,
     terraform_data.wait_for_source_backup,
+    terraform_data.backup_run_result,
   ]
 }

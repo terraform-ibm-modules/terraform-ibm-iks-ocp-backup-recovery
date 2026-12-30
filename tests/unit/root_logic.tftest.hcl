@@ -119,13 +119,22 @@ mock_provider "ibm" {
     defaults = {
       runs = [
         {
-          id     = "run-001"
-          status = "Succeeded"
+          id = "run-001"
           local_backup_info = [
             {
-              snapshot_info = [
+              status = "Succeeded"
+            }
+          ]
+          objects = [
+            {
+              archival_info = [
                 {
-                  snapshot_id = "snap-latest-001"
+                  archival_target_results = [
+                    {
+                      status      = "Succeeded"
+                      snapshot_id = "snap-cad-001"
+                    }
+                  ]
                 }
               ]
             }
@@ -267,6 +276,7 @@ run "classic_worker_pool_flavor_and_storage_classes" {
     connection_env_type   = "kIksClassic"
     dsc_replicas          = 5
     dsc_worker_pool_zones = 2
+    dsc_storage_class     = "ibmc-file-gold-gid"
   }
 
   assert {
@@ -1386,6 +1396,7 @@ run "vpc_worker_pool_prefers_default_over_dsc_pool" {
   }
 
   variables {
+    dsc_replicas          = 3
     dsc_worker_pool_zones = 3
   }
 
@@ -1420,6 +1431,7 @@ run "vpc_worker_pool_skips_dsc_pool_when_no_default" {
   }
 
   variables {
+    dsc_replicas          = 3
     dsc_worker_pool_zones = 3
   }
 
@@ -1459,7 +1471,9 @@ run "classic_worker_pool_skips_brs_dsc_zone_pool" {
   variables {
     connection_env_type   = "kIksClassic"
     kube_type             = "kubernetes"
+    dsc_replicas          = 2
     dsc_worker_pool_zones = 2
+    dsc_storage_class     = "ibmc-file-gold-gid"
   }
 
   assert {
@@ -1624,5 +1638,93 @@ run "private_brs_endpoint_wired_to_wait_resources" {
       terraform_data.wait_for_source_discovery[0].input.brs_endpoint == "11111111-2222-3333-4444-555555555555.private.us-south.backup-recovery.cloud.ibm.com"
     )
     error_message = "Expected brs_source_deregistration_wait and wait_for_source_discovery to use local.backup_recovery_instance_url (private endpoint)."
+  }
+}
+
+# 37. Explicit snapshot_id recovery passes precondition even when protection_groups is empty
+run "explicit_snapshot_id_recovery_with_empty_protection_groups" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    enable_auto_protect = false
+    protection_groups   = []
+    recoveries = [
+      {
+        name                 = "explicit-snap-recovery"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "explicit-snap-999" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              objects = [{ snapshot_id = "explicit-snap-999" }]
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  assert {
+    condition     = contains(keys(ibm_backup_recovery.recover_snapshot), "explicit-snap-recovery") && length(time_sleep.wait_for_pg_registration) == 0
+    error_message = "Expected explicit snapshot_id recovery to plan cleanly without protection_groups or wait_for_pg_registration."
+  }
+}
+
+# 39. Split-stage custom mode without registration or PGs does not crash cluster_brs_tag or backup_runs, and wires install_destroy_dependencies
+run "split_stage_custom_safe_gating_and_destroy_installer" {
+  command = plan
+
+  variables {
+    execution_stage            = "custom"
+    enable_brs_registration    = false
+    enable_protection_groups   = false
+    enable_backup_and_recovery = true
+    deployment_mode            = "full_backup_recovery"
+    add_cluster_tags           = true
+    protection_groups = [
+      {
+        name        = "external-pg"
+        policy_name = "Basic"
+        objects     = [{ name = "app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition     = length(terraform_data.trigger_backup_run) == 0 && length(terraform_data.wait_for_backup_run) == 0 && length(terraform_data.install_destroy_dependencies) == 1
+    error_message = "Expected trigger/wait_for_backup_run to be skipped when enable_protection_groups = false and install_destroy_dependencies to be created."
+  }
+}
+
+# 39. Recovery mode backup_runs data source wiring & v2.12.0 schema check
+run "backup_runs_summary_and_schema_wiring" {
+  command = plan
+
+  variables {
+    deployment_mode     = "full_backup_recovery"
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "cad-pg"
+        policy_name = "Basic"
+        objects     = [{ name = "app-ns" }]
+      }
+    ]
+  }
+
+  assert {
+    condition = (
+      length(data.ibm_backup_recovery_protection_group_runs.backup_runs) == 1 &&
+      data.ibm_backup_recovery_protection_group_runs.backup_runs["cad-pg"].include_object_details == true &&
+      tolist(data.ibm_backup_recovery_protection_group_runs.backup_runs["cad-pg"].archival_run_status) == tolist(["Succeeded", "SucceededWithWarning"])
+    )
+    error_message = "Expected backup_runs data source to request object details and archival run statuses."
+  }
+
+  assert {
+    condition     = output.backup_runs_summary["cad-pg"].polled_backup_ready == true && contains(keys(output.latest_snapshots), "cad-pg")
+    error_message = "Expected backup_runs_summary and latest_snapshots to be wired for cad-pg."
   }
 }

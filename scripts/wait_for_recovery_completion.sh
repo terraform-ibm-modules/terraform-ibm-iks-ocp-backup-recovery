@@ -53,6 +53,7 @@ token_refresh_threshold=3300  # Refresh before 60-minute IAM token expiry
 
 TIMEOUT_SECONDS=$((TIMEOUT_MINUTES * 60))
 deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+consecutive_401=0
 
 while [ "$(date +%s)" -lt "$deadline" ]; do
   now=$(date +%s)
@@ -81,6 +82,21 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 
   vlog "GET /v2/data-protect/recoveries/${API_RECOVERY_ID} → HTTP ${http_code}" "${body}"
 
+  if [[ "$http_code" -eq 401 ]]; then
+    consecutive_401=$((consecutive_401 + 1))
+    if (( consecutive_401 >= 3 )); then
+      echo "Recovery Status API Error: Received ${consecutive_401} consecutive HTTP 401 responses — aborting." >&2
+      exit 1
+    fi
+    echo "Recovery Status API Error: Received HTTP 401 — refreshing IAM token (attempt ${consecutive_401}/3)..." >&2
+    unset IAM_TOKEN
+    IAM_TOKEN=$(get_iam_token "${API_KEY}" "${ENDPOINT_TYPE}")
+    export IAM_TOKEN
+    token_obtained_at=$(date +%s)
+    sleep 2
+    continue
+  fi
+
   # HTTP 000 (curl connection failure) and 429/502/503/504 are transient errors — retry.
   if [[ "$http_code" -eq 0 || "$http_code" -eq 429 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
     echo "Recovery Status API Error: Received transient HTTP $http_code — will retry" >&2
@@ -93,6 +109,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     echo "Response: $body" >&2
     exit 1
   fi
+  consecutive_401=0
 
   # Extract status from response
   status=$(echo "$body" | jq -r '.status // empty' 2>/dev/null || echo "")

@@ -490,6 +490,18 @@ variable "brs_endpoint_type" {
   }
 }
 
+variable "brs_service_endpoints" {
+  type        = string
+  description = "Types of service endpoints to enable when creating a new Backup and Recovery Service instance (`public`, `private`, or `public-and-private`). Ignored when using an existing BRS instance."
+  default     = "public-and-private"
+  nullable    = false
+
+  validation {
+    condition     = contains(["public", "private", "public-and-private"], var.brs_service_endpoints)
+    error_message = "`brs_service_endpoints` must be 'public', 'private', or 'public-and-private'."
+  }
+}
+
 variable "datamover_service_type" {
   type        = string
   description = "Service type used for datamover communication during source registration. Allowed values are `kHostPort` (default, recommended), `kNodePort`, `kLoadBalancer` and `kClusterIp`."
@@ -1089,7 +1101,7 @@ variable "recovery_wait_timeout_minutes" {
   nullable    = false
 
   validation {
-    condition     = var.recovery_wait_timeout_minutes > 0 && var.recovery_wait_timeout_minutes <= 120
+    condition     = var.recovery_wait_timeout_minutes >= 1 && var.recovery_wait_timeout_minutes <= 120
     error_message = "`recovery_wait_timeout_minutes` must be between 1 and 120 minutes."
   }
 }

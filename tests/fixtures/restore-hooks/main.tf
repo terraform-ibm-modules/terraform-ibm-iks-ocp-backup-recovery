@@ -58,7 +58,7 @@ module "backup_recovery" {
   resolved_policy_ids          = module.brs_instance.resolved_policy_ids
   brs_connector_metadata       = module.brs_instance.brs_connector_metadata
   enable_auto_protect          = false
-  deployment_mode              = length(var.recoveries) > 0 ? "full_backup_recovery" : "backup_only"
+  deployment_mode              = "full_backup_recovery"
   protection_groups = [
     {
       name                  = "${var.prefix}-rh-pg"

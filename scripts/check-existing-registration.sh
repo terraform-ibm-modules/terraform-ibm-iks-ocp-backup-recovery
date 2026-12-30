@@ -20,6 +20,10 @@
 
 set -euo pipefail
 
+if [[ ":${PATH}:" != *":${BINARIES_PATH:-/tmp}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH:-/tmp}"
+fi
+
 echo "Checking cluster for existing BRS agent namespaces..."
 
 # Find all namespaces matching brs-backup-agent-

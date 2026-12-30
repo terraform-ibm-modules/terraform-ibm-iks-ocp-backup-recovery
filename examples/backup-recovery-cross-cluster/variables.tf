@@ -14,8 +14,8 @@ variable "prefix" {
   default     = "bkp-rcv"
 
   validation {
-    condition     = can(regex("^([A-Za-z]|[A-Za-z][-a-z0-9]*[a-z0-9])$", var.prefix))
-    error_message = "Prefix must begin and end with a letter and contain only letters, numbers, and hyphens."
+    condition     = can(regex("^([a-z]|[a-z][-a-z0-9]*[a-z0-9])$", var.prefix))
+    error_message = "Prefix must begin with a lowercase letter, end with a lowercase letter or digit, and contain only lowercase letters, numbers, and hyphens."
   }
 }
 
@@ -107,17 +107,6 @@ variable "enable_recovery" {
   description = "Set to true to trigger a cross-cluster recovery automatically after the first backup run completes. Useful for a single-shot backup+restore test in one apply."
   type        = bool
   default     = false
-}
-
-variable "recovery_mode" {
-  description = "Recovery mode: 'same-cluster' to restore within the source cluster, 'cross-cluster' to restore to the target cluster."
-  type        = string
-  default     = "cross-cluster"
-
-  validation {
-    condition     = contains(["same-cluster", "cross-cluster"], var.recovery_mode)
-    error_message = "recovery_mode must be either 'same-cluster' or 'cross-cluster'."
-  }
 }
 
 
