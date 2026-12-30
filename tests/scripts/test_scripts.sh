@@ -2004,6 +2004,29 @@ if grep -q "already deleted" <<< "$C404_OUT" && [[ ! -s "$SLEEP_LOG" ]]; then
 else
   fail "cancel_pg_runs 404 did not short-circuit cleanly: out='${C404_OUT}' sleeps='$(cat "$SLEEP_LOG" 2>/dev/null || true)'"
 fi
+
+# Transient 503 whose IDs contain "404" must NOT false-match as HTTP 404
+: > "$SLEEP_LOG"
+cat > "$MOCK_DIR/ibmcloud" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "login "*|"backup-recovery config set"*) exit 0 ;;
+  "backup-recovery protection-group get"*) echo "HTTP 503: transient failure for pg-240404 req-a404f2" >&2; exit 1 ;;
+  "backup-recovery protection-group-run list"*) printf '{"runs":[]}\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+export IBMCLOUD_API_KEY="test" # pragma: allowlist secret
+rc=0
+C503_OUT=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/cancel_pg_runs.sh" us-south tenant/ "tenant/::pg-240404" "https://inst.us-south.backup-recovery.cloud.ibm.com" 2>&1) || rc=$?
+unset IBMCLOUD_API_KEY
+assert_eq "cancel_pg_runs transient 503 with 404-substring ID exits 0" "0" "$rc"
+if ! grep -q "already deleted" <<< "$C503_OUT" && [[ -s "$SLEEP_LOG" ]]; then
+  pass "cancel_pg_runs does not false-match 404 inside PG or request IDs"
+else
+  fail "cancel_pg_runs false-matched 404 substring: out='${C503_OUT}' sleeps='$(cat "$SLEEP_LOG" 2>/dev/null || true)'"
+fi
 rm -rf "$MOCK_DIR"
 
 # wait_for_backup_run HTTP 500 retry + RETRY_PREEXISTING_FAILED_RUN HTTP 400 conflict recovery

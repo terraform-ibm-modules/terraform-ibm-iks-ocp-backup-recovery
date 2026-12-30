@@ -104,7 +104,7 @@ pg_pause() {
     --output json -q 2>"${err_file}"); then
     pg_err=$(cat "${err_file}" 2>/dev/null || true)
     rm -f "${err_file}"
-    if echo "${pg_err} ${pg_json}" | grep -qiE "404|not found|does not exist"; then
+    if echo "${pg_err} ${pg_json}" | grep -qEi 'not found|does not exist|(^|[^0-9a-fA-F])404([^0-9a-fA-F]|$)'; then
       echo "Protection group ${API_PG_ID} not found (404) — skipping pause and cancellation." >&2
       PG_NOT_FOUND=1
       return 0
@@ -115,6 +115,13 @@ pg_pause() {
   fi
   rm -f "${err_file}"
   vlog "protection-group get" "${pg_json}"
+
+  # Guard against a 404 JSON payload returned with exit code 0.
+  if echo "${pg_json}" | jq -e '.statusCode == 404' >/dev/null 2>&1; then
+    echo "Protection group ${API_PG_ID} not found (404) — skipping pause and cancellation." >&2
+    PG_NOT_FOUND=1
+    return 0
+  fi
 
   if ! echo "$pg_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
     echo "Non-JSON response from protection-group get; skipping pause." >&2
