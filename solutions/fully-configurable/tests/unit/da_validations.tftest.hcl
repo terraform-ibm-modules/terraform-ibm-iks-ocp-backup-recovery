@@ -1180,9 +1180,64 @@ run "default_endpoint_type_selects_public_when_available" {
     condition = (
       var.source_cluster_config_endpoint_type == "default" &&
       var.target_cluster_config_endpoint_type == "default" &&
-      local.source_cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000"
+      local.source_cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000" &&
+      local.source_cluster_registration_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
     )
-    error_message = "Expected DA source/target endpoint types to default to 'default' and resolve public endpoint when available."
+    error_message = "Expected DA default endpoint type to resolve public endpoint for kubectl and private endpoint for BRS registration."
+  }
+}
+
+run "cross_cluster_default_endpoint_decouples_registration_from_kubectl" {
+  command = plan
+
+  variables {
+    deployment_mode                  = "full_backup_recovery"
+    recovery_type                    = "cross-cluster"
+    target_cluster_id                = "mock-target-cluster-id"
+    target_cluster_resource_group_id = "mock-resource-group-id"
+  }
+
+  assert {
+    condition = (
+      local.source_cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000" &&
+      local.source_cluster_registration_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000" &&
+      local.target_cluster_endpoint == "https://c200.us-east.containers.cloud.ibm.com:30000" &&
+      local.target_cluster_registration_endpoint == "https://c200.private.us-east.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected cross-cluster DA default mode to use public endpoints for kubectl and private endpoints for BRS registration on both source and target."
+  }
+}
+
+run "registration_endpoint_falls_back_to_public_when_private_disabled" {
+  command = plan
+
+  override_data {
+    target = data.ibm_container_vpc_cluster.vpc_cluster
+    values = {
+      id                           = "mock-cluster-id"
+      crn                          = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-cluster-id::"
+      public_service_endpoint_url  = "https://c100.us-south.containers.cloud.ibm.com:30000"
+      private_service_endpoint_url = ""
+      private_service_endpoint     = false
+      worker_pools = [
+        {
+          name = "default"
+          zones = [
+            {
+              name = "us-south-1"
+              subnets = [
+                { id = "0717-mock-subnet-1" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+
+  assert {
+    condition     = local.source_cluster_registration_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected source_cluster_registration_endpoint to fall back to public_service_endpoint_url when private_service_endpoint is disabled."
   }
 }
 

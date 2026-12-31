@@ -18,7 +18,17 @@ locals {
   # the private service endpoint URL.
   source_cluster_private_endpoint_url = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url, null)
   source_cluster_public_endpoint_url  = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].public_service_endpoint_url, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url, null)
+  source_cluster_private_available    = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].private_service_endpoint, true) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint, true)
   source_cluster_endpoint = var.source_cluster_config_endpoint_type != "default" ? (
+    try(coalesce(local.source_cluster_private_endpoint_url, local.source_cluster_public_endpoint_url), null)
+    ) : (
+    try(coalesce(local.source_cluster_public_endpoint_url, local.source_cluster_private_endpoint_url), null)
+  )
+  # Endpoint registered with BRS for the in-cluster DSC pod — always prefer
+  # private_service_endpoint_url (when enabled) so DSC reaches the local cluster
+  # API over VPC private routing even when Outbound Traffic Protection blocks
+  # public egress from worker pods.
+  source_cluster_registration_endpoint = local.source_cluster_private_available != false ? (
     try(coalesce(local.source_cluster_private_endpoint_url, local.source_cluster_public_endpoint_url), null)
     ) : (
     try(coalesce(local.source_cluster_public_endpoint_url, local.source_cluster_private_endpoint_url), null)
@@ -26,7 +36,13 @@ locals {
 
   target_cluster_private_endpoint_url = try(data.ibm_container_vpc_cluster.target_cluster[0].private_service_endpoint_url, null)
   target_cluster_public_endpoint_url  = try(data.ibm_container_vpc_cluster.target_cluster[0].public_service_endpoint_url, null)
+  target_cluster_private_available    = try(data.ibm_container_vpc_cluster.target_cluster[0].private_service_endpoint, true)
   target_cluster_endpoint = var.target_cluster_config_endpoint_type != "default" ? (
+    try(coalesce(local.target_cluster_private_endpoint_url, local.target_cluster_public_endpoint_url), null)
+    ) : (
+    try(coalesce(local.target_cluster_public_endpoint_url, local.target_cluster_private_endpoint_url), null)
+  )
+  target_cluster_registration_endpoint = local.target_cluster_private_available != false ? (
     try(coalesce(local.target_cluster_private_endpoint_url, local.target_cluster_public_endpoint_url), null)
     ) : (
     try(coalesce(local.target_cluster_public_endpoint_url, local.target_cluster_private_endpoint_url), null)
@@ -218,7 +234,8 @@ module "protect_cluster" {
   install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.source_cluster_id
   cluster_crn                  = local.is_classic ? try(data.ibm_container_cluster.classic_cluster[0].crn, null) : try(data.ibm_container_vpc_cluster.vpc_cluster[0].crn, null)
-  cluster_endpoint             = local.source_cluster_endpoint
+  cluster_endpoint             = local.source_cluster_registration_endpoint
+  kubectl_cluster_endpoint     = local.source_cluster_endpoint
   cluster_resource_group_id    = var.source_cluster_resource_group_id
   cluster_config_endpoint_type = var.source_cluster_config_endpoint_type
   # ibm_resource_tag runs under the BRS-account provider, which cannot tag
@@ -578,7 +595,8 @@ module "target_cluster_registration" {
   install_required_binaries    = var.install_required_binaries
   cluster_id                   = var.target_cluster_id
   cluster_crn                  = try(data.ibm_container_vpc_cluster.target_cluster[0].crn, null)
-  cluster_endpoint             = local.target_cluster_endpoint
+  cluster_endpoint             = local.target_cluster_registration_endpoint
+  kubectl_cluster_endpoint     = local.target_cluster_endpoint
   cluster_resource_group_id    = var.target_cluster_resource_group_id
   cluster_config_endpoint_type = var.target_cluster_config_endpoint_type
   # ibm_resource_tag runs under the BRS-account provider, which cannot tag

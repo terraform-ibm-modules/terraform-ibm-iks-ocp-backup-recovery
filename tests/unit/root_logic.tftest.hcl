@@ -1576,8 +1576,8 @@ run "default_endpoint_type_falls_back_to_private_on_private_only_cluster" {
   }
 
   assert {
-    condition     = local.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
-    error_message = "Expected default cluster_config_endpoint_type to fall back to private_service_endpoint_url when public_service_endpoint_url is empty."
+    condition     = local.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000" && local.cluster_kubectl_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    error_message = "Expected default cluster_config_endpoint_type to fall back to private_service_endpoint_url for both registration and kubectl when public_service_endpoint_url is empty."
   }
 
   assert {
@@ -1726,5 +1726,61 @@ run "backup_runs_summary_and_schema_wiring" {
   assert {
     condition     = output.backup_runs_summary["cad-pg"].polled_backup_ready == true && contains(keys(output.latest_snapshots), "cad-pg")
     error_message = "Expected backup_runs_summary and latest_snapshots to be wired for cad-pg."
+  }
+}
+
+# 40. Private BRS registration endpoint is decoupled from default kubectl endpoint
+run "private_registration_decoupled_from_default_kubectl_endpoint" {
+  command = plan
+
+  variables {
+    use_private_cluster_endpoint = true
+    cluster_config_endpoint_type = "default"
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000" &&
+      terraform_data.brs_source_deregistration_wait[0].input.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected BRS source_registration and deregistration waiter to use private cluster endpoint when use_private_cluster_endpoint is true."
+  }
+
+  assert {
+    condition = (
+      terraform_data.patch_datamover_tolerations[0].input.cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000" &&
+      terraform_data.wait_before_helm_destroy[0].input.cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected kubectl provisioners (patch_datamover_tolerations, wait_before_helm_destroy) to use public endpoint under cluster_config_endpoint_type = 'default'."
+  }
+}
+
+# 41. Explicit kubectl_cluster_endpoint override in brs_management stage
+run "brs_management_kubectl_cluster_endpoint_override" {
+  command = plan
+
+  variables {
+    execution_stage          = "brs_management"
+    cluster_endpoint         = "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    kubectl_cluster_endpoint = "https://c100.us-south.containers.cloud.ibm.com:30000"
+    cluster_crn              = "crn:v1:bluemix:public:containers-kubernetes:us-south:a/0123456789abcdef0123456789abcdef:mock-vpc-cluster-id::"
+    brsagent_token           = "test"
+    add_cluster_tags         = false
+  }
+
+  assert {
+    condition = (
+      ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000" &&
+      terraform_data.brs_source_deregistration_wait[0].input.cluster_endpoint == "https://c100.private.us-south.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected brs_management source_registration and deregistration waiter to use cluster_endpoint (private)."
+  }
+
+  assert {
+    condition = (
+      terraform_data.patch_datamover_tolerations[0].input.cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000" &&
+      terraform_data.wait_before_helm_destroy[0].input.cluster_endpoint == "https://c100.us-south.containers.cloud.ibm.com:30000"
+    )
+    error_message = "Expected brs_management kubectl provisioners to use explicit kubectl_cluster_endpoint (public)."
   }
 }

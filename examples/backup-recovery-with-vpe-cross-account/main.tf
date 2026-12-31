@@ -41,10 +41,11 @@ locals {
   # cluster_endpoint / cluster_crn: resolved from whichever source-account data
   # source or resource is active. Falls back to the private endpoint when the
   # public endpoint is empty (private-only cluster) or when private is requested.
-  cluster_public_endpoint  = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
-  cluster_private_endpoint = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].private_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url
-  cluster_endpoint         = (var.cluster_config_endpoint_type != "default" || local.cluster_public_endpoint == "") ? local.cluster_private_endpoint : local.cluster_public_endpoint
-  cluster_crn              = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
+  cluster_public_endpoint       = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
+  cluster_private_endpoint      = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].private_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url
+  cluster_endpoint              = (var.cluster_config_endpoint_type != "default" || local.cluster_public_endpoint == "") ? local.cluster_private_endpoint : local.cluster_public_endpoint
+  cluster_registration_endpoint = try(coalesce(local.cluster_private_endpoint, local.cluster_public_endpoint), null)
+  cluster_crn                   = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
 
   # vpc_id / vpc_subnets: used by ibm_is_virtual_endpoint_gateway.brs_vpe and
   # data.ibm_is_security_group.kube_vpeg_sg.
@@ -389,8 +390,9 @@ module "backup_recovery" {
 
   # Supply cluster attributes directly so the root module does not attempt a
   # cross-account cluster lookup (which would 404 with the target-account provider).
-  cluster_endpoint = local.cluster_endpoint
-  cluster_crn      = local.cluster_crn
+  cluster_endpoint         = local.cluster_registration_endpoint
+  kubectl_cluster_endpoint = local.cluster_endpoint
+  cluster_crn              = local.cluster_crn
 
   # ---- BRS prerequisite inputs (from module.brs_instance — target account) ----
   # Use public endpoint so Terraform (CI/workstation) can reach the BRS API.

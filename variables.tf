@@ -65,6 +65,12 @@ variable "cluster_endpoint" {
   default     = null
 }
 
+variable "kubectl_cluster_endpoint" {
+  description = "Optional cluster API endpoint URL used by Terraform runner `kubectl` provisioners (`patch_datamover_tolerations`, `wait_before_helm_destroy`) when `KUBECONFIG` is unavailable (e.g. `execution_stage = \"brs_management\"`). Allows registering the cluster with BRS via its private endpoint (`cluster_endpoint`) while the external Terraform runner reaches the cluster via its public endpoint. When null (default), falls back to the endpoint resolved from `cluster_config_endpoint_type` (or `cluster_endpoint` if supplied)."
+  type        = string
+  default     = null
+}
+
 variable "cluster_crn" {
   description = "The CRN of the cluster. When provided, the `ibm_container_vpc_cluster` / `ibm_container_cluster` data source is not queried for the CRN. Required alongside `cluster_endpoint` when running `execution_stage = \"brs_management\"` with a provider that cannot access the source cluster (e.g. cross-account deployments)."
   type        = string

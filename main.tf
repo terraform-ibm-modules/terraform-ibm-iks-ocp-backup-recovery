@@ -42,6 +42,11 @@ locals {
     ? try(coalesce(local.cluster_private_endpoint_url, local.cluster_public_endpoint_url), null)
     : try(coalesce(local.cluster_public_endpoint_url, local.cluster_private_endpoint_url), null)
   )
+  cluster_kubectl_endpoint = var.kubectl_cluster_endpoint != null ? var.kubectl_cluster_endpoint : (
+    var.cluster_config_endpoint_type != "default"
+    ? try(coalesce(local.cluster_private_endpoint_url, local.cluster_public_endpoint_url, var.cluster_endpoint), null)
+    : try(coalesce(local.cluster_public_endpoint_url, local.cluster_private_endpoint_url, var.cluster_endpoint), null)
+  )
 }
 
 ##############################################################################
@@ -974,7 +979,7 @@ resource "terraform_data" "wait_before_helm_destroy" {
     cluster_resource_group_id    = var.cluster_resource_group_id
     cluster_config_endpoint_type = local.cluster_config_endpoint_type_effective
     cluster_region               = local.cluster_region
-    cluster_endpoint             = try(coalesce(local.cluster_endpoint), "")
+    cluster_endpoint             = try(coalesce(local.cluster_kubectl_endpoint), "")
     cluster_token                = sensitive(try(chomp(kubernetes_secret_v1.brsagent_token[0].data["token"]), chomp(var.brsagent_token), ""))
     ibmcloud_api_key             = sensitive(var.ibmcloud_api_key)
   }
@@ -1070,7 +1075,7 @@ resource "terraform_data" "patch_datamover_tolerations" {
 
   input = {
     kubeconfig_path  = try(data.ibm_container_cluster_config.cluster_config[0].config_file_path, "")
-    cluster_endpoint = local.cluster_endpoint
+    cluster_endpoint = local.cluster_kubectl_endpoint
     ca_certificate   = try(data.ibm_container_cluster_config.cluster_config[0].ca_certificate, "")
     token            = sensitive(try(chomp(kubernetes_secret_v1.brsagent_token[0].data["token"]), chomp(var.brsagent_token), ""))
     tolerations_json = jsonencode(var.datamover_tolerations)
