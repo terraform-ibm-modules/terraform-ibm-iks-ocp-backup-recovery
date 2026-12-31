@@ -1267,8 +1267,12 @@ func TestRunFullyConfigurableTaintedNodesDatamover(t *testing.T) {
 	options.TerraformVars = vars
 
 	options.PostApplyHook = failOnHookErr(t, func(_ *testschematic.TestSchematicOptions) error {
-		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
-		dsNS := strings.TrimSpace(string(dsNSOut))
+		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "--field-selector=metadata.name=cohesity-dm", "-o", "jsonpath={.items[*].metadata.namespace}").CombinedOutput()
+		dsNSFields := strings.Fields(string(dsNSOut))
+		dsNS := ""
+		if len(dsNSFields) > 0 {
+			dsNS = dsNSFields[0]
+		}
 		if err != nil || dsNS == "" {
 			return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
 		}
@@ -1415,8 +1419,12 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 					}
 				}
 				// Verify on-cluster datamover DaemonSet/Service wiring in brs-backup-agent-*.
-				dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
-				dsNS := strings.TrimSpace(string(dsNSOut))
+				dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "--field-selector=metadata.name=cohesity-dm", "-o", "jsonpath={.items[*].metadata.namespace}").CombinedOutput()
+				dsNSFields := strings.Fields(string(dsNSOut))
+				dsNS := ""
+				if len(dsNSFields) > 0 {
+					dsNS = dsNSFields[0]
+				}
 				if err != nil || dsNS == "" {
 					return fmt.Errorf("cohesity-dm DaemonSet not found on cluster: %q (err=%v)", dsNS, err)
 				}
@@ -1999,8 +2007,12 @@ func TestRunFullyConfigurableCustomImagesAndChartURI(t *testing.T) {
 		if !strings.Contains(string(helmOut), "7.3.13-release-20261002-46146703") {
 			return fmt.Errorf("expected pinned Helm chart version 7.3.13-release-20261002-46146703 in %s, got: %s", dscNS, string(helmOut))
 		}
-		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "-l", "name=cohesity-dm", "-o", "jsonpath={.items[0].metadata.namespace}").CombinedOutput()
-		dsNS := strings.TrimSpace(string(dsNSOut))
+		dsNSOut, err := kubectlCmd(kubeconfig, "get", "ds", "-A", "--field-selector=metadata.name=cohesity-dm", "-o", "jsonpath={.items[*].metadata.namespace}").CombinedOutput()
+		dsNSFields := strings.Fields(string(dsNSOut))
+		dsNS := ""
+		if len(dsNSFields) > 0 {
+			dsNS = dsNSFields[0]
+		}
 		if err != nil || dsNS == "" {
 			return fmt.Errorf("cohesity-dm namespace not found: %q (err=%v)", dsNS, err)
 		}

@@ -91,22 +91,32 @@ run_kubectl() {
 
 echo "=== Searching for cohesity-dm DaemonSet... ==="
 AGENT_NS=""
-WAIT_ATTEMPTS="${DATAMOVER_WAIT_ATTEMPTS:-30}"
+LAST_KUBECTL_ERR=""
+KUBECTL_ERR_FILE="${TMP_WORK_DIR}/kubectl.err"
+WAIT_ATTEMPTS="${DATAMOVER_WAIT_ATTEMPTS:-60}"
 WAIT_INTERVAL="${DATAMOVER_WAIT_INTERVAL:-2}"
 for _ in $(seq 1 "${WAIT_ATTEMPTS}"); do
-  AGENT_NS=$(run_kubectl get ds -A -l name=cohesity-dm -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)
-  if [ -n "${AGENT_NS}" ]; then
-    break
+  if DS_NS_OUT=$(run_kubectl get ds -A --field-selector=metadata.name=cohesity-dm -o jsonpath='{.items[*].metadata.namespace}' 2>"${KUBECTL_ERR_FILE}"); then
+    AGENT_NS=$(printf '%s\n' "${DS_NS_OUT}" | awk '{print $1}')
+    LAST_KUBECTL_ERR=""
+    if [ -n "${AGENT_NS}" ]; then
+      break
+    fi
+  else
+    LAST_KUBECTL_ERR=$(cat "${KUBECTL_ERR_FILE}" 2>/dev/null || true)
   fi
   sleep "${WAIT_INTERVAL}"
 done
 
 if [ -z "${AGENT_NS}" ]; then
+  if [ -n "${LAST_KUBECTL_ERR}" ]; then
+    echo "Last kubectl error: ${LAST_KUBECTL_ERR}" >&2
+  fi
   if [ "${ALLOW_MISSING_DATAMOVER:-false}" = "true" ]; then
-    echo "WARNING: cohesity-dm DaemonSet not found in cluster after 60s; skipping (ALLOW_MISSING_DATAMOVER=true)." >&2
+    echo "WARNING: cohesity-dm DaemonSet not found in cluster after $((WAIT_ATTEMPTS * WAIT_INTERVAL))s; skipping (ALLOW_MISSING_DATAMOVER=true)." >&2
     exit 0
   fi
-  echo "ERROR: cohesity-dm DaemonSet not found in cluster after 60s; cannot apply datamover_tolerations." >&2
+  echo "ERROR: cohesity-dm DaemonSet not found in cluster after $((WAIT_ATTEMPTS * WAIT_INTERVAL))s; cannot apply datamover_tolerations." >&2
   exit 1
 fi
 

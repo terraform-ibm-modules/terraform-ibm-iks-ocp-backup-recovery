@@ -61,13 +61,11 @@ init_isolated_ibmcloud_home
 
 echo "Authenticating via ibmcloud CLI..." >&2
 export IBMCLOUD_API_KEY
-login_args=(-r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q)
-if [ -n "${IBMCLOUD_API_ENDPOINT:-}" ]; then
-  login_args+=(-a "${IBMCLOUD_API_ENDPOINT}")
-elif [ "${PROVIDER_VISIBILITY:-}" = "private" ]; then
-  login_args+=(-a "private.cloud.ibm.com")
+want_private="false"
+if [ "${PROVIDER_VISIBILITY:-}" = "private" ]; then
+  want_private="true"
 fi
-retry_cmd 3 10 ibmcloud login "${login_args[@]}" >&2
+ibmcloud_login_target "${REGION}" "${RESOURCE_GROUP_ID}" "${want_private}" "${IBMCLOUD_API_ENDPOINT:-}"
 
 # ---------------------------------------------------------------------------
 # 1. Check if VPE already exists (idempotent guard + missing subnet IP reconcile)

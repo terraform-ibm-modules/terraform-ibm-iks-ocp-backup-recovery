@@ -62,6 +62,11 @@ assert_eq "get_ibmcloud_api_endpoint private prod" "private.cloud.ibm.com" \
   "$(get_ibmcloud_api_endpoint "abc.private.us-south.backup-recovery.cloud.ibm.com")"
 assert_eq "get_ibmcloud_api_endpoint private test" "private.test.cloud.ibm.com" \
   "$(get_ibmcloud_api_endpoint "abc.private.us-east.backup-recovery.test.cloud.ibm.com")"
+assert_eq "private_accounts_region us-south" "us-south" "$(private_accounts_region "us-south")"
+assert_eq "private_accounts_region us-east" "us-east" "$(private_accounts_region "us-east")"
+assert_eq "private_accounts_region jp-tok falls back to us-south" "us-south" "$(private_accounts_region "jp-tok")"
+assert_eq "private_accounts_region eu-de falls back to us-south" "us-south" "$(private_accounts_region "eu-de")"
+assert_eq "private_accounts_region au-syd falls back to us-south" "us-south" "$(private_accounts_region "au-syd")"
 
 # retry_cmd succeeds on attempt 2
 RETRY_TMP=$(mktemp)
@@ -467,6 +472,12 @@ if ! grep -q -- "--token=" "$KUBECTL_ARGS_OUT"; then
   pass "patch-datamover-tolerations does not expose --token on kubectl argv"
 else
   fail "patch-datamover-tolerations exposed --token on kubectl argv"
+fi
+if grep -q -- "--field-selector=metadata.name=cohesity-dm" "$KUBECTL_ARGS_OUT" \
+  && ! grep -q -- "-l name=cohesity-dm" "$KUBECTL_ARGS_OUT"; then
+  pass "patch-datamover-tolerations matches cohesity-dm DaemonSet by metadata.name (not labels)"
+else
+  fail "patch-datamover-tolerations did not use --field-selector=metadata.name=cohesity-dm: $(cat "$KUBECTL_ARGS_OUT")"
 fi
 rm -f "$KUBECTL_ARGS_OUT"
 
@@ -1612,6 +1623,24 @@ PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" DATAMOVER_WAIT_ATTEMPTS=1 DATAM
   TOLERATIONS_JSON='[{"operator":"Exists"}]' \
   "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" >/dev/null 2>&1 || rc=$?
 assert_eq "patch-datamover-tolerations exits 1 when cohesity-dm not found" "1" "$rc"
+
+# 13b. kubectl error during polling is surfaced in stderr instead of swallowed
+cat > "$MOCK_DIR/kubectl" << 'EOF'
+#!/usr/bin/env bash
+echo "Unauthorized" >&2
+exit 1
+EOF
+chmod +x "$MOCK_DIR/kubectl"
+rc=0
+ERR_OUT=$(PATH="$MOCK_DIR:$PATH" BINARIES_PATH="$MOCK_DIR" DATAMOVER_WAIT_ATTEMPTS=1 DATAMOVER_WAIT_INTERVAL=0 \
+  TOLERATIONS_JSON='[{"operator":"Exists"}]' \
+  "${REPO_ROOT}/scripts/patch-datamover-tolerations.sh" 2>&1) || rc=$?
+assert_eq "patch-datamover-tolerations exits 1 on kubectl auth error" "1" "$rc"
+if grep -q "Last kubectl error: Unauthorized" <<< "$ERR_OUT"; then
+  pass "patch-datamover-tolerations surfaces kubectl stderr on failure"
+else
+  fail "patch-datamover-tolerations hid kubectl stderr: ${ERR_OUT}"
+fi
 rm -rf "$MOCK_DIR"
 
 ###############################################################################
@@ -1786,13 +1815,59 @@ esac
 EOF
 chmod +x "$MOCK_DIR/ibmcloud"
 VPE_NEW=$(PATH="$MOCK_DIR:$PATH" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 us-south sg-1 "sub-1,sub-2" 2>/dev/null)
-unset IBMCLOUD_API_KEY
 if grep -q "rip-1" <<< "$VPE_NEW" && grep -q "rip-2" <<< "$VPE_NEW" && grep -q "vpe-new" <<< "$VPE_NEW" \
   && grep -q -- "--target vpe-new --trt endpoint_gateway --auto-delete true" "$CLI_LOG" \
   && ! grep -q "endpoint-gateway-reserved-ip-bind" "$CLI_LOG"; then
   pass "ensure_vpe creates VPE and atomic bound --auto-delete true reserved IPs"
 else
   fail "ensure_vpe create path unexpected output/calls: out='${VPE_NEW}' log='$(cat "$CLI_LOG")'"
+fi
+
+# Non-US region with PROVIDER_VISIBILITY=private logs in via us-south private accounts endpoint then targets jp-tok
+: > "$CLI_LOG"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CLI_LOG}"
+case "\$*" in
+  "login "*) exit 0 ;;
+  "target "*) exit 0 ;;
+  "is endpoint-gateways "*) printf '[{"id":"vpe-existing","name":"my-vpe","vpc":{"id":"vpc-1"}}]\n' ;;
+  "is subnet-reserved-ips "*) printf '[{"id":"rip-1","target":{"id":"vpe-existing"}}]\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+VPE_JP=$(PATH="$MOCK_DIR:$PATH" PROVIDER_VISIBILITY="private" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 jp-tok sg-1 "sub-1" 2>/dev/null)
+if [[ "$VPE_JP" == "vpe-existing" ]] \
+  && grep -q -- "login -a private.cloud.ibm.com -r us-south -q -g rg-1" "$CLI_LOG" \
+  && grep -q -- "target -r jp-tok -q" "$CLI_LOG"; then
+  pass "ensure_vpe non-US private login uses us-south accounts endpoint then targets jp-tok"
+else
+  fail "ensure_vpe non-US private login unexpected: out='${VPE_JP}' log='$(cat "$CLI_LOG")'"
+fi
+
+# Non-US region where private login/target fails falls back cleanly to default public login
+: > "$CLI_LOG"
+cat > "$MOCK_DIR/ibmcloud" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${CLI_LOG}"
+case "\$*" in
+  "login -a private.cloud.ibm.com"*) echo "no such host" >&2; exit 1 ;;
+  "login -r jp-tok"*) exit 0 ;;
+  "is endpoint-gateways "*) printf '[{"id":"vpe-existing","name":"my-vpe","vpc":{"id":"vpc-1"}}]\n' ;;
+  "is subnet-reserved-ips "*) printf '[{"id":"rip-1","target":{"id":"vpe-existing"}}]\n' ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$MOCK_DIR/ibmcloud"
+VPE_FB=$(PATH="$MOCK_DIR:$PATH" PROVIDER_VISIBILITY="private" "${REPO_ROOT}/scripts/ensure_vpe.sh" my-vpe vpc-1 crn:brs rg-1 jp-tok sg-1 "sub-1" 2>/dev/null)
+unset IBMCLOUD_API_KEY
+if [[ "$VPE_FB" == "vpe-existing" ]] \
+  && grep -q -- "login -a private.cloud.ibm.com -r us-south" "$CLI_LOG" \
+  && grep -q -- "^login -r jp-tok -q -g rg-1$" "$CLI_LOG"; then
+  pass "ensure_vpe falls back to public login when private login fails"
+else
+  fail "ensure_vpe private fallback unexpected: out='${VPE_FB}' log='$(cat "$CLI_LOG")'"
 fi
 rm -rf "$MOCK_DIR"
 

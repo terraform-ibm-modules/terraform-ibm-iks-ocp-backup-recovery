@@ -67,11 +67,15 @@ API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 ibmcloud_login() {
   init_isolated_ibmcloud_home
 
-  local api_endpoint
+  local api_endpoint login_region
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
-  echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2
+  login_region="${REGION}"
+  if [[ "${api_endpoint}" == private.* ]]; then
+    login_region=$(private_accounts_region "${REGION}")
+  fi
+  echo "Logging in to IBM Cloud (region: ${login_region}, endpoint: ${api_endpoint})..." >&2
   export IBMCLOUD_API_KEY
-  retry_cmd 3 10 ibmcloud login -a "${api_endpoint}" -r "${REGION}" -q >&2
+  retry_cmd 3 10 ibmcloud login -a "${api_endpoint}" -r "${login_region}" -q >&2
 
   # Set the BRS service URL so all backup-recovery CLI commands reach the
   # correct instance. Without this step every 'ibmcloud backup-recovery'

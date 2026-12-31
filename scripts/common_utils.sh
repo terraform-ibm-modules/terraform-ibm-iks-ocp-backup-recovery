@@ -185,6 +185,66 @@ get_ibmcloud_api_endpoint() {
   fi
 }
 
+# IBM Cloud's private Accounts/BSS endpoint (private.<region>.accounts.cloud.ibm.com)
+# is only hosted in us-south and us-east; other regions return NXDOMAIN during
+# `ibmcloud login -a private.cloud.ibm.com -r <region>`.
+private_accounts_region() {
+  case "${1:-}" in
+    us-south|us-east) echo "$1" ;;
+    *) echo "us-south" ;;
+  esac
+}
+
+# Authenticate with ibmcloud CLI and target the requested region (and optional
+# resource group). When private mode is requested without an explicit endpoint,
+# authenticates against private.cloud.ibm.com using a supported private Accounts
+# region (us-south/us-east), switches target region if needed, and falls back to
+# the default public endpoint if private login/targeting fails (e.g. non-CSE
+# runners or CLI private regional restrictions).
+# Usage: ibmcloud_login_target REGION RESOURCE_GROUP_ID WANT_PRIVATE [EXPLICIT_ENDPOINT]
+ibmcloud_login_target() {
+  local region="$1"
+  local resource_group="${2:-}"
+  local want_private="${3:-false}"
+  local explicit_endpoint="${4:-}"
+  local login_region="${region}"
+
+  if [ -n "${explicit_endpoint}" ]; then
+    if [[ "${explicit_endpoint}" == private.* ]]; then
+      login_region=$(private_accounts_region "${region}")
+    fi
+    local -a args=(-a "${explicit_endpoint}" -r "${login_region}" -q)
+    if [ -n "${resource_group}" ]; then
+      args+=(-g "${resource_group}")
+    fi
+    retry_cmd 3 10 ibmcloud login "${args[@]}" >&2
+    if [ "${login_region}" != "${region}" ]; then
+      retry_cmd 3 5 ibmcloud target -r "${region}" -q >&2
+    fi
+    return 0
+  fi
+
+  if [ "${want_private}" = "true" ]; then
+    login_region=$(private_accounts_region "${region}")
+    local -a priv_args=(-a "private.cloud.ibm.com" -r "${login_region}" -q)
+    if [ -n "${resource_group}" ]; then
+      priv_args+=(-g "${resource_group}")
+    fi
+    if ibmcloud login "${priv_args[@]}" >&2; then
+      if [ "${login_region}" = "${region}" ] || ibmcloud target -r "${region}" -q >&2; then
+        return 0
+      fi
+    fi
+    echo "WARNING: Private ibmcloud login/targeting for region '${region}' failed; falling back to default public endpoint." >&2
+  fi
+
+  local -a pub_args=(-r "${region}" -q)
+  if [ -n "${resource_group}" ]; then
+    pub_args+=(-g "${resource_group}")
+  fi
+  retry_cmd 3 10 ibmcloud login "${pub_args[@]}" >&2
+}
+
 # Create an isolated IBMCLOUD_HOME directory with per-plugin private config.json
 # copies and symlinked plugin binaries so parallel CLI invocations never race on
 # ~/.bluemix/config.json or ~/.bluemix/plugins/<plugin>/config.json.
@@ -234,14 +294,11 @@ ensure_kubeconfig() {
     echo "KUBECONFIG missing/stale — refreshing cluster config for ${CLUSTER_ID} via ibmcloud ks..." >&2
     init_isolated_ibmcloud_home
     export IBMCLOUD_API_KEY
-    local -a login_args=(-r "${CLUSTER_REGION}" -q)
-    if [ -n "${CLUSTER_RESOURCE_GROUP_ID:-}" ]; then
-      login_args+=(-g "${CLUSTER_RESOURCE_GROUP_ID}")
-    fi
+    local want_private="false"
     if [ "${CLUSTER_ENDPOINT_TYPE:-}" = "private" ]; then
-      login_args+=(-a "private.cloud.ibm.com")
+      want_private="true"
     fi
-    if retry_cmd 3 10 ibmcloud login "${login_args[@]}" >&2; then
+    if ibmcloud_login_target "${CLUSTER_REGION}" "${CLUSTER_RESOURCE_GROUP_ID:-}" "${want_private}" "${IBMCLOUD_API_ENDPOINT:-}"; then
       local tmp_kc="${ISOLATED_IBMCLOUD_HOME}/kubeconfig.yml"
       : > "${tmp_kc}"
       chmod 600 "${tmp_kc}"
