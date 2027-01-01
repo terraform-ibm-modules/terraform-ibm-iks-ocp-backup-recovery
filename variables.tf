@@ -675,6 +675,26 @@ variable "protection_groups" {
   }
 
   validation {
+    condition = alltrue([
+      for pg in var.protection_groups :
+      !(length(coalesce(pg.label_names, [])) > 0 && length(coalesce(pg.label_ids, [])) > 0) &&
+      !(length(coalesce(pg.exclude_label_names, [])) > 0 && length(coalesce(pg.exclude_label_ids, [])) > 0)
+    ])
+    error_message = "`label_names` conflicts with `label_ids`, and `exclude_label_names` conflicts with `exclude_label_ids`."
+  }
+
+  validation {
+    condition = alltrue([
+      for pg in var.protection_groups :
+      pg.cluster_scoped_resource_inclusion_policy != "kGranularSelection" || (
+        (length(coalesce(try(pg.include_params.selected_resources, null), [])) > 0) !=
+        (length(coalesce(try(pg.exclude_params.selected_resources, null), [])) > 0)
+      )
+    ])
+    error_message = "When `cluster_scoped_resource_inclusion_policy` is 'kGranularSelection', exactly one of `include_params.selected_resources` or `exclude_params.selected_resources` must be non-empty (mutually exclusive)."
+  }
+
+  validation {
     condition = alltrue(flatten([
       for pg in var.protection_groups : [
         for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
@@ -1011,15 +1031,30 @@ variable "recoveries" {
           for h in coalesce(o.restore_hooks, []) : (
             contains(["kFail", "kContinue"], h.post_hook_error_policy) &&
             length(h.label_selector) >= 1 &&
+            (length(coalesce(h.pre_recovery_hooks, [])) + length(coalesce(h.post_recovery_hooks, []))) >= 1 &&
             (h.pre_recovery_hook_timeout_secs == null || (h.pre_recovery_hook_timeout_secs >= 31 && h.pre_recovery_hook_timeout_secs <= 10800)) &&
             alltrue([
-              for ph in coalesce(h.post_recovery_hooks, []) :
-              !(ph.wait_for_ready == false && ph.wait_timeout_secs != null)
+              for ph in coalesce(h.post_recovery_hooks, []) : (
+                !(ph.wait_for_ready == false && ph.wait_timeout_secs != null) &&
+                (ph.command_timeout_secs == null || (ph.command_timeout_secs >= 1 && ph.command_timeout_secs <= 10800)) &&
+                (ph.wait_timeout_secs == null || (ph.wait_timeout_secs >= 1 && ph.wait_timeout_secs <= 10800))
+              )
             ])
           )
         ]
       ]
     ]))
-    error_message = "Invalid `restore_hooks`: `post_hook_error_policy` must be 'kFail' or 'kContinue', `label_selector` must have at least 1 entry, `pre_recovery_hook_timeout_secs` must be 31..10800, and `wait_timeout_secs` must not be set when `wait_for_ready` is false."
+    error_message = "Invalid `restore_hooks`: `post_hook_error_policy` must be 'kFail' or 'kContinue', `label_selector` must have at least 1 entry, at least one of `pre_recovery_hooks` or `post_recovery_hooks` must be specified, `pre_recovery_hook_timeout_secs` must be 31..10800, `command_timeout_secs` and `wait_timeout_secs` must be 1..10800, and `wait_timeout_secs` must not be set when `wait_for_ready` is false."
+  }
+
+  validation {
+    condition = alltrue([
+      for r in var.recoveries :
+      try(r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources, null) == null ? true : !(
+        r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources.included_cluster_scoped_resources != null &&
+        r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources.excluded_cluster_scoped_resources != null
+      )
+    ])
+    error_message = "`recover_cluster_scoped_resources.included_cluster_scoped_resources` and `excluded_cluster_scoped_resources` are mutually exclusive."
   }
 }

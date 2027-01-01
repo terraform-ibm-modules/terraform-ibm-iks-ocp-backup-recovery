@@ -1504,3 +1504,73 @@ run "cross_account_disables_cluster_brs_tags_automatically" {
     error_message = "Expected cross-account mode to detect is_cross_account = true (gating add_cluster_tags off) and accept install_required_binaries = false."
   }
 }
+
+run "da_pg_label_names_and_label_ids_conflict_fails" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name        = "da-conflict-labels-pg"
+        policy_name = "Basic"
+        label_names = [["app:web"]]
+        label_ids   = [[101]]
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "da_pg_granular_selection_without_selected_resources_fails" {
+  command = plan
+
+  variables {
+    enable_auto_protect = false
+    protection_groups = [
+      {
+        name                                     = "da-granular-empty-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kGranularSelection"
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "target_kubernetes_component_upgrade_message_output" {
+  command = plan
+
+  override_module {
+    target = module.target_cluster_registration
+    outputs = {
+      source_registration_id               = "tenant/::99002"
+      connection_id                        = "123456"
+      kubernetes_component_upgrade_message = "Approved target upgrade"
+    }
+  }
+
+  variables {
+    deployment_mode                      = "connected_component"
+    target_cluster_id                    = "mock-target-cluster-id"
+    target_cluster_resource_group_id     = "mock-resource-group-id"
+    upgrade_mode                         = "kAlwaysAsk"
+    approve_kubernetes_component_upgrade = true
+  }
+
+  assert {
+    condition     = output.target_kubernetes_component_upgrade_message == "Approved target upgrade"
+    error_message = "Expected target_kubernetes_component_upgrade_message to forward target_cluster_registration output."
+  }
+}
+
+run "target_kubernetes_component_upgrade_message_null_without_target" {
+  command = plan
+
+  assert {
+    condition     = output.target_kubernetes_component_upgrade_message == null
+    error_message = "Expected target_kubernetes_component_upgrade_message to be null when no target cluster is deployed."
+  }
+}

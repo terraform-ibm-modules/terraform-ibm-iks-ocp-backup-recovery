@@ -557,3 +557,181 @@ run "unresolved_non_plain_object_namespace_fails_precondition" {
 
   expect_failures = [ibm_backup_recovery_protection_group.protection_group]
 }
+
+run "pg_label_names_and_label_ids_conflict_fails" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name        = "conflict-labels-pg"
+        policy_name = "Basic"
+        label_names = [["app:web"]]
+        label_ids   = [[101]]
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "pg_exclude_label_names_and_ids_conflict_fails" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name                = "conflict-exclude-labels-pg"
+        policy_name         = "Basic"
+        exclude_label_names = [["skip:true"]]
+        exclude_label_ids   = [[202]]
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "pg_granular_selection_without_selected_resources_fails" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name                                     = "granular-empty-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kGranularSelection"
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "pg_granular_selection_with_both_include_and_exclude_selected_resources_fails" {
+  command = plan
+
+  variables {
+    protection_groups = [
+      {
+        name                                     = "granular-both-pg"
+        policy_name                              = "Basic"
+        cluster_scoped_resource_inclusion_policy = "kGranularSelection"
+        include_params = {
+          selected_resources = [{ api_group = "rbac.authorization.k8s.io", kind = "ClusterRole", name = "clusterroles" }]
+        }
+        exclude_params = {
+          selected_resources = [{ api_group = "rbac.authorization.k8s.io", kind = "ClusterRoleBinding", name = "clusterrolebindings" }]
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.protection_groups]
+}
+
+run "restore_hooks_without_pre_or_post_hooks_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "empty-hooks-recovery"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "snap-1" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              objects = [
+                {
+                  snapshot_id = "snap-1"
+                  restore_hooks = [
+                    {
+                      post_hook_error_policy = "kFail"
+                      label_selector         = [{ key = "app", value = "web" }]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}
+
+run "restore_hooks_timeout_out_of_range_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "bad-timeout-hooks-recovery"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "snap-1" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              objects = [
+                {
+                  snapshot_id = "snap-1"
+                  restore_hooks = [
+                    {
+                      post_hook_error_policy = "kContinue"
+                      label_selector         = [{ key = "app", value = "web" }]
+                      post_recovery_hooks = [
+                        {
+                          command              = "/bin/true"
+                          command_timeout_secs = 20000
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}
+
+run "recovery_included_and_excluded_cluster_scoped_resources_conflict_fails" {
+  command = plan
+
+  variables {
+    recoveries = [
+      {
+        name                 = "conflict-csr-recovery"
+        snapshot_environment = "kKubernetes"
+        kubernetes_params = {
+          recovery_action = "RecoverNamespaces"
+          objects         = [{ snapshot_id = "snap-1" }]
+          recover_namespace_params = {
+            kubernetes_target_params = {
+              recover_cluster_scoped_resources = {
+                snapshot_id = "snap-1"
+                included_cluster_scoped_resources = {
+                  selected_resources = [{ api_group = "rbac.authorization.k8s.io", kind = "ClusterRole" }]
+                }
+                excluded_cluster_scoped_resources = {
+                  selected_resources = [{ api_group = "rbac.authorization.k8s.io", kind = "ClusterRoleBinding" }]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+
+  expect_failures = [var.recoveries]
+}

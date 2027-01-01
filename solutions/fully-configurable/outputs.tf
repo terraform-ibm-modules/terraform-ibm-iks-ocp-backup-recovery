@@ -97,3 +97,8 @@ output "kubernetes_component_upgrade_message" {
   description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
   value       = module.protect_cluster.kubernetes_component_upgrade_message
 }
+
+output "target_kubernetes_component_upgrade_message" {
+  description = "Result message from the target cluster's Kubernetes component upgrade approval action, if a target cluster is deployed and `approve_kubernetes_component_upgrade` is enabled."
+  value       = local.deploy_target_cluster ? module.target_cluster_registration[0].kubernetes_component_upgrade_message : null
+}

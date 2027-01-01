@@ -370,6 +370,26 @@ variable "protection_groups" {
   }
 
   validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      !(length(coalesce(pg.label_names, [])) > 0 && length(coalesce(pg.label_ids, [])) > 0) &&
+      !(length(coalesce(pg.exclude_label_names, [])) > 0 && length(coalesce(pg.exclude_label_ids, [])) > 0)
+    ])
+    error_message = "`label_names` conflicts with `label_ids`, and `exclude_label_names` conflicts with `exclude_label_ids`."
+  }
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      pg.cluster_scoped_resource_inclusion_policy != "kGranularSelection" || (
+        (length(coalesce(try(pg.include_params.selected_resources, null), [])) > 0) !=
+        (length(coalesce(try(pg.exclude_params.selected_resources, null), [])) > 0)
+      )
+    ])
+    error_message = "When `cluster_scoped_resource_inclusion_policy` is 'kGranularSelection', exactly one of `include_params.selected_resources` or `exclude_params.selected_resources` must be non-empty (mutually exclusive)."
+  }
+
+  validation {
     condition = var.protection_groups == null || alltrue(flatten([
       for pg in coalesce(var.protection_groups, []) : [
         for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
