@@ -2308,7 +2308,9 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 			return err
 		}
 		pgStr := string(pgBody)
-		for _, want := range []string{`"kHigh"`, `"abortInBlackouts":true`, `"kGranularSelection"`, `"ClusterRole"`, `"backup"`, `"skip"`, `"k8s_velero_timeout_mins"`, `"90"`} {
+		// BRS returns "advancedConfigs": null on GET for kKubernetes PGs (HCL advanced_configs
+		// wiring is verified in tests/unit/root_logic.tftest.hcl), so assert all persisted fields.
+		for _, want := range []string{`"kHigh"`, `"abortInBlackouts":true`, `"kGranularSelection"`, `"ClusterRole"`, `"backup"`, `"skip"`} {
 			if !strings.Contains(pgStr, want) {
 				return fmt.Errorf("expected BRS PG %s response to contain %s, got: %s", advPGName, want, pgStr)
 			}
@@ -2534,7 +2536,9 @@ func applyManifestWithRetry(t *testing.T, kubeconfig, manifest, desc string, max
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		cmd := exec.Command("kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig, "apply", "-f", "-") // #nosec G204
+		// --validate=false skips client-side /openapi/v3 schema downloads that flake over WAN;
+		// the API server still enforces full server-side schema validation and admission webhooks.
+		cmd := exec.Command("kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig, "apply", "--validate=false", "-f", "-") // #nosec G204
 		cmd.Stdin = strings.NewReader(manifest)
 		out, err := cmd.CombinedOutput()
 		lastOut = strings.TrimSpace(string(out))
@@ -3483,7 +3487,7 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	require.NotEmpty(t, pgID1, "Expected protection_group_ids[%s] after Step 1", pgName)
 	apiPgID := numericBRSID(pgID1)
 
-	verifyDay2State := func(stepLabel, wantChartVer string, wantReplicas int, wantPaused bool, wantNS []string, absentNS []string) {
+	verifyDay2State := func(stepLabel, wantChartVer string, wantReplicas int, wantPaused bool, wantNSCount int) []int64 {
 		const dscNS = "ibm-brs-data-source-connector"
 		repOut, err := kubectlCmd(kubeconfig, "-n", dscNS, "get", "statefulset", "dsc", "-o", "jsonpath={.status.readyReplicas}").CombinedOutput()
 		require.NoError(t, err, "[%s] Failed reading statefulset/dsc readyReplicas: %s", stepLabel, string(repOut))
@@ -3508,24 +3512,29 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		pgBody, err := brsAPIGet(brsGUID, brsRegion, brsTenant, fmt.Sprintf("/v2/data-protect/protection-groups/%s", apiPgID))
 		require.NoError(t, err, "[%s] Failed reading BRS PG %s", stepLabel, apiPgID)
 		var pgState struct {
-			IsPaused bool `json:"isPaused"`
+			IsPaused         bool `json:"isPaused"`
+			KubernetesParams struct {
+				LabelIDs [][]int64 `json:"labelIds"`
+			} `json:"kubernetesParams"`
 		}
 		require.NoError(t, json.Unmarshal(pgBody, &pgState), "[%s] Failed parsing BRS PG JSON: %s", stepLabel, string(pgBody))
 		assert.Equal(t, wantPaused, pgState.IsPaused, "[%s] Expected PG isPaused=%v", stepLabel, wantPaused)
-		pgStr := string(pgBody)
-		for _, ns := range wantNS {
-			assert.Contains(t, pgStr, ns, "[%s] Expected PG to include namespace %s", stepLabel, ns)
+		assert.Len(t, pgState.KubernetesParams.LabelIDs, wantNSCount, "[%s] Expected PG kubernetesParams.labelIds to have %d namespace selector(s), got %v (raw: %s)", stepLabel, wantNSCount, pgState.KubernetesParams.LabelIDs, string(pgBody))
+		labelIDs := make([]int64, 0, len(pgState.KubernetesParams.LabelIDs))
+		for i, clause := range pgState.KubernetesParams.LabelIDs {
+			require.NotEmpty(t, clause, "[%s] Expected non-empty labelIds[%d] in PG JSON: %s", stepLabel, i, string(pgBody))
+			assert.Greater(t, clause[0], int64(0), "[%s] Expected positive BRS label ID in labelIds[%d]", stepLabel, i)
+			labelIDs = append(labelIDs, clause[0])
 		}
-		for _, ns := range absentNS {
-			assert.NotContains(t, pgStr, ns, "[%s] Expected PG NOT to include namespace %s", stepLabel, ns)
-		}
+		return labelIDs
 	}
 
 	pvcUIDBytes1, err := kubectlCmd(kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 1: %s", string(pvcUIDBytes1))
 	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
 	require.NotEmpty(t, pvcUID1, "Expected non-empty primary-vol-dsc-0 UID after Step 1")
-	verifyDay2State("step-1-baseline", "7.3.13-release-20260917-27d89876", 1, false, []string{nsA}, []string{nsB})
+	step1LabelIDs := verifyDay2State("step-1-baseline", "7.3.13-release-20260917-27d89876", 1, false, 1)
+	require.Len(t, step1LabelIDs, 1, "Expected 1 namespace label ID after Step 1")
 
 	// Step 2: In-place DSC chart upgrade + scale 1->3 + pause PG + add nsB
 	tfOpts.Vars = buildVars(chartNew, 3, 3, true, []string{nsA, nsB})
@@ -3537,7 +3546,10 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	pvcUIDBytes2, err := kubectlCmd(kubeconfig, "-n", "ibm-brs-data-source-connector", "get", "pvc", "primary-vol-dsc-0", "-o", "jsonpath={.metadata.uid}").CombinedOutput()
 	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 2: %s", string(pvcUIDBytes2))
 	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected primary-vol-dsc-0 UID to survive in-place Helm upgrade without PVC loss")
-	verifyDay2State("step-2-scale-upgrade-pause", "7.3.13-release-20261002-46146703", 3, true, []string{nsA, nsB}, nil)
+	step2LabelIDs := verifyDay2State("step-2-scale-upgrade-pause", "7.3.13-release-20261002-46146703", 3, true, 2)
+	require.Len(t, step2LabelIDs, 2, "Expected 2 namespace label IDs after Step 2")
+	assert.Contains(t, step2LabelIDs, step1LabelIDs[0], "Expected Step 1 namespace %s label ID %d to remain protected in Step 2 (%v)", nsA, step1LabelIDs[0], step2LabelIDs)
+	assert.NotEqual(t, step2LabelIDs[0], step2LabelIDs[1], "Expected distinct BRS label IDs for %s and %s", nsA, nsB)
 
 	// Step 3: Unpause PG + remove nsB back to [nsA]
 	tfOpts.Vars = buildVars(chartNew, 3, 3, false, []string{nsA})
@@ -3545,7 +3557,8 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 
 	pgIDsStep3 := terraform.OutputMapContext(t, context.Background(), tfOpts, "protection_group_ids")
 	assert.Equal(t, pgID1, pgIDsStep3[pgName], "Expected PG ID to remain unchanged after unpausing and removing namespace")
-	verifyDay2State("step-3-unpause-shrink", "7.3.13-release-20261002-46146703", 3, false, []string{nsA}, []string{nsB})
+	step3LabelIDs := verifyDay2State("step-3-unpause-shrink", "7.3.13-release-20261002-46146703", 3, false, 1)
+	assert.Equal(t, step1LabelIDs, step3LabelIDs, "Expected PG labelIds to shrink back to Step 1 namespace %s label ID after removing %s", nsA, nsB)
 }
 
 // TestRunMultiSnapshotPointInTimeRecovery runs 2 sequential backups on a
