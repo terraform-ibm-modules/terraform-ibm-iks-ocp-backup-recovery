@@ -1430,7 +1430,7 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 				}
 				switch tc.serviceType {
 				case "kHostPort":
-					portOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}").CombinedOutput()
+					portOut, portStderr, err := runCommandCaptureStdout(kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}"))
 					wantPort := fmt.Sprintf("%d", tc.hostPort)
 					foundPort := false
 					for _, p := range strings.Fields(string(portOut)) {
@@ -1441,7 +1441,7 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 					}
 					if err != nil || !foundPort {
 						specOut, _ := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec}").CombinedOutput()
-						return fmt.Errorf("expected cohesity-dm container hostPort %d in %s, got ports=%q (err=%v, podSpec=%s)", tc.hostPort, dsNS, strings.TrimSpace(string(portOut)), err, strings.TrimSpace(string(specOut)))
+						return fmt.Errorf("expected cohesity-dm container hostPort %d in %s, got ports=%q stderr=%q (err=%v, podSpec=%s)", tc.hostPort, dsNS, strings.TrimSpace(string(portOut)), portStderr, err, strings.TrimSpace(string(specOut)))
 					}
 				case "kClusterIp", "kLoadBalancer":
 					// In backup_only idle state BRS creates no persistent Service in brs-backup-agent-*
@@ -2237,6 +2237,7 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 // and unit tests cover advanced_configs), so this checks all persisted fields.
 func validateAdvancedPGResponse(pgBody []byte, advPGName string) error {
 	var pg struct {
+		Name             string `json:"name"`
 		Priority         string `json:"priority"`
 		AbortInBlackouts bool   `json:"abortInBlackouts"`
 		KubernetesParams struct {
@@ -2262,6 +2263,9 @@ func validateAdvancedPGResponse(pgBody []byte, advPGName string) error {
 	}
 	if err := json.Unmarshal(pgBody, &pg); err != nil {
 		return fmt.Errorf("failed parsing BRS PG %s JSON: %w (raw: %s)", advPGName, err, string(pgBody))
+	}
+	if pg.Name != advPGName {
+		return fmt.Errorf("expected BRS PG name=%q, got %q (raw: %s)", advPGName, pg.Name, string(pgBody))
 	}
 	if pg.Priority != "kHigh" {
 		return fmt.Errorf("expected BRS PG %s priority=\"kHigh\", got %q (raw: %s)", advPGName, pg.Priority, string(pgBody))

@@ -294,8 +294,8 @@ func addTransientNetworkRetries(opts *terraform.Options) *terraform.Options {
 	}
 	opts.RetryableTerraformErrors[".*failed to download openapi.*"] = "Transient Kubernetes OpenAPI schema download timeout over WAN"
 	opts.RetryableTerraformErrors[".*Client\\.Timeout or context cancellation while reading body.*"] = "Transient HTTP client body read timeout over WAN"
-	opts.RetryableTerraformErrors[".*no such host.*"] = "Transient local DNS lookup failure"
-	opts.RetryableTerraformErrors[".*Could not resolve host.*"] = "Transient git/module DNS lookup failure"
+	opts.RetryableTerraformErrors[`.*lookup \S+: no such host.*`] = "Transient local DNS lookup failure"
+	opts.RetryableTerraformErrors[".*Could not resolve host:.*"] = "Transient git/module DNS lookup failure"
 	if opts.MaxRetries < 3 {
 		opts.MaxRetries = 3
 	}
@@ -607,6 +607,11 @@ func setupOptions(t *testing.T, prefix string, dir string, exemptionList []strin
 			List: exemptionList,
 		},
 	})
+	options.TerraformOptions = addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+		TerraformDir:    options.TerraformDir,
+		TerraformBinary: options.TerraformBinary,
+		Upgrade:         true,
+	}))
 
 	if options.TerraformVars == nil {
 		options.TerraformVars = map[string]interface{}{}

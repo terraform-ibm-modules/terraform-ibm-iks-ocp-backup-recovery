@@ -3,6 +3,7 @@ package test
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -321,8 +322,8 @@ func TestUnitAddTransientNetworkRetries(t *testing.T) {
 	assert.Contains(t, opts.RetryableTerraformErrors, ".*Error downloading the cluster config.*i/o timeout.*")
 	assert.Contains(t, opts.RetryableTerraformErrors, ".*failed to download openapi.*")
 	assert.Contains(t, opts.RetryableTerraformErrors, `.*Client\.Timeout or context cancellation while reading body.*`)
-	assert.Contains(t, opts.RetryableTerraformErrors, ".*no such host.*")
-	assert.Contains(t, opts.RetryableTerraformErrors, ".*Could not resolve host.*")
+	assert.Contains(t, opts.RetryableTerraformErrors, `.*lookup \S+: no such host.*`)
+	assert.Contains(t, opts.RetryableTerraformErrors, ".*Could not resolve host:.*")
 
 	// Also works when RetryableTerraformErrors starts nil and preserves larger retry settings.
 	nilOpts := &terraform.Options{
@@ -333,6 +334,40 @@ func TestUnitAddTransientNetworkRetries(t *testing.T) {
 	assert.Equal(t, 5, nilOpts.MaxRetries)
 	assert.Equal(t, 45*time.Second, nilOpts.TimeBetweenRetries)
 	assert.Len(t, nilOpts.RetryableTerraformErrors, 4)
+
+	// Compile every regex pattern and verify realistic positive/negative matches.
+	compiled := make([]*regexp.Regexp, 0, len(nilOpts.RetryableTerraformErrors))
+	for pattern := range nilOpts.RetryableTerraformErrors {
+		re, err := regexp.Compile(pattern)
+		require.NoError(t, err, "RetryableTerraformErrors pattern must compile: %s", pattern)
+		compiled = append(compiled, re)
+	}
+	matchesAny := func(output string) bool {
+		for _, re := range compiled {
+			if re.MatchString(output) {
+				return true
+			}
+		}
+		return false
+	}
+
+	positiveSamples := []string{
+		"Error: installation failed\nunable to build kubernetes objects: failed to download openapi: context deadline exceeded",
+		"unexpected error when reading response body. Original error: context deadline exceeded (Client.Timeout or context cancellation while reading body)",
+		`Error: Delete "https://c111-e.us-east.containers.cloud.ibm.com:31152/api/v1/secrets/brsagent-token": dial tcp: lookup c111-e.us-east.containers.cloud.ibm.com: no such host`,
+		"fatal: unable to access 'https://github.com/terraform-ibm-modules/terraform-ibm-common-utilities/':\nCould not resolve host: github.com",
+	}
+	for _, sample := range positiveSamples {
+		assert.True(t, matchesAny(sample), "Expected retry patterns to match transient error: %s", sample)
+	}
+
+	negativeSamples := []string{
+		"Error: Cluster is already registered to a BRS instance (found brs-backup-agent-test)",
+		"Error: Invalid argument: no such host configured in local var",
+	}
+	for _, sample := range negativeSamples {
+		assert.False(t, matchesAny(sample), "Expected retry patterns NOT to match fatal/unrelated error: %s", sample)
+	}
 }
 
 func TestUnitValidateAdvancedPGResponse(t *testing.T) {
@@ -374,8 +409,16 @@ func TestUnitValidateAdvancedPGResponse(t *testing.T) {
 	}`
 	require.NoError(t, validateAdvancedPGResponse([]byte(validBody), pgName))
 
+	t.Run("wrong name rejected", func(t *testing.T) {
+		wrongName := `{"name": "other-pg", "priority": "kHigh", "abortInBlackouts": true}`
+		err := validateAdvancedPGResponse([]byte(wrongName), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "name")
+	})
+
 	t.Run("swapped includeParams and excludeParams rejected", func(t *testing.T) {
 		swapped := `{
+			"name": "ocp-flt-abc-adv-flt-pg",
 			"priority": "kHigh",
 			"abortInBlackouts": true,
 			"kubernetesParams": {
@@ -400,6 +443,7 @@ func TestUnitValidateAdvancedPGResponse(t *testing.T) {
 
 	t.Run("missing labelIds rejected", func(t *testing.T) {
 		noLabels := `{
+			"name": "ocp-flt-abc-adv-flt-pg",
 			"priority": "kHigh",
 			"abortInBlackouts": true,
 			"kubernetesParams": {
@@ -422,21 +466,21 @@ func TestUnitValidateAdvancedPGResponse(t *testing.T) {
 	})
 
 	t.Run("wrong priority rejected", func(t *testing.T) {
-		wrongPriority := `{"priority": "kMedium", "abortInBlackouts": true}`
+		wrongPriority := `{"name": "ocp-flt-abc-adv-flt-pg", "priority": "kMedium", "abortInBlackouts": true}`
 		err := validateAdvancedPGResponse([]byte(wrongPriority), pgName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "priority")
 	})
 
 	t.Run("abortInBlackouts false rejected", func(t *testing.T) {
-		noAbort := `{"priority": "kHigh", "abortInBlackouts": false}`
+		noAbort := `{"name": "ocp-flt-abc-adv-flt-pg", "priority": "kHigh", "abortInBlackouts": false}`
 		err := validateAdvancedPGResponse([]byte(noAbort), pgName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "abortInBlackouts")
 	})
 
 	t.Run("wrong clusterScopedResourceInclusionPolicy rejected", func(t *testing.T) {
-		wrongPolicy := `{"priority": "kHigh", "abortInBlackouts": true, "kubernetesParams": {"clusterScopedResourceInclusionPolicy": "kAll"}}`
+		wrongPolicy := `{"name": "ocp-flt-abc-adv-flt-pg", "priority": "kHigh", "abortInBlackouts": true, "kubernetesParams": {"clusterScopedResourceInclusionPolicy": "kAll"}}`
 		err := validateAdvancedPGResponse([]byte(wrongPolicy), pgName)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "clusterScopedResourceInclusionPolicy")
@@ -444,6 +488,7 @@ func TestUnitValidateAdvancedPGResponse(t *testing.T) {
 
 	t.Run("wrong excludeParams labelCombinationMethod rejected", func(t *testing.T) {
 		wrongMethod := `{
+			"name": "ocp-flt-abc-adv-flt-pg",
 			"priority": "kHigh",
 			"abortInBlackouts": true,
 			"kubernetesParams": {
