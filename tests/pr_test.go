@@ -285,6 +285,26 @@ func waitForClusterAddonsReady(t *testing.T, kubeconfig string, opts clusterAddo
 	return nil
 }
 
+// addTransientNetworkRetries augments Terratest's default retryable errors with
+// transient WAN OpenAPI, HTTP body read, and DNS failures observed during local
+// terraform init/apply/destroy runs.
+func addTransientNetworkRetries(opts *terraform.Options) *terraform.Options {
+	if opts.RetryableTerraformErrors == nil {
+		opts.RetryableTerraformErrors = map[string]string{}
+	}
+	opts.RetryableTerraformErrors[".*failed to download openapi.*"] = "Transient Kubernetes OpenAPI schema download timeout over WAN"
+	opts.RetryableTerraformErrors[".*Client\\.Timeout or context cancellation while reading body.*"] = "Transient HTTP client body read timeout over WAN"
+	opts.RetryableTerraformErrors[".*no such host.*"] = "Transient local DNS lookup failure"
+	opts.RetryableTerraformErrors[".*Could not resolve host.*"] = "Transient git/module DNS lookup failure"
+	if opts.MaxRetries < 3 {
+		opts.MaxRetries = 3
+	}
+	if opts.TimeBetweenRetries < 30*time.Second {
+		opts.TimeBetweenRetries = 30 * time.Second
+	}
+	return opts
+}
+
 // setupTerraformE provisions a temporary copy of realTerraformDir, applies it,
 // and returns the options or an error without calling t.FailNow(), making it
 // safe to invoke from child goroutines. Optional extraVars are merged into the
@@ -319,8 +339,7 @@ func setupTerraformE(t *testing.T, prefix, realTerraformDir string, extraVars ..
 	// Retry transient ROKS OAuth / cluster config endpoint timeouts that can occur
 	// immediately after ibm_container_vpc_cluster finishes provisioning.
 	existingTerraformOptions.RetryableTerraformErrors[".*Error downloading the cluster config.*i/o timeout.*"] = "Transient ROKS OAuth endpoint timeout after cluster creation"
-	existingTerraformOptions.MaxRetries = 3
-	existingTerraformOptions.TimeBetweenRetries = 30 * time.Second
+	addTransientNetworkRetries(existingTerraformOptions)
 
 	if _, err := terraform.InitContextE(t, context.Background(), existingTerraformOptions); err != nil {
 		_ = os.RemoveAll(tempTerraformDir)

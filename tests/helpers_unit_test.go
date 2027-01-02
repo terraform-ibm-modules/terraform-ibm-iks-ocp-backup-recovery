@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gruntwork-io/terratest/modules/terraform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -301,5 +302,166 @@ func TestUnitValidateAdvancedPoliciesResponse(t *testing.T) {
 		err := validateAdvancedPoliciesResponse([]byte(body), advName, guid)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "blackoutWindow")
+	})
+}
+
+func TestUnitAddTransientNetworkRetries(t *testing.T) {
+	opts := &terraform.Options{
+		RetryableTerraformErrors: map[string]string{
+			".*Error downloading the cluster config.*i/o timeout.*": "existing ROKS OAuth entry",
+		},
+		MaxRetries:         1,
+		TimeBetweenRetries: 5 * time.Second,
+	}
+
+	got := addTransientNetworkRetries(opts)
+	assert.Same(t, opts, got)
+	assert.Equal(t, 3, opts.MaxRetries)
+	assert.Equal(t, 30*time.Second, opts.TimeBetweenRetries)
+	assert.Contains(t, opts.RetryableTerraformErrors, ".*Error downloading the cluster config.*i/o timeout.*")
+	assert.Contains(t, opts.RetryableTerraformErrors, ".*failed to download openapi.*")
+	assert.Contains(t, opts.RetryableTerraformErrors, `.*Client\.Timeout or context cancellation while reading body.*`)
+	assert.Contains(t, opts.RetryableTerraformErrors, ".*no such host.*")
+	assert.Contains(t, opts.RetryableTerraformErrors, ".*Could not resolve host.*")
+
+	// Also works when RetryableTerraformErrors starts nil and preserves larger retry settings.
+	nilOpts := &terraform.Options{
+		MaxRetries:         5,
+		TimeBetweenRetries: 45 * time.Second,
+	}
+	addTransientNetworkRetries(nilOpts)
+	assert.Equal(t, 5, nilOpts.MaxRetries)
+	assert.Equal(t, 45*time.Second, nilOpts.TimeBetweenRetries)
+	assert.Len(t, nilOpts.RetryableTerraformErrors, 4)
+}
+
+func TestUnitValidateAdvancedPGResponse(t *testing.T) {
+	const pgName = "ocp-flt-abc-adv-flt-pg"
+
+	// Mirrors live BRS GET response (advancedConfigs: null, includeParams omits labelCombinationMethod).
+	validBody := `{
+		"id": "5509194922433272:1754644593890:242845",
+		"name": "ocp-flt-abc-adv-flt-pg",
+		"priority": "kHigh",
+		"abortInBlackouts": true,
+		"advancedConfigs": null,
+		"kubernetesParams": {
+			"objects": null,
+			"sourceId": 29755,
+			"labelIds": [[29764]],
+			"includeParams": {
+				"objects": [],
+				"labelVector": null,
+				"selectedResources": [
+					{
+						"name": "clusterroles",
+						"apiGroup": "rbac.authorization.k8s.io",
+						"version": "v1",
+						"isClusterScoped": true,
+						"kind": "ClusterRole",
+						"resourceList": []
+					}
+				]
+			},
+			"excludeParams": {
+				"objects": [],
+				"labelVector": [{"key": "backup", "value": "skip"}],
+				"labelCombinationMethod": "AND",
+				"selectedResources": null
+			},
+			"clusterScopedResourceInclusionPolicy": "kGranularSelection"
+		}
+	}`
+	require.NoError(t, validateAdvancedPGResponse([]byte(validBody), pgName))
+
+	t.Run("swapped includeParams and excludeParams rejected", func(t *testing.T) {
+		swapped := `{
+			"priority": "kHigh",
+			"abortInBlackouts": true,
+			"kubernetesParams": {
+				"labelIds": [[29764]],
+				"includeParams": {
+					"labelVector": [{"key": "backup", "value": "skip"}],
+					"labelCombinationMethod": "AND",
+					"selectedResources": null
+				},
+				"excludeParams": {
+					"selectedResources": [
+						{"name": "clusterroles", "apiGroup": "rbac.authorization.k8s.io", "version": "v1", "isClusterScoped": true, "kind": "ClusterRole"}
+					]
+				},
+				"clusterScopedResourceInclusionPolicy": "kGranularSelection"
+			}
+		}`
+		err := validateAdvancedPGResponse([]byte(swapped), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "includeParams.selectedResources")
+	})
+
+	t.Run("missing labelIds rejected", func(t *testing.T) {
+		noLabels := `{
+			"priority": "kHigh",
+			"abortInBlackouts": true,
+			"kubernetesParams": {
+				"labelIds": [],
+				"includeParams": {
+					"selectedResources": [
+						{"name": "clusterroles", "apiGroup": "rbac.authorization.k8s.io", "version": "v1", "isClusterScoped": true, "kind": "ClusterRole"}
+					]
+				},
+				"excludeParams": {
+					"labelVector": [{"key": "backup", "value": "skip"}],
+					"labelCombinationMethod": "AND"
+				},
+				"clusterScopedResourceInclusionPolicy": "kGranularSelection"
+			}
+		}`
+		err := validateAdvancedPGResponse([]byte(noLabels), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "labelIds")
+	})
+
+	t.Run("wrong priority rejected", func(t *testing.T) {
+		wrongPriority := `{"priority": "kMedium", "abortInBlackouts": true}`
+		err := validateAdvancedPGResponse([]byte(wrongPriority), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "priority")
+	})
+
+	t.Run("abortInBlackouts false rejected", func(t *testing.T) {
+		noAbort := `{"priority": "kHigh", "abortInBlackouts": false}`
+		err := validateAdvancedPGResponse([]byte(noAbort), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "abortInBlackouts")
+	})
+
+	t.Run("wrong clusterScopedResourceInclusionPolicy rejected", func(t *testing.T) {
+		wrongPolicy := `{"priority": "kHigh", "abortInBlackouts": true, "kubernetesParams": {"clusterScopedResourceInclusionPolicy": "kAll"}}`
+		err := validateAdvancedPGResponse([]byte(wrongPolicy), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "clusterScopedResourceInclusionPolicy")
+	})
+
+	t.Run("wrong excludeParams labelCombinationMethod rejected", func(t *testing.T) {
+		wrongMethod := `{
+			"priority": "kHigh",
+			"abortInBlackouts": true,
+			"kubernetesParams": {
+				"labelIds": [[29764]],
+				"includeParams": {
+					"selectedResources": [
+						{"name": "clusterroles", "apiGroup": "rbac.authorization.k8s.io", "version": "v1", "isClusterScoped": true, "kind": "ClusterRole"}
+					]
+				},
+				"excludeParams": {
+					"labelVector": [{"key": "backup", "value": "skip"}],
+					"labelCombinationMethod": "OR"
+				},
+				"clusterScopedResourceInclusionPolicy": "kGranularSelection"
+			}
+		}`
+		err := validateAdvancedPGResponse([]byte(wrongMethod), pgName)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "labelCombinationMethod")
 	})
 }

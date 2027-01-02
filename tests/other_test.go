@@ -1430,11 +1430,23 @@ func TestRunFullyConfigurableDatamoverServiceTypes(t *testing.T) {
 				}
 				switch tc.serviceType {
 				case "kHostPort":
-					specOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec}").CombinedOutput()
-					if err != nil || !strings.Contains(string(specOut), fmt.Sprintf("%d", tc.hostPort)) {
-						return fmt.Errorf("expected cohesity-dm pod spec to contain custom hostPort %d in %s, got %q (err=%v)", tc.hostPort, dsNS, string(specOut), err)
+					portOut, err := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports[*].hostPort}").CombinedOutput()
+					wantPort := fmt.Sprintf("%d", tc.hostPort)
+					foundPort := false
+					for _, p := range strings.Fields(string(portOut)) {
+						if p == wantPort {
+							foundPort = true
+							break
+						}
+					}
+					if err != nil || !foundPort {
+						specOut, _ := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec}").CombinedOutput()
+						return fmt.Errorf("expected cohesity-dm container hostPort %d in %s, got ports=%q (err=%v, podSpec=%s)", tc.hostPort, dsNS, strings.TrimSpace(string(portOut)), err, strings.TrimSpace(string(specOut)))
 					}
 				case "kClusterIp", "kLoadBalancer":
+					// In backup_only idle state BRS creates no persistent Service in brs-backup-agent-*
+					// (Services are created on demand for active jobs); log live ports and Services for
+					// visibility while asserting datamoverServiceType on the BRS registration above.
 					portsOut, _ := kubectlCmd(kubeconfig, "-n", dsNS, "get", "ds", "cohesity-dm", "-o", "jsonpath={.spec.template.spec.containers[*].ports}").CombinedOutput()
 					svcOut, _ := kubectlCmd(kubeconfig, "-n", dsNS, "get", "svc", "-o", "wide").CombinedOutput()
 					t.Logf("%s in %s — cohesity-dm ports=%q, services=%q", tc.serviceType, dsNS, strings.TrimSpace(string(portsOut)), strings.TrimSpace(string(svcOut)))
@@ -2219,9 +2231,85 @@ func TestRunFullyConfigurableNewBRSInstance(t *testing.T) {
 	require.NoError(t, options.RunSchematicTest(), "This should not have errored")
 }
 
+// validateAdvancedPGResponse structurally validates the persisted fields of the
+// BRS protection group created by TestRunFullyConfigurableAdvancedPGFiltersAndTags.
+// BRS returns "advancedConfigs": null on GET for kKubernetes PGs (apply/idempotency
+// and unit tests cover advanced_configs), so this checks all persisted fields.
+func validateAdvancedPGResponse(pgBody []byte, advPGName string) error {
+	var pg struct {
+		Priority         string `json:"priority"`
+		AbortInBlackouts bool   `json:"abortInBlackouts"`
+		KubernetesParams struct {
+			LabelIDs                             [][]int64 `json:"labelIds"`
+			ClusterScopedResourceInclusionPolicy string    `json:"clusterScopedResourceInclusionPolicy"`
+			IncludeParams                        struct {
+				SelectedResources []struct {
+					APIGroup        string `json:"apiGroup"`
+					Version         string `json:"version"`
+					Kind            string `json:"kind"`
+					Name            string `json:"name"`
+					IsClusterScoped bool   `json:"isClusterScoped"`
+				} `json:"selectedResources"`
+			} `json:"includeParams"`
+			ExcludeParams struct {
+				LabelCombinationMethod string `json:"labelCombinationMethod"`
+				LabelVector            []struct {
+					Key   string `json:"key"`
+					Value string `json:"value"`
+				} `json:"labelVector"`
+			} `json:"excludeParams"`
+		} `json:"kubernetesParams"`
+	}
+	if err := json.Unmarshal(pgBody, &pg); err != nil {
+		return fmt.Errorf("failed parsing BRS PG %s JSON: %w (raw: %s)", advPGName, err, string(pgBody))
+	}
+	if pg.Priority != "kHigh" {
+		return fmt.Errorf("expected BRS PG %s priority=\"kHigh\", got %q (raw: %s)", advPGName, pg.Priority, string(pgBody))
+	}
+	if !pg.AbortInBlackouts {
+		return fmt.Errorf("expected BRS PG %s abortInBlackouts=true, got false (raw: %s)", advPGName, string(pgBody))
+	}
+	kp := pg.KubernetesParams
+	if kp.ClusterScopedResourceInclusionPolicy != "kGranularSelection" {
+		return fmt.Errorf("expected BRS PG %s clusterScopedResourceInclusionPolicy=\"kGranularSelection\", got %q (raw: %s)", advPGName, kp.ClusterScopedResourceInclusionPolicy, string(pgBody))
+	}
+	if len(kp.LabelIDs) != 1 || len(kp.LabelIDs[0]) != 1 || kp.LabelIDs[0][0] <= 0 {
+		return fmt.Errorf("expected BRS PG %s kubernetesParams.labelIds to contain 1 single positive label ID, got %v (raw: %s)", advPGName, kp.LabelIDs, string(pgBody))
+	}
+	foundClusterRole := false
+	for _, r := range kp.IncludeParams.SelectedResources {
+		if r.APIGroup == "rbac.authorization.k8s.io" &&
+			r.Version == "v1" &&
+			r.Kind == "ClusterRole" &&
+			r.Name == "clusterroles" &&
+			r.IsClusterScoped {
+			foundClusterRole = true
+			break
+		}
+	}
+	if !foundClusterRole {
+		return fmt.Errorf("expected BRS PG %s includeParams.selectedResources to contain cluster-scoped rbac.authorization.k8s.io/v1 ClusterRole (clusterroles), got %+v (raw: %s)", advPGName, kp.IncludeParams.SelectedResources, string(pgBody))
+	}
+	if kp.ExcludeParams.LabelCombinationMethod != "AND" {
+		return fmt.Errorf("expected BRS PG %s excludeParams.labelCombinationMethod=\"AND\", got %q (raw: %s)", advPGName, kp.ExcludeParams.LabelCombinationMethod, string(pgBody))
+	}
+	foundSkipLabel := false
+	for _, lv := range kp.ExcludeParams.LabelVector {
+		if lv.Key == "backup" && lv.Value == "skip" {
+			foundSkipLabel = true
+			break
+		}
+	}
+	if !foundSkipLabel {
+		return fmt.Errorf("expected BRS PG %s excludeParams.labelVector to contain backup=skip, got %+v (raw: %s)", advPGName, kp.ExcludeParams.LabelVector, string(pgBody))
+	}
+	return nil
+}
+
 // TestRunFullyConfigurableAdvancedPGFiltersAndTags exercises add_cluster_tags = true
 // (verifying zero tag drift on idempotency check), cluster-scoped selected_resources,
-// label include/exclude filters, advanced_configs, and cancel_pg_runs.sh on destroy (COV-19).
+// label include/exclude filters, advanced_configs (apply/idempotency-verified; BRS
+// returns advancedConfigs: null on GET for kKubernetes PGs), and cancel_pg_runs.sh on destroy (COV-19).
 func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 	t.Parallel()
 
@@ -2307,13 +2395,10 @@ func TestRunFullyConfigurableAdvancedPGFiltersAndTags(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		pgStr := string(pgBody)
-		// BRS returns "advancedConfigs": null on GET for kKubernetes PGs (HCL advanced_configs
-		// wiring is verified in tests/unit/root_logic.tftest.hcl), so assert all persisted fields.
-		for _, want := range []string{`"kHigh"`, `"abortInBlackouts":true`, `"kGranularSelection"`, `"ClusterRole"`, `"backup"`, `"skip"`} {
-			if !strings.Contains(pgStr, want) {
-				return fmt.Errorf("expected BRS PG %s response to contain %s, got: %s", advPGName, want, pgStr)
-			}
+		// BRS returns "advancedConfigs": null on GET for kKubernetes PGs (apply/idempotency
+		// and unit tests cover advanced_configs); validate all persisted PG fields structurally.
+		if err := validateAdvancedPGResponse(pgBody, advPGName); err != nil {
+			return err
 		}
 		// Verify cluster_brs_tag tags were attached to the cluster CRN.
 		regID := extractSchematicStringOutput(opts.LastTestTerraformOutputs, "source_registration_id")
@@ -2536,9 +2621,10 @@ func applyManifestWithRetry(t *testing.T, kubeconfig, manifest, desc string, max
 	var lastOut string
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		// --validate=false skips client-side /openapi/v3 schema downloads that flake over WAN;
-		// the API server still enforces full server-side schema validation and admission webhooks.
-		cmd := exec.Command("kubectl", "--request-timeout=30s", "--kubeconfig", kubeconfig, "apply", "--validate=false", "-f", "-") // #nosec G204
+		// --validate=false --openapi-patch=false avoids client-side /openapi/v3 fetches that
+		// repeatedly time out over WAN. Trade-off: server-side fieldValidation=Ignore drops
+		// unknown/duplicate YAML fields silently, while type checks and admission webhooks still run.
+		cmd := kubectlCmd(kubeconfig, "apply", "--validate=false", "--openapi-patch=false", "-f", "-")
 		cmd.Stdin = strings.NewReader(manifest)
 		out, err := cmd.CombinedOutput()
 		lastOut = strings.TrimSpace(string(out))
@@ -2621,7 +2707,7 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 	defer cleanupTempDirUnlessKeepOnFail(t, tempRepoDir)
 	daDir := filepath.Join(tempRepoDir, fullyConfigurableTerraformDir)
 
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key
@@ -2641,7 +2727,7 @@ func TestRunDoubleRegistrationGuardE2E(t *testing.T) {
 			"enable_auto_protect":                 false,
 			"deployment_mode":                     "backup_only",
 		},
-	})
+	}))
 	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	applyOut, applyErr := terraform.InitAndApplyContextE(t, context.Background(), tfOpts)
@@ -2681,7 +2767,7 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 	dscPodName := fmt.Sprintf("%s-0", dscName)
 	dscPVCName := fmt.Sprintf("primary-vol-%s", dscPodName)
 	policyName := fmt.Sprintf("%s-pvc-policy", prefix)
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key
@@ -2714,7 +2800,7 @@ func TestRunStaleDSCPVCRecoveryE2E(t *testing.T) {
 				},
 			},
 		},
-	})
+	}))
 	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	// Step 1: Initial apply installs DSC cleanly and creates primary-vol-<dscName>-0.
@@ -3466,10 +3552,10 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		}
 	}
 
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars:         buildVars(chartOld, 1, 1, false, []string{nsA}),
-	})
+	}))
 	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	// Step 1: Baseline apply (dsc_replicas=1, older chart, [nsA], is_paused=false)
@@ -3519,10 +3605,10 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(pgBody, &pgState), "[%s] Failed parsing BRS PG JSON: %s", stepLabel, string(pgBody))
 		assert.Equal(t, wantPaused, pgState.IsPaused, "[%s] Expected PG isPaused=%v", stepLabel, wantPaused)
-		assert.Len(t, pgState.KubernetesParams.LabelIDs, wantNSCount, "[%s] Expected PG kubernetesParams.labelIds to have %d namespace selector(s), got %v (raw: %s)", stepLabel, wantNSCount, pgState.KubernetesParams.LabelIDs, string(pgBody))
+		require.Len(t, pgState.KubernetesParams.LabelIDs, wantNSCount, "[%s] Expected PG kubernetesParams.labelIds to have %d namespace selector(s), got %v (raw: %s)", stepLabel, wantNSCount, pgState.KubernetesParams.LabelIDs, string(pgBody))
 		labelIDs := make([]int64, 0, len(pgState.KubernetesParams.LabelIDs))
 		for i, clause := range pgState.KubernetesParams.LabelIDs {
-			require.NotEmpty(t, clause, "[%s] Expected non-empty labelIds[%d] in PG JSON: %s", stepLabel, i, string(pgBody))
+			require.Len(t, clause, 1, "[%s] Expected single label ID in labelIds[%d], got %v (raw: %s)", stepLabel, i, clause, string(pgBody))
 			assert.Greater(t, clause[0], int64(0), "[%s] Expected positive BRS label ID in labelIds[%d]", stepLabel, i)
 			labelIDs = append(labelIDs, clause[0])
 		}
@@ -3534,7 +3620,6 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	pvcUID1 := strings.TrimSpace(string(pvcUIDBytes1))
 	require.NotEmpty(t, pvcUID1, "Expected non-empty primary-vol-dsc-0 UID after Step 1")
 	step1LabelIDs := verifyDay2State("step-1-baseline", "7.3.13-release-20260917-27d89876", 1, false, 1)
-	require.Len(t, step1LabelIDs, 1, "Expected 1 namespace label ID after Step 1")
 
 	// Step 2: In-place DSC chart upgrade + scale 1->3 + pause PG + add nsB
 	tfOpts.Vars = buildVars(chartNew, 3, 3, true, []string{nsA, nsB})
@@ -3547,7 +3632,6 @@ func TestRunDay2LifecycleAndScaleOperations(t *testing.T) {
 	require.NoError(t, err, "Failed to read primary-vol-dsc-0 UID after Step 2: %s", string(pvcUIDBytes2))
 	assert.Equal(t, pvcUID1, strings.TrimSpace(string(pvcUIDBytes2)), "Expected primary-vol-dsc-0 UID to survive in-place Helm upgrade without PVC loss")
 	step2LabelIDs := verifyDay2State("step-2-scale-upgrade-pause", "7.3.13-release-20261002-46146703", 3, true, 2)
-	require.Len(t, step2LabelIDs, 2, "Expected 2 namespace label IDs after Step 2")
 	assert.Contains(t, step2LabelIDs, step1LabelIDs[0], "Expected Step 1 namespace %s label ID %d to remain protected in Step 2 (%v)", nsA, step1LabelIDs[0], step2LabelIDs)
 	assert.NotEqual(t, step2LabelIDs[0], step2LabelIDs[1], "Expected distinct BRS label IDs for %s and %s", nsA, nsB)
 
@@ -3666,7 +3750,7 @@ spec:
 	policyName := fmt.Sprintf("%s-pit-policy", prefix)
 	pgName := fmt.Sprintf("%s-pit-pg", prefix)
 
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key.
@@ -3709,7 +3793,7 @@ spec:
 				},
 			},
 		},
-	})
+	}))
 	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
@@ -4100,7 +4184,7 @@ data:
 	policyName := fmt.Sprintf("%s-lbl-policy", prefix)
 	pgName := fmt.Sprintf("%s-lbl-pg", prefix)
 
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: daDir,
 		Vars: map[string]interface{}{
 			// ibmcloud_api_key is picked up automatically from TF_VAR_ibmcloud_api_key.
@@ -4149,7 +4233,7 @@ data:
 				},
 			},
 		},
-	})
+	}))
 	defer destroyTerraformUnlessKeepOnFail(t, tfOpts)
 
 	terraform.InitAndApplyContext(t, context.Background(), tfOpts)
@@ -5249,11 +5333,11 @@ spec:
 	}
 
 	recoveryName := fmt.Sprintf("%s-rh-restore", prefix)
-	tfOpts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
+	tfOpts := addTransientNetworkRetries(terraform.WithDefaultRetryableErrors(t, &terraform.Options{
 		TerraformDir: harnessDir,
 		Vars:         baseVars,
 		Upgrade:      true,
-	})
+	}))
 	defer func() {
 		if t.Failed() && common.DoNotDestroyOnFailure() {
 			return
