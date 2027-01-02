@@ -55,61 +55,73 @@ echo "Security group: ${SECURITY_GROUP_ID}" >&2
 echo "Subnets:        ${SUBNET_IDS_RAW}" >&2
 
 # ---------------------------------------------------------------------------
-# 0. Authenticate and Target
+# 0. Authenticate and Target (isolated IBMCLOUD_HOME avoids parallel CLI races)
 # ---------------------------------------------------------------------------
+init_isolated_ibmcloud_home
+
 echo "Authenticating via ibmcloud CLI..." >&2
-retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -g "${RESOURCE_GROUP_ID}" -q >&2
+export IBMCLOUD_API_KEY
+want_private="false"
+if [ "${PROVIDER_VISIBILITY:-}" = "private" ]; then
+  want_private="true"
+fi
+ibmcloud_login_target "${REGION}" "${RESOURCE_GROUP_ID}" "${want_private}" "${IBMCLOUD_API_ENDPOINT:-}"
 
 # ---------------------------------------------------------------------------
-# 1. Check if VPE already exists (idempotent guard)
+# 1. Check if VPE already exists (idempotent guard + missing subnet IP reconcile)
 # ---------------------------------------------------------------------------
 echo "Checking for existing VPE '${VPE_NAME}' in VPC '${VPC_ID}'..." >&2
 existing=$(retry_cmd 3 10 ibmcloud is endpoint-gateways --output json | \
-  jq -r ".[] | select(.name == \"${VPE_NAME}\" and .vpc.id == \"${VPC_ID}\") | .id")
+  jq -r --arg vpe_name "${VPE_NAME}" --arg vpc_id "${VPC_ID}" '.[] | select(.name == $vpe_name and .vpc.id == $vpc_id) | .id')
 
 if [ -n "${existing}" ]; then
-  echo "VPE '${VPE_NAME}' already exists (id=${existing}) — skipping creation." >&2
-  echo "${existing}"
-  exit 0
+  VPE_ID="${existing}"
+  echo "VPE '${VPE_NAME}' already exists (id=${VPE_ID}) — reconciling subnet reserved IPs." >&2
+else
+  # ---------------------------------------------------------------------------
+  # 2. Create the VPE gateway
+  # ---------------------------------------------------------------------------
+  echo "Creating VPE gateway '${VPE_NAME}'..." >&2
+
+  vpe_body=$(retry_cmd 3 10 ibmcloud is endpoint-gateway-create \
+    --name "${VPE_NAME}" \
+    --vpc "${VPC_ID}" \
+    --target "${SERVICE_CRN}" \
+    --resource-group-id "${RESOURCE_GROUP_ID}" \
+    --sg "${SECURITY_GROUP_ID}" \
+    --output json)
+
+  VPE_ID=$(echo "${vpe_body}" | jq -r '.id')
+  echo "✓ VPE created: ${VPE_ID}" >&2
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Create the VPE gateway
-# ---------------------------------------------------------------------------
-echo "Creating VPE gateway '${VPE_NAME}'..." >&2
-
-vpe_body=$(ibmcloud is endpoint-gateway-create \
-  --name "${VPE_NAME}" \
-  --vpc "${VPC_ID}" \
-  --target "${SERVICE_CRN}" \
-  --resource-group-id "${RESOURCE_GROUP_ID}" \
-  --sg "${SECURITY_GROUP_ID}" \
-  --output json)
-
-VPE_ID=$(echo "${vpe_body}" | jq -r '.id')
-echo "✓ VPE created: ${VPE_ID}" >&2
-
-# ---------------------------------------------------------------------------
-# 3. Create a reserved IP in each subnet and bind it to the VPE
+# 3. Ensure a bound reserved IP with --auto-delete true exists in each subnet
 # ---------------------------------------------------------------------------
 IFS=',' read -ra SUBNETS <<< "${SUBNET_IDS_RAW}"
 for subnet_id in "${SUBNETS[@]}"; do
   subnet_id="${subnet_id// /}"   # trim spaces
   [ -z "${subnet_id}" ] && continue
 
-  echo "Creating reserved IP in subnet ${subnet_id}..." >&2
+  if [ -n "${existing}" ]; then
+    existing_rip=$(retry_cmd 3 5 ibmcloud is subnet-reserved-ips "${subnet_id}" --output json 2>/dev/null | \
+      jq -r --arg vpe "${VPE_ID}" '.[]? | select(.target.id == $vpe) | .id' | head -n 1 || true)
+    if [ -n "${existing_rip}" ]; then
+      echo "✓ Reserved IP ${existing_rip} already bound to VPE ${VPE_ID} in subnet ${subnet_id}." >&2
+      continue
+    fi
+  fi
 
-  rip_body=$(ibmcloud is subnet-reserved-ip-create "${subnet_id}" \
-    --auto-delete false \
+  echo "Creating and binding reserved IP in subnet ${subnet_id}..." >&2
+
+  rip_body=$(retry_cmd 3 10 ibmcloud is subnet-reserved-ip-create "${subnet_id}" \
+    --target "${VPE_ID}" \
+    --trt endpoint_gateway \
+    --auto-delete true \
     --output json)
 
   RIP_ID=$(echo "${rip_body}" | jq -r '.id')
-  echo "✓ Reserved IP ${RIP_ID} in subnet ${subnet_id}" >&2
-
-  # Bind the reserved IP to the VPE (idempotent)
-  retry_cmd 3 10 ibmcloud is endpoint-gateway-reserved-ip-bind "${VPE_ID}" --rip "${RIP_ID}" --output json >/dev/null
-
-  echo "✓ Reserved IP ${RIP_ID} bound to VPE ${VPE_ID}" >&2
+  echo "✓ Reserved IP ${RIP_ID} created and bound to VPE ${VPE_ID} in subnet ${subnet_id} (auto-delete=true)" >&2
   echo "${RIP_ID}"
 done
 

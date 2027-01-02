@@ -61,13 +61,13 @@ variable "source_cluster_resource_group_id" {
 }
 
 variable "brs_resource_group_id" {
-  description = "Resource group ID in which to create the BRS instance. Defaults to `cluster_resource_group_id` when null (same-account deployments). Set this to a resource group in the target account when the BRS instance lives in a different IBM Cloud account from the cluster."
+  description = "Resource group ID in which to create the BRS instance. Defaults to `source_cluster_resource_group_id` when null (same-account deployments). Set this to a resource group in the target account when the BRS instance lives in a different IBM Cloud account from the cluster."
   type        = string
   default     = null
 }
 
 variable "vpc_block_csi_driver_version" {
-  description = "Target version for the `vpc-block-csi-driver` addon on the source cluster. The DA fetches all currently installed addons and upgrades (or installs) `vpc-block-csi-driver` to this version while preserving all other addons. Only applies to VPC clusters — ignored for Classic."
+  description = "Target version for the `vpc-block-csi-driver` addon on the source cluster. With `manage_all_addons = false`, the DA installs or upgrades only `vpc-block-csi-driver` to this version without modifying or removing other cluster addons. Only applies to VPC clusters — ignored for Classic."
   type        = string
   default     = "5.2"
   nullable    = false
@@ -87,9 +87,9 @@ variable "add_cluster_tags" {
 }
 
 variable "source_cluster_config_endpoint_type" {
-  description = "The type of endpoint to use for the cluster config access: `default`, `private`, `vpe`, or `link`. The `default` value uses the default endpoint of the cluster."
+  description = "The type of endpoint to use for the cluster config access: `default`, `private`, `vpe`, or `link`. The `default` value uses whichever endpoint is available on the cluster (public if enabled, otherwise private). Override to `private`, `vpe`, or `link` when running from within the same or peered VPC / private Schematics agent."
   type        = string
-  default     = "private"
+  default     = "default"
   nullable    = false # use default if null is passed in
   validation {
     error_message = "Invalid endpoint type. Valid values are `default`, `private`, `vpe`, or `link`."
@@ -143,10 +143,15 @@ variable "deployment_mode" {
 # Backup Related
 ##############################################################
 variable "auto_protect_policy_name" {
-  description = "Name of the existing protection policy to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
+  description = "Name of the protection policy (must match an entry in `policies`) to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. Only relevant when `enable_auto_protect` is true and `deployment_mode` is 'backup_only' or 'full_backup_recovery'."
   type        = string
   default     = "Basic"
   nullable    = false
+
+  validation {
+    condition     = var.deployment_mode == "connected_component" || !var.enable_auto_protect || contains([for p in coalesce(var.policies, []) : p.name], var.auto_protect_policy_name)
+    error_message = "When `enable_auto_protect` is true (outside `connected_component` mode), `auto_protect_policy_name` must match an entry in `policies` (for example, `{ name = \"Basic\", create_new_policy = false }`)."
+  }
 }
 
 variable "dsc_chart_uri" {
@@ -260,9 +265,16 @@ variable "protection_groups" {
     # Object IDs to exclude
     exclude_object_ids = optional(list(number))
 
-    # Label-based namespace selection (2D array of label IDs)
-    label_ids         = optional(list(number))
-    exclude_label_ids = optional(list(number))
+    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    source_id           = optional(number)
+    label_ids           = optional(list(list(number)))
+    exclude_label_ids   = optional(list(list(number)))
+    label_names         = optional(list(list(string)))
+    exclude_label_names = optional(list(list(string)))
+
+    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm >= 2.12.0)
+    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection
+    cluster_scoped_resource_inclusion_policy = optional(string)
 
     # Global label-based inclusion filter
     include_params = optional(object({
@@ -347,6 +359,44 @@ variable "protection_groups" {
   }))
   default  = null
   nullable = true
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      pg.cluster_scoped_resource_inclusion_policy == null ||
+      contains(["kIncludeAll", "kExcludeAll", "kDependentOnly", "kGranularSelection"], pg.cluster_scoped_resource_inclusion_policy)
+    ])
+    error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
+  }
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      !(length(coalesce(pg.label_names, [])) > 0 && length(coalesce(pg.label_ids, [])) > 0) &&
+      !(length(coalesce(pg.exclude_label_names, [])) > 0 && length(coalesce(pg.exclude_label_ids, [])) > 0)
+    ])
+    error_message = "`label_names` conflicts with `label_ids`, and `exclude_label_names` conflicts with `exclude_label_ids`."
+  }
+
+  validation {
+    condition = var.protection_groups == null || alltrue([
+      for pg in coalesce(var.protection_groups, []) :
+      pg.cluster_scoped_resource_inclusion_policy != "kGranularSelection" || (
+        (length(coalesce(try(pg.include_params.selected_resources, null), [])) > 0) !=
+        (length(coalesce(try(pg.exclude_params.selected_resources, null), [])) > 0)
+      )
+    ])
+    error_message = "When `cluster_scoped_resource_inclusion_policy` is 'kGranularSelection', exactly one of `include_params.selected_resources` or `exclude_params.selected_resources` must be non-empty (mutually exclusive)."
+  }
+
+  validation {
+    condition = var.protection_groups == null || alltrue(flatten([
+      for pg in coalesce(var.protection_groups, []) : [
+        for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
+      ]
+    ]))
+    error_message = "`protection_groups[*].objects[*].exclude_pvcs` is not supported with IBM provider v2.12.0 because `exclude_pvcs.id` and `exclude_pvcs.name` are computed-only in the provider schema (IBM-Cloud/terraform-provider-ibm#7163). Use `include_pvcs` or `exclude_params` instead."
+  }
 }
 
 
@@ -403,7 +453,7 @@ variable "source_dsc_worker_pool_flavor" {
 }
 
 variable "target_dsc_worker_pool_flavor" {
-  description = "The machine flavor for the target cluster Data Source Connector worker pool. Defaults to `bxf.4x16` for VPC clusters and `b3c.4x16` for classic clusters when left at the default. Override with any compatible flavor for the cluster type (e.g. `bxf.8x32` for VPC, `b3c.8x32` for classic)."
+  description = "The machine flavor for the target VPC cluster Data Source Connector worker pool. Defaults to `bxf.4x16`. Override with any compatible VPC flavor (e.g. `bxf.8x32`)."
   type        = string
   default     = "bxf.4x16"
   nullable    = false
@@ -460,6 +510,13 @@ variable "brs_endpoint_type" {
   }
 }
 
+variable "install_required_binaries" {
+  type        = bool
+  description = "When true (default), downloads missing CLI tools (`jq`, `kubectl`, `ibmcloud`, and the `br`/`ks` plugins) to `/tmp` if they are not already present on PATH. Set to `false` on air-gapped or pre-baked runners where all required binaries are already installed."
+  default     = true
+  nullable    = false
+}
+
 variable "datamover_service_type" {
   type        = string
   description = "Service type used for datamover communication during source registration. Allowed values are `kHostPort` (default, recommended), `kNodePort`, `kLoadBalancer` and `kClusterIp`."
@@ -496,7 +553,30 @@ variable "registration_images" {
     init_container              = optional(string)
   })
   default     = null
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider v2.12.0 and is therefore not configurable here."
+}
+
+variable "upgrade_mode" {
+  type        = string
+  default     = null
+  description = "Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null."
+
+  validation {
+    condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
+    error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
+  }
+
+  validation {
+    condition     = var.upgrade_mode == null || var.upgrade_mode == "kManual" || var.registration_images == null
+    error_message = "`registration_images` must be null when `upgrade_mode` is 'kAlwaysAsk' or 'kAlwaysAllow'."
+  }
+}
+
+variable "approve_kubernetes_component_upgrade" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`. Note: this is a one-shot action resource in Terraform state; to approve subsequent upgrades later, toggle this flag or taint/replace the resource."
 }
 
 variable "source_kube_type" {
@@ -528,7 +608,7 @@ variable "brs_instance_name" {
   default     = null
 
   validation {
-    condition     = var.existing_brs_instance_crn != null || var.brs_instance_name != null
+    condition     = (var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "") || var.brs_instance_name != null
     error_message = "`brs_instance_name` is required when `existing_brs_instance_crn` is not provided."
   }
 }
@@ -593,7 +673,7 @@ variable "region" {
   default     = null
 
   validation {
-    condition     = var.existing_brs_instance_crn != null || var.region != null
+    condition     = (var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "") || var.region != null
     error_message = "`region` is required when `existing_brs_instance_crn` is not provided."
   }
 }
@@ -633,7 +713,7 @@ variable "source_connection_env_type" {
 }
 
 variable "policies" {
-  description = "A list of protection policies to create or look up. Set `create_new_policy` to `true` (default) to create a new policy with the specified `schedule` and `retention`. Set `create_new_policy` to `false` to reference an existing policy by `name`."
+  description = "A list of protection policies to create or look up. Set `create_new_policy` to `true` to create a new policy with the specified `schedule` and `retention`. Set `create_new_policy` to `false` (default) to reference an existing policy by `name`."
   type = list(object({
     name                      = string
     create_new_policy         = optional(bool, false)
@@ -827,23 +907,18 @@ variable "policies" {
             unit             = string
             data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
           })
-          extended_retention = optional(list(object({
-            schedule = object({
-              unit      = string
-              frequency = number
-            })
-            retention = object({
-              duration         = number
-              unit             = string
-              data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
-            })
-            run_type  = optional(string, "Regular")
-            config_id = optional(string)
+          log_retention = optional(object({
+            duration         = number
+            unit             = string
+            data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
+          }))
+          run_timeouts = optional(list(object({
+            timeout_mins = optional(number)
+            backup_type  = optional(string)
           })))
         })))
         replication_targets = optional(list(object({
           target_type         = string
-          target_id           = number
           backup_run_type     = optional(string)
           config_id           = optional(string)
           copy_on_run_success = optional(bool)
@@ -856,19 +931,26 @@ variable "policies" {
             unit             = string
             data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
           })
-          extended_retention = optional(list(object({
-            schedule = object({
-              unit      = string
-              frequency = number
-            })
-            retention = object({
-              duration         = number
-              unit             = string
-              data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
-            })
-            run_type  = optional(string, "Regular")
-            config_id = optional(string)
+          log_retention = optional(object({
+            duration         = number
+            unit             = string
+            data_lock_config = optional(object({ mode = string, unit = string, duration = number, enable_worm_on_external_target = optional(bool, false) }))
+          }))
+          run_timeouts = optional(list(object({
+            timeout_mins = optional(number)
+            backup_type  = optional(string)
           })))
+          aws_target_config = optional(object({
+            region    = number
+            source_id = number
+          }))
+          azure_target_config = optional(object({
+            resource_group = optional(number)
+            source_id      = number
+          }))
+          remote_target_config = optional(object({
+            cluster_id = number
+          }))
         })))
       }))
     }))
@@ -885,6 +967,7 @@ variable "policies" {
       unit     = "Days"
     }
   }]
+  nullable = false
 
   # 1. Structural Validation
   validation {
@@ -929,6 +1012,19 @@ variable "policies" {
       )
     ])
     error_message = "Data lock mode must be 'Compliance' or 'Administrative'."
+  }
+
+  # 4b. WORM consistency: if local retention enables data_lock_config, every extended_retention entry must also enable it
+  validation {
+    condition = alltrue([
+      for p in var.policies : (
+        try(p.retention.data_lock_config, null) == null ? true : alltrue([
+          for ext in coalesce(p.extended_retention, []) :
+          try(ext.retention.data_lock_config, null) != null
+        ])
+      )
+    ])
+    error_message = "When local retention has `data_lock_config` (WORM), every `extended_retention` entry must also define `data_lock_config`."
   }
 
   # 5. Blackout Window Weekdays (Registry Constraint: Proper case day names)
@@ -1020,7 +1116,7 @@ variable "recovery_wait_timeout_minutes" {
   nullable    = false
 
   validation {
-    condition     = var.recovery_wait_timeout_minutes > 0 && var.recovery_wait_timeout_minutes <= 120
+    condition     = var.recovery_wait_timeout_minutes >= 1 && var.recovery_wait_timeout_minutes <= 120
     error_message = "`recovery_wait_timeout_minutes` must be between 1 and 120 minutes."
   }
 }
@@ -1042,31 +1138,31 @@ variable "recovery_poll_interval_seconds" {
 ##############################################################################
 
 variable "target_cluster_id" {
-  description = "Target cluster ID for cross-cluster recovery. Required when `recovery_type` is 'cross-cluster'."
+  description = "Target cluster ID for cross-cluster recovery or connected-component setup. Required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   type        = string
   default     = null
 
   validation {
-    condition     = var.recovery_type != "cross-cluster" || var.target_cluster_id != null
-    error_message = "`target_cluster_id` is required when `recovery_type` is 'cross-cluster'."
+    condition     = !((var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster") || var.deployment_mode == "connected_component") || var.target_cluster_id != null
+    error_message = "`target_cluster_id` is required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   }
 }
 
 variable "target_cluster_resource_group_id" {
-  description = "Target cluster resource group ID for cross-cluster recovery. Required when `recovery_type` is 'cross-cluster'."
+  description = "Target cluster resource group ID for cross-cluster recovery or connected-component setup. Required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   type        = string
   default     = null
 
   validation {
-    condition     = var.recovery_type != "cross-cluster" || var.target_cluster_resource_group_id != null
-    error_message = "`target_cluster_resource_group_id` is required when `recovery_type` is 'cross-cluster'."
+    condition     = !((var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster") || var.deployment_mode == "connected_component") || var.target_cluster_resource_group_id != null
+    error_message = "`target_cluster_resource_group_id` is required when `deployment_mode` is 'connected_component' or when `deployment_mode` is 'full_backup_recovery' and `recovery_type` is 'cross-cluster'."
   }
 }
 
 variable "target_cluster_config_endpoint_type" {
-  description = "Endpoint type for target cluster config access in cross-cluster recovery. Valid values: 'default', 'private', 'vpe', 'link'."
+  description = "Endpoint type for target cluster config access in cross-cluster recovery. Valid values: 'default', 'private', 'vpe', 'link'. The 'default' value uses whichever endpoint is available on the target cluster (public if enabled, otherwise private). Override to 'private', 'vpe', or 'link' when running from within the same or peered VPC / private Schematics agent."
   type        = string
-  default     = "private"
+  default     = "default"
   nullable    = false
 
   validation {
@@ -1077,8 +1173,22 @@ variable "target_cluster_config_endpoint_type" {
 
 variable "target_connection_env_type" {
   type        = string
-  description = "Connection environment type for the target cluster. Must be consistent with the target cluster's infrastructure type. Allowed values are 'kIksVpc', 'kIksClassic', 'kRoksVpc', 'kRoksClassic'. When null (default), falls back to `source_connection_env_type`. Set this explicitly for Classic→VPC cross-cluster recovery where the source is Classic and the target is VPC."
+  description = "Connection environment type for the target VPC cluster. Allowed values are 'kIksVpc' and 'kRoksVpc' (Classic target clusters are not supported). When null (default), falls back to `source_connection_env_type` (must be set explicitly when `source_connection_env_type` is Classic)."
   default     = null
+
+  validation {
+    condition     = var.target_connection_env_type == null || contains(["kIksVpc", "kRoksVpc"], var.target_connection_env_type)
+    error_message = "`target_connection_env_type` must be null, 'kIksVpc', or 'kRoksVpc'. Classic target clusters are not supported."
+  }
+
+  validation {
+    condition = !(
+      (var.deployment_mode == "connected_component" || (var.deployment_mode == "full_backup_recovery" && var.recovery_type == "cross-cluster")) &&
+      var.target_connection_env_type == null &&
+      contains(["kIksClassic", "kRoksClassic"], var.source_connection_env_type)
+    )
+    error_message = "Classic target clusters are not supported. When `source_connection_env_type` is Classic and a target cluster is deployed (`connected_component` or `cross-cluster` recovery), explicitly set `target_connection_env_type` to 'kIksVpc' or 'kRoksVpc'."
+  }
 }
 
 variable "target_kube_type" {
@@ -1093,7 +1203,7 @@ variable "target_kube_type" {
 }
 
 variable "target_brs_connection_name" {
-  description = "Name for the BRS connection to the target cluster in cross-cluster recovery or connected component setup. If null, defaults to '{source_cluster_id}-target-connection'."
+  description = "Name for the BRS connection to the target cluster in cross-cluster recovery or connected component setup. If null, defaults to '{target_cluster_id}-target-connection'."
   type        = string
   default     = null
 }
@@ -1106,7 +1216,7 @@ variable "target_brs_create_new_connection" {
 }
 
 variable "target_dsc_storage_class" {
-  description = "Storage class for the Data Source Connector persistent volume on the target cluster. When null (default), it automatically uses 'ibmc-vpc-block-metro-5iops-tier' for VPC target clusters and 'ibmc-block-silver' for Classic target clusters based on `target_connection_env_type`."
+  description = "Storage class for the Data Source Connector persistent volume on the target VPC cluster. When null (default), it automatically uses 'ibmc-vpc-block-metro-5iops-tier'."
   type        = string
   default     = null
 }

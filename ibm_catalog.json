@@ -299,6 +299,10 @@
               ]
             },
             {
+              "key": "install_required_binaries",
+              "display_name": "Install Required CLI Binaries"
+            },
+            {
               "key": "brs_resource_group_id",
               "display_name": "BRS Resource Group ID",
               "custom_config": {
@@ -312,7 +316,8 @@
             },
             {
               "key": "source_brs_connection_name",
-              "display_name": "Backup Recovery Service Connection Name"
+              "display_name": "Backup Recovery Service Connection Name",
+              "required": true
             },
             {
               "key": "source_brs_create_new_connection",
@@ -366,6 +371,7 @@
             {
               "key": "source_connection_env_type",
               "display_name": "Connection Environment Type",
+              "required": true,
               "options": [
                 {
                   "displayname": "IKS VPC",
@@ -533,6 +539,28 @@
               }
             },
             {
+              "key": "upgrade_mode",
+              "display_name": "Kubernetes Component Upgrade Mode",
+              "options": [
+                {
+                  "displayname": "Manual (kManual)",
+                  "value": "kManual"
+                },
+                {
+                  "displayname": "Always Ask (kAlwaysAsk)",
+                  "value": "kAlwaysAsk"
+                },
+                {
+                  "displayname": "Always Allow (kAlwaysAllow)",
+                  "value": "kAlwaysAllow"
+                }
+              ]
+            },
+            {
+              "key": "approve_kubernetes_component_upgrade",
+              "display_name": "Approve Kubernetes Component Upgrade"
+            },
+            {
               "key": "access_tags",
               "display_name": "Access Tags"
             },
@@ -685,16 +713,8 @@
                   "value": "kIksVpc"
                 },
                 {
-                  "displayname": "IKS Classic",
-                  "value": "kIksClassic"
-                },
-                {
                   "displayname": "ROKS VPC",
                   "value": "kRoksVpc"
-                },
-                {
-                  "displayname": "ROKS Classic",
-                  "value": "kRoksClassic"
                 }
               ],
               "hidden": {

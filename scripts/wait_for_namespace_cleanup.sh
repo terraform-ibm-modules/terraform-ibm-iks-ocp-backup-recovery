@@ -23,8 +23,14 @@ MAX_ATTEMPTS="${2:-20}"
 BINARIES_PATH="${3:-/tmp}"
 SLEEP_DURATION=30
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/common_utils.sh
+source "${SCRIPT_DIR}/common_utils.sh"
+
 # The binaries downloaded by install-binaries are placed in binaries_path (default: /tmp)
-export PATH=$PATH:${BINARIES_PATH}
+if [[ ":${PATH}:" != *":${BINARIES_PATH}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH}"
+fi
 
 echo "Waiting for BRS-managed resources to be cleaned up..."
 echo "DSC Namespace: $DSC_NAMESPACE"
@@ -59,6 +65,9 @@ if ! command -v kubectl >/dev/null 2>&1; then
   manual_cleanup_notice
   exit 0
 fi
+
+# Refresh kubeconfig on ephemeral destroy runners if KUBECONFIG is empty or stale.
+ensure_kubeconfig || true
 
 if [ -z "${KUBECONFIG:-}" ]; then
   echo "ERROR: KUBECONFIG is empty — no cluster credentials available to this provisioner." >&2

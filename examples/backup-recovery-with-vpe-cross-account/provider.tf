@@ -24,7 +24,7 @@
 # brs_region defaults to var.region when not set explicitly.
 provider "ibm" {
   ibmcloud_api_key = var.ibmcloud_api_key
-  region           = var.brs_region != null ? var.brs_region : var.region
+  region           = local.brs_region
 }
 
 # Source-account provider alias — cluster / VPC account.

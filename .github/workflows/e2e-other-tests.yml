@@ -1,0 +1,92 @@
+name: E2E Other Tests (On-Demand)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      # Notable on-demand targets (pass as ^TestName$):
+      #   - TestRunFullyConfigurableSameClusterRecovery
+      #   - TestRunFullyConfigurableRWXFileStorage (enables vpc-file-csi-driver 2.0)
+      #   - TestRunFullyConfigurableKMSEncryptedPVCs
+      #   - TestRunFullyConfigurableDSCOnVPCFileStorage (COV-32; requires RUN_ROKS_FILE_DSC=true)
+      #   - TestRunFullyConfigurableDSCOnODFStorage (COV-33; 3-zone 6x bx2.16x64, use timeout_minutes >= 240)
+      #   - TestRunFullyConfigurableIKSDSCFileAndBlock (COV-34)
+      #   - TestRunRootRestoreHooks (COV-31 E2E)
+      test_regex:
+        description: "Go test -run regex (e.g. ^TestRunFullyConfigurableSameClusterRecovery$)"
+        required: true
+        type: string
+        default: "^TestRunFullyConfigurableSameClusterRecovery$"
+      timeout_minutes:
+        description: "Go test timeout in minutes"
+        required: false
+        type: string
+        default: "240"
+      do_not_destroy_on_failure:
+        description: "Keep provisioned resources if the test fails (for debugging)"
+        required: false
+        type: boolean
+        default: false
+      run_roks_file_dsc:
+        description: "Opt in to COV-32 (TestRunFullyConfigurableDSCOnVPCFileStorage)"
+        required: false
+        type: boolean
+        default: false
+      run_new_brs_instance:
+        description: "Opt in to COV-19 (TestRunFullyConfigurableNewBRSInstance)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  run-e2e-other-test:
+    name: Run E2E Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    container:
+      image: icr.io/goldeneye_images/goldeneye-ci-image:stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Configure git safe.directory
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Log in to IBM Cloud CLI
+        env:
+          IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+        run: |
+          ibmcloud login --apikey "${IBMCLOUD_API_KEY}" --no-region -q
+
+      - name: Run selected Go E2E test(s)
+        working-directory: tests
+        env:
+          TF_VAR_ibmcloud_api_key: ${{ secrets.IBMCLOUD_API_KEY }}
+          IC_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+          IBMCLOUD_API_KEY: ${{ secrets.IBMCLOUD_API_KEY }}
+          DO_NOT_DESTROY_ON_FAILURE: ${{ inputs.do_not_destroy_on_failure }}
+          RUN_ROKS_FILE_DSC: ${{ inputs.run_roks_file_dsc }}
+          RUN_NEW_BRS_INSTANCE: ${{ inputs.run_new_brs_instance }}
+          TEST_REGEX: ${{ inputs.test_regex }}
+          TIMEOUT_MINS: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          TIMEOUT_VAL="${TIMEOUT_MINS:-240}"
+          if ! [[ "${TIMEOUT_VAL}" =~ ^[0-9]+$ ]] || (( TIMEOUT_VAL < 1 || TIMEOUT_VAL > 300 )); then
+            echo "ERROR: timeout_minutes must be an integer between 1 and 300 (leaving >=60m headroom below the 360m job limit for teardown); got '${TIMEOUT_VAL}'" >&2
+            exit 1
+          fi
+          matched_tests=$(go test -list "${TEST_REGEX}" . | grep '^Test' || true)
+          if [[ -z "${matched_tests}" ]]; then
+            echo "ERROR: test_regex '${TEST_REGEX}' matched zero tests — refusing silent green exit" >&2
+            exit 1
+          fi
+          echo "Matched test(s):"
+          printf '%s\n' "${matched_tests}"
+          go test -run "${TEST_REGEX}" -count=1 -v -timeout "${TIMEOUT_VAL}m" .

@@ -7,15 +7,15 @@
 [![semantic-release](https://img.shields.io/badge/%20%20%F0%9F%93%A6%F0%9F%9A%80-semantic--release-e10079.svg)](https://github.com/semantic-release/semantic-release)
 [![Terraform Registry](https://img.shields.io/badge/terraform-registry-623CE4?logo=terraform)](https://registry.terraform.io/modules/terraform-ibm-modules/iks-ocp-backup-recovery/ibm/latest)
 
-This module deploys the **Data Source Connector (DSC)** via Helm into an **IBM Kubernetes Service (IKS) or Red Hat OpenShift on IBM Cloud** cluster, registers the cluster with **[IBM Backup & Recovery Service](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-data-source-connector-iks-roks)**, and creates a **configurable protection policy**.
+This module deploys the **Data Source Connector (DSC)** via Helm into an **IBM Kubernetes Service (IKS) or Red Hat OpenShift on IBM Cloud** cluster, registers the cluster with **[IBM Backup & Recovery Service](https://cloud.ibm.com/docs/backup-recovery?topic=backup-recovery-data-source-connector-iks-roks)**, and configures **Kubernetes protection groups and recovery operations** (against a BRS instance and policies provisioned via `terraform-ibm-modules/backup-recovery/ibm`).
 
 It automates:
 
-- Security group rules for DSC-to-BRS communication
-- Helm deployment of the DSC chart
-- ServiceAccount + token generation
-- Cluster registration with IBM B&R
-- Flexible backup policy with incremental schedules, retention, and optional data lock (WORM)
+- Dedicated (or shared) DSC worker pool provisioning and zone-aware StorageClass setup
+- Helm v3 deployment of the DSC chart (with dynamic BRS connector metadata discovery)
+- `brsagent` ServiceAccount, RBAC, and token generation
+- Cluster registration with IBM Backup & Recovery Service (including BaaS 7.3.13 `upgrade_mode`, `datamover_service_type`, and DataMover tolerations)
+- Protection groups (namespace `label_names` / `label_ids`, `cluster_scoped_resource_inclusion_policy`, quiesce hooks) and optional automated recovery (`restore_hooks`, cross-cluster restore)
 
 ## 📖 Protection Group Configuration Guide
 
@@ -32,6 +32,14 @@ For detailed guidance on configuring Kubernetes Protection Groups, including lim
       <li>
         <a href="https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-cross-cluster">Cross-Cluster Backup and Recovery example</a>
         <a href="https://cloud.ibm.com/schematics/workspaces/create?workspace_name=iks-ocp-backup-recovery-backup-recovery-cross-cluster-example&repository=https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-cross-cluster"><img src="https://img.shields.io/badge/Deploy%20with%20IBM%20Cloud%20Schematics-0f62fe?style=flat&logo=ibm&logoColor=white&labelColor=0f62fe" alt="Deploy with IBM Cloud Schematics" style="height: 16px; vertical-align: text-bottom; margin-left: 5px;"></a>
+      </li>
+      <li>
+        <a href="https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-with-vpe">Backup and Recovery with VPE (Same-Account) Example</a>
+        <a href="https://cloud.ibm.com/schematics/workspaces/create?workspace_name=iks-ocp-backup-recovery-backup-recovery-with-vpe-example&repository=https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-with-vpe"><img src="https://img.shields.io/badge/Deploy%20with%20IBM%20Cloud%20Schematics-0f62fe?style=flat&logo=ibm&logoColor=white&labelColor=0f62fe" alt="Deploy with IBM Cloud Schematics" style="height: 16px; vertical-align: text-bottom; margin-left: 5px;"></a>
+      </li>
+      <li>
+        <a href="https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-with-vpe-cross-account">Backup and Recovery with VPE (Cross-Account) Example</a>
+        <a href="https://cloud.ibm.com/schematics/workspaces/create?workspace_name=iks-ocp-backup-recovery-backup-recovery-with-vpe-cross-account-example&repository=https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/backup-recovery-with-vpe-cross-account"><img src="https://img.shields.io/badge/Deploy%20with%20IBM%20Cloud%20Schematics-0f62fe?style=flat&logo=ibm&logoColor=white&labelColor=0f62fe" alt="Deploy with IBM Cloud Schematics" style="height: 16px; vertical-align: text-bottom; margin-left: 5px;"></a>
       </li>
       <li>
         <a href="https://github.com/terraform-ibm-modules/terraform-ibm-iks-ocp-backup-recovery/tree/main/examples/kubernetes">Kubernetes example</a>
@@ -59,138 +67,138 @@ For detailed guidance on configuring Kubernetes Protection Groups, including lim
 
 ```hcl
 # ############################################################################
-# Init cluster config for helm
+# Init cluster config for helm and kubernetes providers
 # ############################################################################
 
 data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id = "xxxxxxxxx" # replace with cluster ID or name
+  admin           = true
 }
 
 # ############################################################################
-# Config providers
+# Configure providers (Helm v3 syntax)
 # ############################################################################
 
 provider "ibm" {
-  ibmcloud_api_key = "xxxxxxxxxxxx"  # pragma: allowlist secret
+  ibmcloud_api_key = var.ibmcloud_api_key # pragma: allowlist secret
+  region           = var.region
 }
 
 provider "helm" {
-  kubernetes {
+  kubernetes = {
     host                   = data.ibm_container_cluster_config.cluster_config.host
-    token                  = data.ibm_container_cluster_config.cluster_config.token
-    cluster_ca_certificate = data.ibm_container_cluster_config.cluster_config.ca_certificate
+    client_certificate     = base64decode(data.ibm_container_cluster_config.cluster_config.admin_certificate)
+    client_key             = base64decode(data.ibm_container_cluster_config.cluster_config.admin_key)
+    cluster_ca_certificate = base64decode(data.ibm_container_cluster_config.cluster_config.ca_certificate)
   }
 }
 
 provider "kubernetes" {
   host                   = data.ibm_container_cluster_config.cluster_config.host
-  token                  = data.ibm_container_cluster_config.cluster_config.token
-  cluster_ca_certificate = data.ibm_container_cluster_config.cluster_config.ca_certificate
+  client_certificate     = base64decode(data.ibm_container_cluster_config.cluster_config.admin_certificate)
+  client_key             = base64decode(data.ibm_container_cluster_config.cluster_config.admin_key)
+  cluster_ca_certificate = base64decode(data.ibm_container_cluster_config.cluster_config.ca_certificate)
 }
 
 # ############################################################################
-# Install DSC
+# Create or reference BRS instance, connection, and policies
 # ############################################################################
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"  # Replace "X.Y.Z" with a release version to lock into a specific release
-  cluster_id                    = "xxxxxxx" # replace with ID of the cluster
-  cluster_resource_group_id     = "xxxxxxx" # replace with ID of the cluster resource group
-  dsc_registration_token        = "xxxxxxx" # replace with Registration_token
-  connection_id                 = "xxxxxxx" # replace with connection ID
-  # --- B&R Instance ---
-  brs_instance_guid   = "xxxxxxx" # replace with ID of the BRS instance
-  brs_instance_region = var.region
-  brs_endpoint_type   = "public"
-  brs_tenant_id       = "xxxxxxx" # replace with tenant ID of the BRS instance
-  # --- Backup Policy ---
-  policy = {
-    name = "daily-with-monthly-retention"
+
+module "brs_instance" {
+  source  = "terraform-ibm-modules/backup-recovery/ibm"
+  version = "2.0.1"
+
+  region                    = var.region
+  resource_group_id         = var.resource_group_id
+  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
+  existing_brs_instance_crn = var.existing_brs_instance_crn
+  create_new_instance       = false
+  connection_name           = "my-cluster-connection"
+  connection_env_type       = "kRoksVpc"
+  endpoint_type             = "public"
+  policies = [{
+    name              = "daily-with-monthly-retention"
+    create_new_policy = true
     schedule = {
-      unit      = "Hours"
-      frequency = 24
+      unit          = "Hours"
+      hour_schedule = { frequency = 24 }
     }
     retention = {
       duration = 4
       unit     = "Weeks"
     }
-    use_default_backup_target = true
-  }
+  }]
+}
+
+# ############################################################################
+# Deploy DSC, register cluster, and protect workloads
+# ############################################################################
+
+module "backup_recovery" {
+  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
+  version = "X.Y.Z" # Replace "X.Y.Z" with a release version to lock into a specific release
+
+  ibmcloud_api_key          = var.ibmcloud_api_key # pragma: allowlist secret
+  cluster_id                = "xxxxxxx" # replace with ID of the cluster
+  cluster_resource_group_id = var.resource_group_id
+  kube_type                 = "openshift" # or "kubernetes" for IKS
+  connection_env_type       = "kRoksVpc"  # or "kIksVpc" / "kRoksClassic" / "kIksClassic"
+
+  # --- BRS Prerequisite Inputs (from module.brs_instance) ---
+  brs_endpoint_type        = "public" # or "private"
+  brs_instance_guid        = module.brs_instance.brs_instance_guid
+  brs_instance_crn         = module.brs_instance.brs_instance_crn
+  brs_tenant_id            = module.brs_instance.tenant_id
+  brs_connection_id        = module.brs_instance.connection_id
+  brs_registration_token   = module.brs_instance.registration_token
+  brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+
+  # --- Protection Groups ---
+  enable_auto_protect = false
+  protection_groups = [{
+    name        = "production-backup"
+    policy_name = "daily-with-monthly-retention"
+    objects     = [{ name = "production-namespace" }]
+  }]
 }
 ```
 
 #### Single-Shot Backup and Recovery Example
 
-This module supports **automatic recovery** that runs in the same `terraform apply` as the backup, with no manual intervention required:
+This module supports **automatic recovery** (`deployment_mode = "full_backup_recovery"`) that triggers a backup, polls for completion, and runs configured `recoveries` in the same `terraform apply`:
 
 ```hcl
 module "backup_recovery" {
   source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
   version = "X.Y.Z"
 
-  # ... cluster and BRS configuration ...
+  # ... cluster and BRS prerequisite inputs (see Usage above) ...
 
-  # Protection groups define what to backup
+  # Protection groups define what to back up
+  enable_auto_protect = false
   protection_groups = [{
     name        = "production-backup"
-    policy_name = "daily-retention"
-    objects = [{
-      name = "production-namespace"
-    }]
+    policy_name = "daily-with-monthly-retention"
+    objects     = [{ name = "production-namespace" }]
   }]
 
-  # Enable automatic recovery after backup completes
-  enable_recovery            = true
-  recovery_mode              = "same-cluster"  # or "cross-cluster"
-  wait_for_backup_completion = 30  # minutes to wait for initial backup
+  # Enable automatic backup + recovery
+  deployment_mode                 = "full_backup_recovery"
+  recovery_mode                   = "same-cluster" # or "cross-cluster"
+  backup_run_poll_timeout_minutes = 30             # minutes to wait for initial backup
 
-  # Recovery operations (triggered automatically after backup)
+  # Recovery operations (triggered automatically after backup completes)
   recoveries = [{
     name                 = "restore-production-namespace"
     snapshot_environment = "kKubernetes"
     kubernetes_params = {
       recovery_action = "RecoverNamespaces"
       objects = [{
-        snapshot_id           = "latest"  # Uses latest snapshot automatically
+        snapshot_id           = "latest" # Uses latest snapshot automatically
         protection_group_name = "production-backup"
-      }]
-    }
-  }]
-}
-```
-
-#### Same-Cluster Recovery
-
-Restore backups within the same cluster (default mode):
-
-```hcl
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"
-
-  cluster_id                    = "my-cluster"
-  cluster_resource_group_id     = "xxxx"
-  # ... other required variables ...
-
-  # Same-cluster recovery configuration
-  enable_recovery            = true
-  recovery_mode              = "same-cluster"
-  wait_for_backup_completion = 30
-
-  protection_groups = [{
-    name        = "app-backup"
-    policy_name = "daily-retention"
-    objects     = [{ name = "app-namespace" }]
-  }]
-
-  recoveries = [{
-    name                 = "restore-app"
-    snapshot_environment = "kKubernetes"
-    kubernetes_params = {
-      recovery_action = "RecoverNamespaces"
-      objects = [{
-        protection_group_name = "app-backup"
-        snapshot_id           = "latest"
       }]
     }
   }]
@@ -199,28 +207,25 @@ module "backup_recovery" {
 
 #### Cross-Cluster Recovery
 
-Restore backups from a source cluster to a different target cluster:
+To restore backups from a source cluster to a different pre-registered target cluster, set `recovery_mode = "cross-cluster"` along with `target_cluster_id`, `target_cluster_resource_group_id`, and `recover_to_new_source = true` (or use `solutions/fully-configurable` / `examples/backup-recovery-cross-cluster` for full end-to-end two-cluster orchestration):
 
 ```hcl
 module "backup_recovery" {
   source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
   version = "X.Y.Z"
 
-  # Source cluster (where backups are taken)
-  cluster_id                = "source-cluster"
-  cluster_resource_group_id = "source-rg-id"
-  # ... other required variables ...
+  # ... source cluster and BRS prerequisite inputs ...
 
-  # Cross-cluster recovery configuration
-  enable_recovery                    = true
-  recovery_mode                      = "cross-cluster"
-  target_cluster_id                  = "target-cluster"
-  target_cluster_resource_group_id   = "target-rg-id"
-  wait_for_backup_completion         = 45  # May need more time for cross-cluster
+  deployment_mode                  = "full_backup_recovery"
+  recovery_mode                    = "cross-cluster"
+  target_cluster_id                = "target-cluster-id"
+  target_cluster_resource_group_id = "target-rg-id"
+  backup_run_poll_timeout_minutes  = 45
 
+  enable_auto_protect = false
   protection_groups = [{
     name        = "production-backup"
-    policy_name = "daily-retention"
+    policy_name = "daily-with-monthly-retention"
     objects     = [{ name = "production-namespace" }]
   }]
 
@@ -233,6 +238,12 @@ module "backup_recovery" {
         protection_group_name = "production-backup"
         snapshot_id           = "latest"
       }]
+      recover_namespace_params = {
+        kubernetes_target_params = {
+          recover_to_new_source = true
+          new_source_id         = 123456 # numeric BRS source ID of the target cluster
+        }
+      }
     }
   }]
 }
@@ -242,54 +253,20 @@ module "backup_recovery" {
 
 - Target cluster must be pre-registered with the same BRS instance
 - Target cluster must have the Data Source Connector installed
-- Network connectivity must exist between source and target clusters
-- Ensure target cluster has sufficient resources for the restored workloads
+- Ensure target cluster has sufficient resources and compatible StorageClasses for the restored workloads
 
-#### Manual Recovery (Without Automatic Triggering)
+#### Backup-Only Mode (Default)
 
-To perform recovery manually without automatic triggering after backup:
-
-```hcl
-module "backup_recovery" {
-  source  = "terraform-ibm-modules/iks-ocp-backup-recovery/ibm"
-  version = "X.Y.Z"
-
-  # ... cluster configuration ...
-
-  # Disable automatic recovery
-  enable_recovery = false
-
-  # Define recovery operations (will not execute automatically)
-  recoveries = [{
-    name                 = "manual-restore"
-    snapshot_environment = "kKubernetes"
-    kubernetes_params = {
-      recovery_action = "RecoverNamespaces"
-      objects = [{
-        snapshot_id         = "specific-snapshot-id-here"
-        protection_group_id = "pg-456"
-      }]
-    }
-  }]
-}
-```
-
-Then enable recovery when needed:
-
-```bash
-# Enable recovery in your terraform.tfvars
-echo 'enable_recovery = true' >> terraform.tfvars
-terraform apply
-```
+By default, `deployment_mode = "backup_only"` deploys the DSC, registers the cluster, and creates protection groups without triggering automatic recovery. To run recovery later, switch `deployment_mode = "full_backup_recovery"` and provide `recoveries`.
 
 ### Required IAM Access Policies
 
 You need the following permissions to run this module:
 
 - **Backup & Recovery** service
-  - `Editor` platform access
-- **VPC Infrastructure**
-  - `Editor` on security groups (for DSC outbound rules)
+  - `Editor` / `Administrator` platform access (and `Manager` service access for BRS data-plane operations)
+- **Kubernetes Service**
+  - `Editor` / `Administrator` platform access and `Manager` service access on the target cluster(s)
 - **Kubernetes Service**
   - `Editor` platform access
 
@@ -300,7 +277,7 @@ You need the following permissions to run this module:
 | ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0 |
 | <a name="requirement_helm"></a> [helm](#requirement\_helm) | >=3.1.0, <4.0.0 |
-| <a name="requirement_ibm"></a> [ibm](#requirement\_ibm) | >= 2.10.0, < 3.0.0 |
+| <a name="requirement_ibm"></a> [ibm](#requirement\_ibm) | >= 2.12.0, < 3.0.0 |
 | <a name="requirement_kubernetes"></a> [kubernetes](#requirement\_kubernetes) | >=3.0.1, <4.0.0 |
 | <a name="requirement_time"></a> [time](#requirement\_time) | >=0.12.1, <1.0.0 |
 
@@ -314,6 +291,7 @@ No modules.
 | ---- | ---- |
 | [helm_release.data_source_connector](https://registry.terraform.io/providers/hashicorp/helm/latest/docs/resources/release) | resource |
 | [ibm_backup_recovery.recover_snapshot](https://registry.terraform.io/providers/IBM-Cloud/ibm/latest/docs/resources/backup_recovery) | resource |
+| [ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade](https://registry.terraform.io/providers/IBM-Cloud/ibm/latest/docs/resources/backup_recovery_kubernetes_component_upgrade_action) | resource |
 | [ibm_backup_recovery_protection_group.protection_group](https://registry.terraform.io/providers/IBM-Cloud/ibm/latest/docs/resources/backup_recovery_protection_group) | resource |
 | [ibm_backup_recovery_source_registration.source_registration](https://registry.terraform.io/providers/IBM-Cloud/ibm/latest/docs/resources/backup_recovery_source_registration) | resource |
 | [ibm_container_vpc_worker_pool.data_source_connector](https://registry.terraform.io/providers/IBM-Cloud/ibm/latest/docs/resources/container_vpc_worker_pool) | resource |
@@ -331,7 +309,9 @@ No modules.
 | [terraform_data.delete_auto_protect_pg](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.dsc_immutable_values](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.install_dependencies](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [terraform_data.install_destroy_dependencies](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.patch_datamover_tolerations](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [terraform_data.purge_dsc_pvc_on_destroy](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.purge_stale_dsc_pvc](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.trigger_backup_run](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.wait_before_helm_destroy](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
@@ -353,6 +333,7 @@ No modules.
 | Name | Description | Type | Default | Required |
 | ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_add_cluster_tags"></a> [add\_cluster\_tags](#input\_add\_cluster\_tags) | Whether to add BRS tags to the cluster. Set to false if you manage cluster tags externally to avoid drift. When false, you should manually add the tags 'brs-region:<region>' and 'brs-guid:<guid>' to your cluster. | `bool` | `true` | no |
+| <a name="input_approve_kubernetes_component_upgrade"></a> [approve\_kubernetes\_component\_upgrade](#input\_approve\_kubernetes\_component\_upgrade) | When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = "Approve"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = "kAlwaysAsk"`. Note: this is a one-shot action resource in Terraform state; to approve subsequent upgrades later, toggle this flag or taint/replace the resource. | `bool` | `false` | no |
 | <a name="input_auto_protect_policy_name"></a> [auto\_protect\_policy\_name](#input\_auto\_protect\_policy\_name) | Name of an existing protection policy to use for auto-protect. Defaults to 'Basic', which is the out-of-the-box policy shipped with every BRS instance. The policy must already exist in the BRS instance. Only relevant when `enable_auto_protect` is `true` and `deployment_mode` is 'backup\_only' or 'full\_backup\_recovery'. | `string` | `"Basic"` | no |
 | <a name="input_backup_run_poll_interval_seconds"></a> [backup\_run\_poll\_interval\_seconds](#input\_backup\_run\_poll\_interval\_seconds) | Polling interval in seconds when waiting for the first restorable backup run. | `number` | `30` | no |
 | <a name="input_backup_run_poll_timeout_minutes"></a> [backup\_run\_poll\_timeout\_minutes](#input\_backup\_run\_poll\_timeout\_minutes) | Maximum time in minutes to poll for the first restorable backup run when recovery is enabled in a single apply. | `number` | `45` | no |
@@ -400,13 +381,15 @@ No modules.
 | <a name="input_ibmcloud_api_key"></a> [ibmcloud\_api\_key](#input\_ibmcloud\_api\_key) | The IBM Cloud API key used to generate IAM tokens for scripts (cancel\_pg\_runs, wait-for-deregistration, etc.). | `string` | n/a | yes |
 | <a name="input_install_required_binaries"></a> [install\_required\_binaries](#input\_install\_required\_binaries) | When set to true, a script will run to check if `kubectl` and `jq`, `IBM Cloud CLI (ibmcloud)`, and the `backup-recovery plugin` exist on the runtime and if not attempt to download them from the public internet and install them to /tmp. Set to false to skip running this script. | `bool` | `true` | no |
 | <a name="input_kube_type"></a> [kube\_type](#input\_kube\_type) | Specify the type of target cluster for the backup and recovery. Accepted values are `openshift` or `kubernetes`. | `string` | `"openshift"` | no |
-| <a name="input_protection_groups"></a> [protection\_groups](#input\_protection\_groups) | List of protection groups for granular backup control. Each group selects specific namespaces/objects and applies a policy. Use this as an alternative to `enable_auto_protect` for fine-grained control over which workloads are backed up. | <pre>list(object({<br/>    name        = string<br/>    policy_name = string<br/>    description = optional(string)<br/><br/>    # --- Kubernetes-specific params ---<br/>    enable_indexing       = optional(bool, true)<br/>    leverage_csi_snapshot = optional(bool, false)<br/>    non_snapshot_backup   = optional(bool, false)<br/>    volume_backup_failure = optional(bool, false)<br/><br/>    # Objects (namespaces) to protect<br/>    objects = optional(list(object({<br/>      id                          = optional(number)<br/>      name                        = optional(string)<br/>      backup_only_pvc             = optional(bool, false)<br/>      fail_backup_on_hook_failure = optional(bool, false)<br/>      included_resources          = optional(list(string))<br/>      excluded_resources          = optional(list(string))<br/>      include_pvcs = optional(list(object({<br/>        id   = optional(number)<br/>        name = optional(string)<br/>      })))<br/>      exclude_pvcs = optional(list(object({<br/>        id   = optional(number)<br/>        name = optional(string)<br/>      })))<br/><br/>      # Per-object label-based PV/PVC inclusion<br/>      include_params = optional(object({<br/>        label_combination_method = optional(string, "AND") # AND, OR<br/>        label_vector = optional(list(object({<br/>          key   = string<br/>          value = string<br/>        })))<br/>        objects = optional(list(object({}))) # usually any or map but provider says array of objects<br/>        selected_resources = optional(list(object({<br/>          api_group         = optional(string)<br/>          is_cluster_scoped = optional(bool)<br/>          kind              = optional(string)<br/>          name              = optional(string)<br/>          version           = optional(string)<br/>          resource_list = optional(list(object({<br/>            entity_id = optional(number)<br/>            name      = optional(string)<br/>          })))<br/>        })))<br/>      }))<br/><br/>      # Per-object label-based PV/PVC exclusion<br/>      exclude_params = optional(object({<br/>        label_combination_method = optional(string, "AND")<br/>        label_vector = optional(list(object({<br/>          key   = string<br/>          value = string<br/>        })))<br/>        objects = optional(list(object({})))<br/>        selected_resources = optional(list(object({<br/>          api_group         = optional(string)<br/>          is_cluster_scoped = optional(bool)<br/>          kind              = optional(string)<br/>          name              = optional(string)<br/>          version           = optional(string)<br/>          resource_list = optional(list(object({<br/>            entity_id = optional(number)<br/>            name      = optional(string)<br/>          })))<br/>        })))<br/>      }))<br/><br/>      # Quiescing rules for app-consistent backups<br/>      quiesce_groups = optional(list(object({<br/>        quiesce_mode = string # kQuiesceTogether, kQuiesceIndependently<br/>        quiesce_rules = list(object({<br/>          pod_selector_labels = optional(list(object({<br/>            key   = string<br/>            value = string<br/>          })))<br/>          pre_snapshot_hooks = list(object({<br/>            commands      = list(string)<br/>            container     = optional(string)<br/>            fail_on_error = optional(bool, false)<br/>            timeout       = optional(number)<br/>          }))<br/>          post_snapshot_hooks = list(object({<br/>            commands      = list(string)<br/>            container     = optional(string)<br/>            fail_on_error = optional(bool, false)<br/>            timeout       = optional(number)<br/>          }))<br/>        }))<br/>      })))<br/>    })))<br/><br/>    # Object IDs to exclude<br/>    exclude_object_ids = optional(list(number))<br/><br/>    # Label-based namespace selection (2D array of label IDs)<br/>    label_ids         = optional(list(number))<br/>    exclude_label_ids = optional(list(number))<br/><br/>    # Global label-based inclusion filter<br/>    include_params = optional(object({<br/>      label_combination_method = optional(string, "AND") # AND, OR<br/>      label_vector = optional(list(object({<br/>        key   = string<br/>        value = string<br/>      })))<br/>      objects = optional(list(object({})))<br/>      selected_resources = optional(list(object({<br/>        api_group         = optional(string)<br/>        is_cluster_scoped = optional(bool)<br/>        kind              = optional(string)<br/>        name              = optional(string)<br/>        version           = optional(string)<br/>        resource_list = optional(list(object({<br/>          entity_id = optional(number)<br/>          name      = optional(string)<br/>        })))<br/>      })))<br/>    }))<br/><br/>    # Global label-based exclusion filter<br/>    exclude_params = optional(object({<br/>      label_combination_method = optional(string, "AND")<br/>      label_vector = optional(list(object({<br/>        key   = string<br/>        value = string<br/>      })))<br/>      objects = optional(list(object({})))<br/>      selected_resources = optional(list(object({<br/>        api_group         = optional(string)<br/>        is_cluster_scoped = optional(bool)<br/>        kind              = optional(string)<br/>        name              = optional(string)<br/>        version           = optional(string)<br/>        resource_list = optional(list(object({<br/>          entity_id = optional(number)<br/>          name      = optional(string)<br/>        })))<br/>      })))<br/>    }))<br/><br/>    # --- Alert policy ---<br/>    alert_policy = optional(object({<br/>      backup_run_status = list(string) # kFailure, kSuccess, kSlaViolation, kWarning<br/>      alert_targets = optional(list(object({<br/>        email_address  = string<br/>        language       = optional(string, "en-us")<br/>        recipient_type = optional(string, "kTo")<br/>      })))<br/>      raise_object_level_failure_alert                    = optional(bool)<br/>      raise_object_level_failure_alert_after_each_attempt = optional(bool)<br/>      raise_object_level_failure_alert_after_last_attempt = optional(bool)<br/>    }))<br/><br/>    # --- SLA ---<br/>    sla = optional(list(object({<br/>      backup_run_type = optional(string, "kIncremental") # kIncremental, kFull, kLog<br/>      sla_minutes     = number<br/>    })))<br/><br/>    # --- Scheduling ---<br/>    start_time = optional(object({<br/>      hour      = number<br/>      minute    = number<br/>      time_zone = optional(string, "America/Los_Angeles")<br/>    }))<br/><br/>    # --- Advanced configs (key/value pairs) ---<br/>    advanced_configs = optional(list(object({<br/>      key   = string<br/>      value = string<br/>    })))<br/><br/>    priority           = optional(string, "kMedium") # kLow, kMedium, kHigh<br/>    qos_policy         = optional(string)            # kBackupHDD, kBackupSSD, etc.<br/>    is_paused          = optional(bool, false)<br/>    abort_in_blackouts = optional(bool, false)<br/>    pause_in_blackouts = optional(bool, false)<br/>    delete_snapshots   = optional(bool, false) # When true, all snapshots are deleted when the Protection Group is destroyed<br/>  }))</pre> | `[]` | no |
-| <a name="input_recoveries"></a> [recoveries](#input\_recoveries) | List of recovery operations to restore backups. These operations are triggered automatically after a backup run completes when recovery is enabled by the calling module. Each entry's `kubernetes_params.objects[*].snapshot_id` controls which backup is restored: supply an explicit snapshot ID to recover from any specific backup (not necessarily the one taken in the current apply), or use the `latest_snapshots` output to reference the most recent run. Supports multiple environments: Kubernetes, VMware, Physical, AWS, Azure, GCP, SQL, Oracle, and more. This variable follows the official IBM Backup Recovery provider schema. For IKS/ROKS recovery use `kubernetes_params`. See the Usage section in the README for examples. | <pre>list(object({<br/>    name                 = string<br/>    snapshot_environment = string # kKubernetes, kVMware, kPhysical, kAWS, kAzure, kGCP, kSQL, kOracle, kView, etc.<br/><br/>    # Kubernetes-specific recovery parameters<br/>    kubernetes_params = optional(object({<br/>      recovery_action = string # RecoverNamespaces, RecoverPVs, RecoverApps<br/><br/>      objects = list(object({<br/>        snapshot_id           = string<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>        recover_from_standby  = optional(bool, false)<br/>      }))<br/>    }))<br/><br/>    # VMware-specific recovery parameters (for future provider support)<br/>    vmware_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>        recover_from_standby  = optional(bool, false)<br/>      })))<br/>    }))<br/><br/>    # Physical server recovery parameters (for future provider support)<br/>    physical_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # AWS-specific recovery parameters (for future provider support)<br/>    aws_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # Azure-specific recovery parameters (for future provider support)<br/>    azure_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # GCP-specific recovery parameters (for future provider support)<br/>    gcp_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # SQL-specific recovery parameters (for future provider support)<br/>    sql_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # Oracle-specific recovery parameters (for future provider support)<br/>    oracle_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/>  }))</pre> | `[]` | no |
+| <a name="input_kubectl_cluster_endpoint"></a> [kubectl\_cluster\_endpoint](#input\_kubectl\_cluster\_endpoint) | Optional cluster API endpoint URL used by Terraform runner `kubectl` provisioners (`patch_datamover_tolerations`, `wait_before_helm_destroy`) when `KUBECONFIG` is unavailable (e.g. `execution_stage = "brs_management"`). Allows registering the cluster with BRS via its private endpoint (`cluster_endpoint`) while the external Terraform runner reaches the cluster via its public endpoint. When null (default), falls back to the endpoint resolved from `cluster_config_endpoint_type` (or `cluster_endpoint` if supplied). | `string` | `null` | no |
+| <a name="input_protection_groups"></a> [protection\_groups](#input\_protection\_groups) | List of protection groups for granular backup control. Each group selects specific namespaces/objects and applies a policy. Use this as an alternative to `enable_auto_protect` for fine-grained control over which workloads are backed up. | <pre>list(object({<br/>    name        = string<br/>    policy_name = string<br/>    description = optional(string)<br/><br/>    # --- Kubernetes-specific params ---<br/>    enable_indexing       = optional(bool, true)<br/>    leverage_csi_snapshot = optional(bool, false)<br/>    non_snapshot_backup   = optional(bool, false)<br/>    volume_backup_failure = optional(bool, false)<br/><br/>    # Objects (namespaces) to protect<br/>    objects = optional(list(object({<br/>      id                          = optional(number)<br/>      name                        = optional(string)<br/>      backup_only_pvc             = optional(bool, false)<br/>      fail_backup_on_hook_failure = optional(bool, false)<br/>      included_resources          = optional(list(string))<br/>      excluded_resources          = optional(list(string))<br/>      include_pvcs = optional(list(object({<br/>        id   = optional(number)<br/>        name = optional(string)<br/>      })))<br/>      exclude_pvcs = optional(list(object({<br/>        id   = optional(number)<br/>        name = optional(string)<br/>      })))<br/><br/>      # Per-object label-based PV/PVC inclusion<br/>      include_params = optional(object({<br/>        label_combination_method = optional(string, "AND") # AND, OR<br/>        label_vector = optional(list(object({<br/>          key   = string<br/>          value = string<br/>        })))<br/>        objects = optional(list(object({}))) # usually any or map but provider says array of objects<br/>        selected_resources = optional(list(object({<br/>          api_group         = optional(string)<br/>          is_cluster_scoped = optional(bool)<br/>          kind              = optional(string)<br/>          name              = optional(string)<br/>          version           = optional(string)<br/>          resource_list = optional(list(object({<br/>            entity_id = optional(number)<br/>            name      = optional(string)<br/>          })))<br/>        })))<br/>      }))<br/><br/>      # Per-object label-based PV/PVC exclusion<br/>      exclude_params = optional(object({<br/>        label_combination_method = optional(string, "AND")<br/>        label_vector = optional(list(object({<br/>          key   = string<br/>          value = string<br/>        })))<br/>        objects = optional(list(object({})))<br/>        selected_resources = optional(list(object({<br/>          api_group         = optional(string)<br/>          is_cluster_scoped = optional(bool)<br/>          kind              = optional(string)<br/>          name              = optional(string)<br/>          version           = optional(string)<br/>          resource_list = optional(list(object({<br/>            entity_id = optional(number)<br/>            name      = optional(string)<br/>          })))<br/>        })))<br/>      }))<br/><br/>      # Quiescing rules for app-consistent backups<br/>      quiesce_groups = optional(list(object({<br/>        quiesce_mode = string # kQuiesceTogether, kQuiesceIndependently<br/>        quiesce_rules = list(object({<br/>          pod_selector_labels = optional(list(object({<br/>            key   = string<br/>            value = string<br/>          })))<br/>          pre_snapshot_hooks = list(object({<br/>            commands      = list(string)<br/>            container     = optional(string)<br/>            fail_on_error = optional(bool, false)<br/>            timeout       = optional(number)<br/>          }))<br/>          post_snapshot_hooks = list(object({<br/>            commands      = list(string)<br/>            container     = optional(string)<br/>            fail_on_error = optional(bool, false)<br/>            timeout       = optional(number)<br/>          }))<br/>        }))<br/>      })))<br/>    })))<br/><br/>    # Object IDs to exclude<br/>    exclude_object_ids = optional(list(number))<br/><br/>    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)<br/>    # Optional source_id fallback for split-stage ("custom") deployments where source_registration is not managed in the same run.<br/>    source_id           = optional(number)<br/>    label_ids           = optional(list(list(number)))<br/>    exclude_label_ids   = optional(list(list(number)))<br/>    label_names         = optional(list(list(string)))<br/>    exclude_label_names = optional(list(list(string)))<br/><br/>    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm provider >= 2.12.0)<br/>    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection<br/>    cluster_scoped_resource_inclusion_policy = optional(string)<br/><br/>    # Global label-based inclusion filter<br/>    include_params = optional(object({<br/>      label_combination_method = optional(string, "AND") # AND, OR<br/>      label_vector = optional(list(object({<br/>        key   = string<br/>        value = string<br/>      })))<br/>      objects = optional(list(object({})))<br/>      selected_resources = optional(list(object({<br/>        api_group         = optional(string)<br/>        is_cluster_scoped = optional(bool)<br/>        kind              = optional(string)<br/>        name              = optional(string)<br/>        version           = optional(string)<br/>        resource_list = optional(list(object({<br/>          entity_id = optional(number)<br/>          name      = optional(string)<br/>        })))<br/>      })))<br/>    }))<br/><br/>    # Global label-based exclusion filter<br/>    exclude_params = optional(object({<br/>      label_combination_method = optional(string, "AND")<br/>      label_vector = optional(list(object({<br/>        key   = string<br/>        value = string<br/>      })))<br/>      objects = optional(list(object({})))<br/>      selected_resources = optional(list(object({<br/>        api_group         = optional(string)<br/>        is_cluster_scoped = optional(bool)<br/>        kind              = optional(string)<br/>        name              = optional(string)<br/>        version           = optional(string)<br/>        resource_list = optional(list(object({<br/>          entity_id = optional(number)<br/>          name      = optional(string)<br/>        })))<br/>      })))<br/>    }))<br/><br/>    # --- Alert policy ---<br/>    alert_policy = optional(object({<br/>      backup_run_status = list(string) # kFailure, kSuccess, kSlaViolation, kWarning<br/>      alert_targets = optional(list(object({<br/>        email_address  = string<br/>        language       = optional(string, "en-us")<br/>        recipient_type = optional(string, "kTo")<br/>      })))<br/>      raise_object_level_failure_alert                    = optional(bool)<br/>      raise_object_level_failure_alert_after_each_attempt = optional(bool)<br/>      raise_object_level_failure_alert_after_last_attempt = optional(bool)<br/>    }))<br/><br/>    # --- SLA ---<br/>    sla = optional(list(object({<br/>      backup_run_type = optional(string, "kIncremental") # kIncremental, kFull, kLog<br/>      sla_minutes     = number<br/>    })))<br/><br/>    # --- Scheduling ---<br/>    start_time = optional(object({<br/>      hour      = number<br/>      minute    = number<br/>      time_zone = optional(string, "America/Los_Angeles")<br/>    }))<br/><br/>    # --- Advanced configs (key/value pairs) ---<br/>    advanced_configs = optional(list(object({<br/>      key   = string<br/>      value = string<br/>    })))<br/><br/>    priority           = optional(string, "kMedium") # kLow, kMedium, kHigh<br/>    qos_policy         = optional(string)            # kBackupHDD, kBackupSSD, etc.<br/>    is_paused          = optional(bool, false)<br/>    abort_in_blackouts = optional(bool, false)<br/>    pause_in_blackouts = optional(bool, false)<br/>    delete_snapshots   = optional(bool, false) # When true, all snapshots are deleted when the Protection Group is destroyed<br/>  }))</pre> | `[]` | no |
+| <a name="input_recoveries"></a> [recoveries](#input\_recoveries) | List of recovery operations to restore backups. These operations are triggered automatically after a backup run completes when recovery is enabled by the calling module. Each entry's `kubernetes_params.objects[*].snapshot_id` controls which backup is restored: supply an explicit snapshot ID to recover from any specific backup (not necessarily the one taken in the current apply), or use the `latest_snapshots` output to reference the most recent run. Supports multiple environments: Kubernetes, VMware, Physical, AWS, Azure, GCP, SQL, Oracle, and more. This variable follows the official IBM Backup Recovery provider schema. For IKS/ROKS recovery use `kubernetes_params`. See the Usage section in the README for examples. | <pre>list(object({<br/>    name                 = string<br/>    snapshot_environment = string # kKubernetes, kVMware, kPhysical, kAWS, kAzure, kGCP, kSQL, kOracle, kView, etc.<br/><br/>    # Kubernetes-specific recovery parameters<br/>    kubernetes_params = optional(object({<br/>      recovery_action = string # RecoverNamespaces, RecoverPVs, RecoverApps<br/><br/>      objects = list(object({<br/>        snapshot_id           = string<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>        recover_from_standby  = optional(bool, false)<br/>      }))<br/><br/>      # Optional namespace recovery parameters including 7.3.13 restore_hooks<br/>      recover_namespace_params = optional(object({<br/>        target_environment = optional(string, "kKubernetes")<br/>        kubernetes_target_params = optional(object({<br/>          recover_pvcs_only                = optional(bool)<br/>          skip_cluster_compatibility_check = optional(bool)<br/>          recover_to_new_source            = optional(bool, false)<br/>          new_source_id                    = optional(number)<br/>          rename_recovered_namespaces_params = optional(object({<br/>            prefix = optional(string)<br/>            suffix = optional(string)<br/>          }))<br/>          recover_cluster_scoped_resources = optional(object({<br/>            snapshot_id = optional(string)<br/>            included_cluster_scoped_resources = optional(object({<br/>              selected_resources = optional(list(object({<br/>                api_group         = optional(string)<br/>                is_cluster_scoped = optional(bool)<br/>                kind              = optional(string)<br/>                name              = optional(string)<br/>                version           = optional(string)<br/>              })))<br/>            }))<br/>            excluded_cluster_scoped_resources = optional(object({<br/>              selected_resources = optional(list(object({<br/>                api_group         = optional(string)<br/>                is_cluster_scoped = optional(bool)<br/>                kind              = optional(string)<br/>                name              = optional(string)<br/>                version           = optional(string)<br/>              })))<br/>            }))<br/>          }))<br/>          objects = optional(list(object({<br/>            snapshot_id          = string<br/>            point_in_time_usecs  = optional(number)<br/>            protection_group_id  = optional(string)<br/>            recover_pvcs_only    = optional(bool)<br/>            unbind_pvcs          = optional(bool)<br/>            use_instant_recovery = optional(bool)<br/>            restore_hooks = optional(list(object({<br/>              name                           = optional(string)<br/>              post_hook_error_policy         = string # kFail, kContinue<br/>              pre_recovery_hook_timeout_secs = optional(number)<br/>              label_selector = list(object({<br/>                key   = string<br/>                value = optional(string)<br/>              }))<br/>              pre_recovery_hooks = optional(list(object({<br/>                command         = string<br/>                container_image = string<br/>                container_name  = optional(string)<br/>                volume_mounts = optional(list(object({<br/>                  name       = string<br/>                  mount_path = string<br/>                })))<br/>              })))<br/>              post_recovery_hooks = optional(list(object({<br/>                command              = string<br/>                command_timeout_secs = optional(number)<br/>                container_name       = optional(string)<br/>                wait_for_ready       = optional(bool)<br/>                wait_timeout_secs    = optional(number)<br/>              })))<br/>            })))<br/>          })))<br/>        }))<br/>      }))<br/>    }))<br/><br/>    # VMware-specific recovery parameters (for future provider support)<br/>    vmware_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>        recover_from_standby  = optional(bool, false)<br/>      })))<br/>    }))<br/><br/>    # Physical server recovery parameters (for future provider support)<br/>    physical_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # AWS-specific recovery parameters (for future provider support)<br/>    aws_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # Azure-specific recovery parameters (for future provider support)<br/>    azure_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # GCP-specific recovery parameters (for future provider support)<br/>    gcp_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # SQL-specific recovery parameters (for future provider support)<br/>    sql_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/><br/>    # Oracle-specific recovery parameters (for future provider support)<br/>    oracle_params = optional(object({<br/>      recovery_action = optional(string)<br/>      objects = optional(list(object({<br/>        snapshot_id           = optional(string)<br/>        point_in_time_usecs   = optional(number)<br/>        protection_group_id   = optional(string)<br/>        protection_group_name = optional(string)<br/>      })))<br/>    }))<br/>  }))</pre> | `[]` | no |
 | <a name="input_recovery_mode"></a> [recovery\_mode](#input\_recovery\_mode) | Recovery mode: 'same-cluster' to restore within the same cluster, or 'cross-cluster' to restore to a different target cluster. Requires `deployment_mode = 'full_backup_recovery'` to take effect. | `string` | `"same-cluster"` | no |
-| <a name="input_registration_images"></a> [registration\_images](#input\_registration\_images) | Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. | <pre>object({<br/>    data_mover                  = optional(string)<br/>    velero                      = optional(string)<br/>    velero_aws_plugin           = optional(string)<br/>    velero_openshift_plugin     = optional(string)<br/>    cohesity_dataprotect_plugin = optional(string)<br/>    init_container              = optional(string)<br/>  })</pre> | `null` | no |
+| <a name="input_registration_images"></a> [registration\_images](#input\_registration\_images) | Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider v2.12.0 and is therefore not configurable here. | <pre>object({<br/>    data_mover                  = optional(string)<br/>    velero                      = optional(string)<br/>    velero_aws_plugin           = optional(string)<br/>    velero_openshift_plugin     = optional(string)<br/>    cohesity_dataprotect_plugin = optional(string)<br/>    init_container              = optional(string)<br/>  })</pre> | `null` | no |
 | <a name="input_resolved_policy_ids"></a> [resolved\_policy\_ids](#input\_resolved\_policy\_ids) | Map of policy name → policy ID resolved by the caller's BRS instance module. | `map(string)` | `null` | no |
 | <a name="input_target_cluster_id"></a> [target\_cluster\_id](#input\_target\_cluster\_id) | Target cluster ID for cross-cluster recovery or connected component setup. Required when `var.recovery_mode` is 'cross-cluster' or when `deployment_mode` is 'connected\_component'. Must be a cluster already registered with the BRS instance. | `string` | `null` | no |
 | <a name="input_target_cluster_resource_group_id"></a> [target\_cluster\_resource\_group\_id](#input\_target\_cluster\_resource\_group\_id) | Resource group ID of the target cluster for cross-cluster recovery or connected component setup. Required when recovery\_mode is 'cross-cluster' or when `deployment_mode` is 'connected\_component'. | `string` | `null` | no |
+| <a name="input_upgrade_mode"></a> [upgrade\_mode](#input\_upgrade\_mode) | Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null. | `string` | `null` | no |
 | <a name="input_use_private_cluster_endpoint"></a> [use\_private\_cluster\_endpoint](#input\_use\_private\_cluster\_endpoint) | When true, register the cluster with BRS using its private service endpoint URL (when available) even if `cluster_config_endpoint_type` is not `private`. Useful for private-only VPC clusters with outbound traffic protection enabled where Terraform runs over a public endpoint while the in-cluster DSC must reach the cluster over its private endpoint. | `bool` | `false` | no |
 | <a name="input_wait_till"></a> [wait\_till](#input\_wait\_till) | To avoid long wait times when you run your Terraform code, you can specify the stage when you want Terraform to mark the cluster resource creation as completed. Depending on what stage you choose, the cluster creation might not be fully completed and continues to run in the background. However, your Terraform code can continue to run without waiting for the cluster to be fully created. Supported args are `MasterNodeReady`, `OneWorkerNodeReady`, `IngressReady` and `Normal` | `string` | `"Normal"` | no |
 | <a name="input_wait_till_timeout"></a> [wait\_till\_timeout](#input\_wait\_till\_timeout) | Timeout for wait\_till in minutes. | `number` | `90` | no |
@@ -424,6 +407,8 @@ No modules.
 | <a name="output_brs_tenant_id"></a> [brs\_tenant\_id](#output\_brs\_tenant\_id) | Tenant ID of the Backup & Recovery Service instance |
 | <a name="output_brsagent_token"></a> [brsagent\_token](#output\_brsagent\_token) | The brsagent service account token. Pass this to a second module invocation with execution\_stage='brs\_management' as var.brsagent\_token so the source registration can authenticate with the cluster using the correct SA token. |
 | <a name="output_connection_id"></a> [connection\_id](#output\_connection\_id) | ID of the data source connection to the Backup & Recovery Service instance |
+| <a name="output_dsc_storage_class"></a> [dsc\_storage\_class](#output\_dsc\_storage\_class) | Resolved StorageClass used for Data Source Connector PVCs. |
+| <a name="output_kubernetes_component_upgrade_message"></a> [kubernetes\_component\_upgrade\_message](#output\_kubernetes\_component\_upgrade\_message) | Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled. |
 | <a name="output_latest_snapshots"></a> [latest\_snapshots](#output\_latest\_snapshots) | Map of protection group names to the most recent successful snapshot ID per protection group. Populated only when recovery is enabled by the calling module, because snapshot discovery relies on the backup-polling infrastructure (`terraform_data.wait_for_backup_run` and `data.ibm_backup_recovery_protection_group_runs`) that is activated when recovery is enabled. Use the snapshot IDs from this output as explicit `snapshot_id` values in a recovery's `kubernetes_params.objects` to target a specific backup rather than always recovering the latest. |
 | <a name="output_protection_group_ids"></a> [protection\_group\_ids](#output\_protection\_group\_ids) | Map of protection group names to their IDs. Empty if protection groups are not deployed. |
 | <a name="output_protection_sources"></a> [protection\_sources](#output\_protection\_sources) | List of protection sources. |

@@ -44,6 +44,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/common_utils.sh
+source "${SCRIPT_DIR}/common_utils.sh"
+
 NS="${1:-ibm-brs-data-source-connector}"
 DSC_NAME="${2:-dsc}"
 MODE="${3:-}"
@@ -52,6 +56,7 @@ if [[ "$MODE" == "destroy" ]]; then
   # -------------------------------------------------------------------------
   # DESTROY mode — delete all DSC PVCs unconditionally after helm uninstall.
   # -------------------------------------------------------------------------
+  ensure_kubeconfig || true
   echo "Deleting DSC PVCs in namespace $NS after helm uninstall ..."
 
   pvcs=$(kubectl get pvc -n "$NS" -o name 2>/dev/null \
@@ -68,8 +73,11 @@ if [[ "$MODE" == "destroy" ]]; then
   # Capture the backing PV names before deletion so we can warn about Retain
   # policy volumes that will NOT be automatically removed.
   retain_pvs=""
+  destroy_names=()
   while IFS= read -r pvc_ref; do
     pvc_name="${pvc_ref#persistentvolumeclaim/}"
+    [[ -n "$pvc_name" ]] || continue
+    destroy_names+=("$pvc_name")
     pv_name=$(kubectl get pvc "$pvc_name" -n "$NS" \
       -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)
     if [[ -n "$pv_name" ]]; then
@@ -81,9 +89,9 @@ if [[ "$MODE" == "destroy" ]]; then
     fi
   done <<< "$pvcs"
 
-  kubectl delete pvc -n "$NS" \
-    -l "app.kubernetes.io/instance=${DSC_NAME}" \
-    --wait=false
+  if [[ "${#destroy_names[@]}" -gt 0 ]]; then
+    kubectl delete pvc -n "$NS" "${destroy_names[@]}" --wait=false
+  fi
   echo "DSC PVCs delete request sent (not waiting for finalizers — namespace deletion will complete cleanup)."
 
   if [[ -n "$retain_pvs" ]]; then
@@ -98,33 +106,75 @@ if [[ "$MODE" == "destroy" ]]; then
 
 else
   # -------------------------------------------------------------------------
-  # PRE-INSTALL mode — only delete PVCs when no live DSC pod exists.
+  # PRE-INSTALL mode — only delete PVCs when no live DSC workload or release
+  # exists. Fail closed on kubectl errors so transient API failures cannot
+  # wipe live PVCs.
   # -------------------------------------------------------------------------
   echo "Checking for stale DSC PVCs in namespace $NS ..."
 
-  # Check whether a live DSC pod exists. A pod in Running or Pending state means
-  # this is an upgrade — do not touch the PVC.
-  live_pod=$(kubectl get pod "${DSC_NAME}-0" -n "$NS" \
-    --ignore-not-found \
-    -o jsonpath='{.status.phase}' 2>/dev/null || true)
+  # 1. Check whether ANY DSC pod exists (handles HA replicas dsc-1, dsc-2 even
+  #    if dsc-0 is temporarily evicted or being recreated).
+  live_pods=$(kubectl get pods -n "$NS" \
+    -l "app.kubernetes.io/instance=${DSC_NAME}" \
+    --no-headers \
+    -o custom-columns=NAME:.metadata.name,PHASE:.status.phase) || {
+    echo "ERROR: kubectl failed to list DSC pods in namespace $NS — aborting stale PVC check to protect live data." >&2
+    exit 1
+  }
 
-  if [[ -n "$live_pod" ]]; then
-    echo "DSC pod ${DSC_NAME}-0 is ${live_pod} — this is an upgrade, not a fresh install."
+  if [[ -n "$live_pods" ]]; then
+    echo "Live DSC pod(s) found in namespace $NS — this is an upgrade/active install, not a fresh install:"
+    echo "$live_pods"
     echo "PVCs will NOT be deleted (live production data must be preserved)."
     exit 0
   fi
 
-  # No live pod — safe to look for orphaned PVCs from a previous failed install.
-  stale=$(kubectl get pvc -n "$NS" -o name 2>/dev/null \
-    | grep "primary-vol-${DSC_NAME}" || true)
+  # 2. Check whether the DSC StatefulSet still exists (e.g. scaled to 0 or recreating pods).
+  live_sts=$(kubectl get statefulset "${DSC_NAME}" -n "$NS" \
+    --ignore-not-found \
+    -o name) || {
+    echo "ERROR: kubectl failed to query StatefulSet ${DSC_NAME} in namespace $NS — aborting stale PVC check." >&2
+    exit 1
+  }
+
+  if [[ -n "$live_sts" ]]; then
+    echo "DSC StatefulSet ${live_sts} exists in namespace $NS — preserving PVCs."
+    exit 0
+  fi
+
+  # 3. Check whether a deployed Helm release secret exists for this DSC release.
+  live_helm=$(kubectl get secret -n "$NS" \
+    -l "owner=helm,name=${DSC_NAME},status=deployed" \
+    -o name) || {
+    echo "ERROR: kubectl failed to query Helm release secrets for ${DSC_NAME} in namespace $NS — aborting stale PVC check." >&2
+    exit 1
+  }
+
+  if [[ -n "$live_helm" ]]; then
+    echo "Deployed Helm release secret(s) found for ${DSC_NAME} in namespace $NS — preserving PVCs."
+    exit 0
+  fi
+
+  # No live pod, StatefulSet, or deployed Helm release — safe to purge orphaned
+  # primary-vol-<dsc_name>-* PVCs from a previous failed install.
+  all_pvcs=$(kubectl get pvc -n "$NS" -o name) || {
+    echo "ERROR: kubectl failed to list PVCs in namespace $NS — aborting." >&2
+    exit 1
+  }
+  stale=$(printf '%s\n' "$all_pvcs" | grep "primary-vol-${DSC_NAME}" || true)
 
   if [[ -n "$stale" ]]; then
     echo "WARNING: Stale PVC(s) found from a previous failed install — deleting before re-install:"
     echo "$stale"
-    kubectl delete pvc -n "$NS" \
-      -l "app.kubernetes.io/instance=${DSC_NAME}" \
-      --wait=true --timeout=120s
-    echo "Stale PVCs deleted."
+    stale_names=()
+    while IFS= read -r pvc_ref; do
+      pvc_name="${pvc_ref#persistentvolumeclaim/}"
+      [[ -n "$pvc_name" ]] && stale_names+=("$pvc_name")
+    done <<< "$stale"
+    if [[ "${#stale_names[@]}" -gt 0 ]]; then
+      kubectl delete pvc -n "$NS" "${stale_names[@]}" --wait=true --timeout=120s
+      echo "Stale PVCs deleted."
+    fi
   else
     echo "No stale PVCs found — proceeding."
   fi

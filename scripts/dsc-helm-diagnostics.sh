@@ -8,6 +8,10 @@
 
 set -uo pipefail
 
+if [[ ":${PATH}:" != *":${BINARIES_PATH:-/tmp}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH:-/tmp}"
+fi
+
 NS="${1:-ibm-brs-data-source-connector}"
 SC="${2:-}"
 
@@ -70,16 +74,19 @@ kubectl get pvc -n "$NS" -o wide || true
 # this Helm install; if it still exists, that pre-install step likely did not run
 # or failed silently.
 stale_pvcs=$(kubectl get pvc -n "$NS" -o name 2>/dev/null | grep "primary-vol-" || true)
-if [[ -n "$stale_pvcs" ]]; then
+running_pods=$(kubectl get pods -n "$NS" --field-selector=status.phase=Running -o name 2>/dev/null || true)
+if [[ -n "$stale_pvcs" && -z "$running_pods" ]]; then
   echo ""
-  echo "WARNING: The following PVC(s) already exist in namespace $NS."
-  echo "  These are orphaned from a previous failed install and contain stale"
+  echo "WARNING: The following PVC(s) exist in namespace $NS with no Running DSC pod."
+  echo "  These may be orphaned from a previous failed install and contain stale"
   echo "  gandalf state / expired registration tokens. If the DSC fails to register"
   echo "  (is_rigel_config_populated: 0, HTTP 500 from BRS), delete these PVCs"
   echo "  and re-run 'terraform apply' to get a clean volume:"
   # shellcheck disable=SC2001  # multiline indent needs sed — ${var//pat/rep} can't anchor to line-start
   echo "$stale_pvcs" | sed 's/^/    /'
   echo ""
+elif [[ -n "$stale_pvcs" ]]; then
+  echo "DSC PVC(s) bound to active pod(s) in namespace $NS."
 fi
 kubectl describe pvc -n "$NS" || true
 

@@ -22,11 +22,19 @@
 # The kubernetes and helm providers always point at the respective cluster kubeconfig.
 ########################################################################################################################
 
+locals {
+  # Pure-variable BRS region fallback for provider blocks (which cannot reference module outputs).
+  # IBM Cloud CRN format: crn:v1:<cname>:<ctype>:<service>:<region>:<scope>:<instance>:<res_type>:<res>
+  provider_brs_region = var.region != null ? var.region : (
+    var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? try(split(":", var.existing_brs_instance_crn)[5], null) : null
+  )
+}
+
 # Default provider — target (BRS) account, or only account in same-account mode.
 provider "ibm" {
   ibmcloud_api_key = var.ibmcloud_api_key
   visibility       = var.provider_visibility
-  region           = var.region
+  region           = local.provider_brs_region
 }
 
 # Source-cluster provider alias — source cluster account and region.
@@ -37,7 +45,7 @@ provider "ibm" {
   ibmcloud_api_key      = var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key
   iaas_classic_username = var.iaas_classic_username
   iaas_classic_api_key  = var.iaas_classic_api_key
-  region                = var.source_cluster_region != null ? var.source_cluster_region : var.region
+  region                = var.source_cluster_region != null ? var.source_cluster_region : local.provider_brs_region
   visibility            = var.provider_visibility
 }
 
@@ -49,7 +57,7 @@ provider "ibm" {
 provider "ibm" {
   alias            = "target_cluster"
   ibmcloud_api_key = var.target_ibmcloud_api_key != null ? var.target_ibmcloud_api_key : (var.source_ibmcloud_api_key != null ? var.source_ibmcloud_api_key : var.ibmcloud_api_key)
-  region           = var.target_cluster_region != null ? var.target_cluster_region : (var.source_cluster_region != null ? var.source_cluster_region : var.region)
+  region           = var.target_cluster_region != null ? var.target_cluster_region : (var.source_cluster_region != null ? var.source_cluster_region : local.provider_brs_region)
   visibility       = var.provider_visibility
 }
 

@@ -3,7 +3,7 @@ terraform {
   required_providers {
     ibm = {
       source  = "IBM-Cloud/ibm"
-      version = ">= 2.10.0, < 3.0.0"
+      version = ">= 2.12.0, < 3.0.0"
     }
     helm = {
       source  = "hashicorp/helm"
@@ -16,10 +16,6 @@ terraform {
     time = {
       source  = "hashicorp/time"
       version = ">= 0.12.1, < 1.0.0"
-    }
-    local = {
-      source  = "hashicorp/local"
-      version = ">= 2.5.0, < 3.0.0"
     }
   }
 }

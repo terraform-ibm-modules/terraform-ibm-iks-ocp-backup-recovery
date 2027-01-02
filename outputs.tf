@@ -48,6 +48,7 @@ output "auto_protect_pg_id" {
 output "protection_sources" {
   description = "List of protection sources."
   value       = try(data.ibm_backup_recovery_protection_sources.sources[0], null)
+  sensitive   = true
 }
 
 output "recovery_ids" {
@@ -80,10 +81,15 @@ output "backup_runs_summary" {
   description = "Summary of backup runs per protection group. Shows run count and latest run status. Empty if recovery is not enabled by the calling module."
   value = {
     for pg_name, runs in data.ibm_backup_recovery_protection_group_runs.backup_runs : pg_name => {
-      total_runs          = length(try(runs.runs, []))
-      latest_run_id       = try(runs.runs[0].id, null)
-      latest_status       = try(runs.runs[0].status, null)
-      latest_snapshot_id  = try(runs.runs[0].local_backup_info[0].snapshot_info[0].snapshot_id, null)
+      total_runs    = length(try(runs.runs, []))
+      latest_run_id = try(runs.runs[0].id, null)
+      latest_status = try(coalesce(
+        try(runs.runs[0].local_backup_info[0].status, null),
+        try(runs.runs[0].archival_info[0].archival_target_results[0].status, null),
+        try(runs.runs[0].objects[0].archival_info[0].archival_target_results[0].status, null),
+        try(runs.runs[0].objects[0].local_snapshot_info[0].snapshot_info[0].status, null),
+      ), null)
+      latest_snapshot_id  = lookup(local.latest_snapshots, pg_name, null)
       polled_backup_ready = contains(keys(terraform_data.wait_for_backup_run), pg_name)
     }
   }
@@ -103,4 +109,14 @@ output "brsagent_token" {
   description = "The brsagent service account token. Pass this to a second module invocation with execution_stage='brs_management' as var.brsagent_token so the source registration can authenticate with the cluster using the correct SA token."
   value       = try(kubernetes_secret_v1.brsagent_token[0].data["token"], null)
   sensitive   = true
+}
+
+output "kubernetes_component_upgrade_message" {
+  description = "Result message from the Kubernetes component upgrade approval action, if `approve_kubernetes_component_upgrade` is enabled."
+  value       = try(ibm_backup_recovery_kubernetes_component_upgrade_action.component_upgrade[0].message, null)
+}
+
+output "dsc_storage_class" {
+  description = "Resolved StorageClass used for Data Source Connector PVCs."
+  value       = local.dsc_storage_class
 }

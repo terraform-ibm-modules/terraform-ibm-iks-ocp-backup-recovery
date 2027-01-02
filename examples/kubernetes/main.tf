@@ -9,20 +9,28 @@ locals {
 
   # VPC ID and subnet list for the BRS VPE Gateway.
   # Only relevant for VPC clusters (classic clusters cannot use VPE).
-  # Supplied explicitly so plan-time values are known when the cluster is
-  # created in the same apply (worker-pool auto-discovery only works post-apply).
-  vpc_id = var.cluster_name_id == null && !var.classic_cluster ? ibm_is_vpc.vpc[0].id : null
-  vpc_subnets = var.cluster_name_id == null && !var.classic_cluster ? [
+  # For new clusters these come from ibm_is_* resources created in this example.
+  # For existing clusters they are auto-discovered from the cluster's worker pool subnets.
+  cluster_subnet_ids = var.cluster_name_id != null && !var.classic_cluster ? distinct(flatten(
+    data.ibm_container_vpc_cluster.vpc_cluster_data[0].worker_pools[*].zones[*].subnets[*].id
+  )) : []
+
+  vpc_id = !var.classic_cluster ? (var.cluster_name_id == null ? ibm_is_vpc.vpc[0].id : try(data.ibm_is_subnet.cluster_subnet[0].vpc, null)) : null
+  vpc_subnets = !var.classic_cluster ? (var.cluster_name_id == null ? [
     {
       name = ibm_is_subnet.subnet_zone_1[0].name
       id   = ibm_is_subnet.subnet_zone_1[0].id
       zone = ibm_is_subnet.subnet_zone_1[0].zone
     }
-  ] : []
+    ] : [for s in data.ibm_is_subnet.cluster_subnet : {
+      name = s.name
+      id   = s.id
+      zone = s.zone
+  }]) : []
 
   brs_vpe_name    = var.brs_vpe_name != null ? var.brs_vpe_name : "${var.prefix}-brs-vpe"
   brs_vpe_active  = var.create_source_cluster_brs_vpe_gateway && !var.classic_cluster
-  brs_vpe_subnets = { for s in local.vpc_subnets : s.zone => s }
+  brs_vpe_subnets = { for s in local.vpc_subnets : s.zone => s... }
 }
 ##############################################################################
 # Resource Group
@@ -169,42 +177,38 @@ data "ibm_container_vpc_cluster" "vpc_cluster_data" {
   resource_group_id = module.resource_group.resource_group_id
 }
 
+data "ibm_is_subnet" "cluster_subnet" {
+  count      = length(local.cluster_subnet_ids)
+  identifier = local.cluster_subnet_ids[count.index]
+}
+
 data "ibm_container_cluster" "classic_cluster_data" {
   count             = var.cluster_name_id != null && var.classic_cluster ? 1 : 0
   name              = var.cluster_name_id
   resource_group_id = module.resource_group.resource_group_id
 }
 
-# For existing VPC clusters: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_cluster_addons" {
-  count      = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster_data]
+# Drop the legacy full-addon state entry on upgrade without disabling other addons.
+removed {
+  from = ibm_container_addons.existing_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
 }
 
-locals {
-  existing_addons_map = var.cluster_name_id != null && !var.classic_cluster ? {
-    for addon in try(data.ibm_container_addons.existing_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_addons = var.cluster_name_id != null && !var.classic_cluster ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
+# For existing VPC clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
+resource "ibm_container_addons" "existing_cluster_vpc_block_csi_addon" {
+  count             = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
+  cluster           = var.cluster_name_id
+  manage_all_addons = false
+  depends_on        = [data.ibm_container_vpc_cluster.vpc_cluster_data]
 
-resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
-  count      = var.cluster_name_id != null && !var.classic_cluster ? 1 : 0
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_cluster_addons]
-
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 }
 
@@ -212,16 +216,20 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = local.cluster_id
   resource_group_id = module.resource_group.resource_group_id
   admin             = true
+  config_dir        = "${path.module}/kubeconfig"
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on cluster and wait for addon upgrade to complete
-# so the vpc-block-csi-driver is fully ready before the backup module starts.
+# Sleep to allow RBAC sync on cluster and give the default vpc-block-csi-driver
+# addon a brief settling buffer before the backup module starts.
+# NOTE: Clusters enabling vpc-file-csi-driver should explicitly verify addon
+# data-plane readiness (CSI controller, node DaemonSet, and ibmc-vpc-file-*
+# StorageClasses) before applying the backup/recovery module.
 resource "time_sleep" "wait_operators" {
   depends_on = [
     data.ibm_container_cluster_config.cluster_config,
     module.iks_base,
-    ibm_container_addons.existing_cluster_addons_upgrade,
+    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
   ]
   create_duration = "60s"
 }
@@ -243,7 +251,7 @@ module "brs_instance" {
   ibmcloud_api_key          = var.ibmcloud_api_key
   instance_name             = "${var.prefix}-brs-instance"
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
-  create_new_instance       = var.existing_brs_instance_crn == null
+  create_new_instance       = var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == ""
   connection_name           = "${var.prefix}-brs-connection-${var.classic_cluster ? "IksClassic" : "IksVpc"}"
   service_type              = var.service_type
   create_new_connection     = true
@@ -286,7 +294,7 @@ module "backup_recover_protect_iks" {
   use_private_cluster_endpoint = var.private_only
   kube_type                    = "kubernetes"
   ibmcloud_api_key             = var.ibmcloud_api_key
-  enable_auto_protect          = false
+  enable_auto_protect          = true
   # Disable automatic tag addition to prevent drift with the iks_base module
   add_cluster_tags = false
 
@@ -301,7 +309,7 @@ module "backup_recover_protect_iks" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? [] : module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   dsc_storage_class     = var.dsc_storage_class
@@ -315,23 +323,24 @@ module "backup_recover_protect_iks" {
       # ========================================
       # Basic Configuration
       # ========================================
-      name        = "${var.prefix}-protection-group"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      description = "Comprehensive protection group demonstrating advanced features"
+      description = "Comprehensive protection group demonstrating label filtering and Asia/Kolkata timezone"
 
       # ========================================
       # Priority & QoS
       # ========================================
-      priority   = "kHigh"      # kLow, kMedium, kHigh
-      qos_policy = "kBackupSSD" # kBackupHDD, kBackupSSD, kBackupAll
+      priority         = "kHigh"      # kLow, kMedium, kHigh
+      qos_policy       = "kBackupSSD" # kBackupHDD, kBackupSSD, kBackupAll
+      delete_snapshots = true
 
       # ========================================
       # Scheduling & Timing
       # ========================================
       start_time = {
-        hour      = 2                  # 2 AM
-        minute    = 30                 # 2:30 AM
-        time_zone = "America/New_York" # EST timezone
+        hour      = 2              # 2 AM India Standard Time
+        minute    = 30             # 2:30 AM India Standard Time
+        time_zone = "Asia/Kolkata" # India Standard Time
       }
 
       # ========================================
@@ -354,7 +363,7 @@ module "backup_recover_protect_iks" {
       # ========================================
       objects = [
         {
-          name = kubernetes_namespace_v1.workload_ns.metadata[0].name
+          name = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
 
           # Backup configuration
           backup_only_pvc             = false # Backup entire namespace, not just PVCs
@@ -442,7 +451,86 @@ module "backup_recover_protect_iks" {
           sla_minutes     = 120 # 2 hours for full backups
         }
       ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
+        }
+      ]
     }
+  ]
+
+  depends_on = [
+    kubernetes_deployment_v1.test_workloads,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
   ]
   # recoveries = [{
   #   name                 = "restore-production-namespace"
@@ -473,7 +561,7 @@ data "ibm_is_security_group" "kube_vpeg_sg" {
 }
 
 locals {
-  brs_vpe_subnets_list = local.brs_vpe_active ? values(local.brs_vpe_subnets) : []
+  brs_vpe_subnets_list = local.brs_vpe_active ? [for v in values(local.brs_vpe_subnets) : v[0]] : []
 }
 
 resource "ibm_is_subnet_reserved_ip" "brs_vpe" {
@@ -492,12 +580,11 @@ resource "ibm_is_virtual_endpoint_gateway" "brs_vpe" {
   security_groups = [data.ibm_is_security_group.kube_vpeg_sg[0].id]
 
   target {
-    crn           = module.backup_recover_protect_iks.brs_instance_crn
+    crn           = module.brs_instance.brs_instance_crn
     resource_type = "provider_cloud_service"
   }
 
   depends_on = [
-    module.backup_recover_protect_iks,
     ibm_is_subnet_reserved_ip.brs_vpe,
   ]
 }

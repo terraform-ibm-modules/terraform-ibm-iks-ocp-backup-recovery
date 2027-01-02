@@ -65,6 +65,12 @@ variable "cluster_endpoint" {
   default     = null
 }
 
+variable "kubectl_cluster_endpoint" {
+  description = "Optional cluster API endpoint URL used by Terraform runner `kubectl` provisioners (`patch_datamover_tolerations`, `wait_before_helm_destroy`) when `KUBECONFIG` is unavailable (e.g. `execution_stage = \"brs_management\"`). Allows registering the cluster with BRS via its private endpoint (`cluster_endpoint`) while the external Terraform runner reaches the cluster via its public endpoint. When null (default), falls back to the endpoint resolved from `cluster_config_endpoint_type` (or `cluster_endpoint` if supplied)."
+  type        = string
+  default     = null
+}
+
 variable "cluster_crn" {
   description = "The CRN of the cluster. When provided, the `ibm_container_vpc_cluster` / `ibm_container_cluster` data source is not queried for the CRN. Required alongside `cluster_endpoint` when running `execution_stage = \"brs_management\"` with a provider that cannot access the source cluster (e.g. cross-account deployments)."
   type        = string
@@ -239,6 +245,22 @@ variable "dsc_worker_pool_zones" {
   validation {
     condition     = var.dsc_worker_pool_zones >= 1 && var.dsc_worker_pool_zones <= 3
     error_message = "dsc_worker_pool_zones must be between 1 and 3."
+  }
+
+  validation {
+    condition     = !var.create_dsc_worker_pool || var.dsc_replicas >= var.dsc_worker_pool_zones
+    error_message = "`dsc_replicas` must be greater than or equal to `dsc_worker_pool_zones` when `create_dsc_worker_pool` is true so each zone worker pool has at least 1 worker node."
+  }
+
+  validation {
+    condition = !(
+      length(regexall("Classic$", var.connection_env_type)) > 0 &&
+      var.create_dsc_worker_pool &&
+      var.dsc_storage_class == null &&
+      var.dsc_replicas > 1 &&
+      var.dsc_worker_pool_zones > 1
+    )
+    error_message = "On Classic clusters with `create_dsc_worker_pool = true` and default `dsc_storage_class = null`, all DSC PVCs are pinned to zone-0 (`ibmc-block-silver-<zone-0>`), which deadlocks scheduling when `dsc_replicas > 1` is spread across `dsc_worker_pool_zones > 1`. Set `dsc_worker_pool_zones = 1` or set `dsc_storage_class` explicitly to a cross-zone/file StorageClass."
   }
 }
 
@@ -547,9 +569,17 @@ variable "protection_groups" {
     # Object IDs to exclude
     exclude_object_ids = optional(list(number))
 
-    # Label-based namespace selection (2D array of label IDs)
-    label_ids         = optional(list(number))
-    exclude_label_ids = optional(list(number))
+    # Label-based namespace selection (2D arrays: inner list = AND, outer list = OR)
+    # Optional source_id fallback for split-stage ("custom") deployments where source_registration is not managed in the same run.
+    source_id           = optional(number)
+    label_ids           = optional(list(list(number)))
+    exclude_label_ids   = optional(list(list(number)))
+    label_names         = optional(list(list(string)))
+    exclude_label_names = optional(list(list(string)))
+
+    # Cluster-scoped resource inclusion policy (IBM BaaS 7.3.13 / ibm provider >= 2.12.0)
+    # Allowed values: kIncludeAll, kExcludeAll, kDependentOnly, kGranularSelection
+    cluster_scoped_resource_inclusion_policy = optional(string)
 
     # Global label-based inclusion filter
     include_params = optional(object({
@@ -634,6 +664,44 @@ variable "protection_groups" {
   }))
   default  = []
   nullable = false
+
+  validation {
+    condition = alltrue([
+      for pg in var.protection_groups :
+      pg.cluster_scoped_resource_inclusion_policy == null ||
+      contains(["kIncludeAll", "kExcludeAll", "kDependentOnly", "kGranularSelection"], pg.cluster_scoped_resource_inclusion_policy)
+    ])
+    error_message = "`cluster_scoped_resource_inclusion_policy` must be null or one of 'kIncludeAll', 'kExcludeAll', 'kDependentOnly', or 'kGranularSelection'."
+  }
+
+  validation {
+    condition = alltrue([
+      for pg in var.protection_groups :
+      !(length(coalesce(pg.label_names, [])) > 0 && length(coalesce(pg.label_ids, [])) > 0) &&
+      !(length(coalesce(pg.exclude_label_names, [])) > 0 && length(coalesce(pg.exclude_label_ids, [])) > 0)
+    ])
+    error_message = "`label_names` conflicts with `label_ids`, and `exclude_label_names` conflicts with `exclude_label_ids`."
+  }
+
+  validation {
+    condition = alltrue([
+      for pg in var.protection_groups :
+      pg.cluster_scoped_resource_inclusion_policy != "kGranularSelection" || (
+        (length(coalesce(try(pg.include_params.selected_resources, null), [])) > 0) !=
+        (length(coalesce(try(pg.exclude_params.selected_resources, null), [])) > 0)
+      )
+    ])
+    error_message = "When `cluster_scoped_resource_inclusion_policy` is 'kGranularSelection', exactly one of `include_params.selected_resources` or `exclude_params.selected_resources` must be non-empty (mutually exclusive)."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for pg in var.protection_groups : [
+        for o in coalesce(pg.objects, []) : length(coalesce(o.exclude_pvcs, [])) == 0
+      ]
+    ]))
+    error_message = "`protection_groups[*].objects[*].exclude_pvcs` is not supported with IBM provider v2.12.0 because `exclude_pvcs.id` and `exclude_pvcs.name` are computed-only in the provider schema (IBM-Cloud/terraform-provider-ibm#7163). Use `include_pvcs` or `exclude_params` instead."
+  }
 }
 
 ##############################################################################
@@ -677,7 +745,7 @@ variable "datamover_tolerations" {
 }
 
 variable "registration_images" {
-  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations."
+  description = "Optional container image overrides for backup and recovery registration. If null (default), BRS uses its native default container images. For private or air-gapped registries, specify custom image locations. Must not be specified when `upgrade_mode` is `'kAlwaysAsk'` or `'kAlwaysAllow'`. Note: `velero_kubevirt_plugin_image_location` is computed-only in `ibm` provider v2.12.0 and is therefore not configurable here."
   type = object({
     data_mover                  = optional(string)
     velero                      = optional(string)
@@ -687,6 +755,29 @@ variable "registration_images" {
     init_container              = optional(string)
   })
   default = null
+}
+
+variable "upgrade_mode" {
+  description = "Controls how BRS manages upgrades of source-side Kubernetes components (Velero, DataMover, Dataprotect plugin). Allowed values: 'kManual', 'kAlwaysAsk', 'kAlwaysAllow', or null (API default 'kManual'). When set to 'kAlwaysAsk' or 'kAlwaysAllow', `registration_images` must be null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.upgrade_mode == null || contains(["kManual", "kAlwaysAsk", "kAlwaysAllow"], var.upgrade_mode)
+    error_message = "`upgrade_mode` must be null or one of 'kManual', 'kAlwaysAsk', or 'kAlwaysAllow'."
+  }
+
+  validation {
+    condition     = var.upgrade_mode == null || var.upgrade_mode == "kManual" || var.registration_images == null
+    error_message = "`registration_images` must be null when `upgrade_mode` is 'kAlwaysAsk' or 'kAlwaysAllow'."
+  }
+}
+
+variable "approve_kubernetes_component_upgrade" {
+  description = "When true, creates an `ibm_backup_recovery_kubernetes_component_upgrade_action` resource with `action = \"Approve\"` to approve pending Kubernetes component upgrades for sources registered with `upgrade_mode = \"kAlwaysAsk\"`. Note: this is a one-shot action resource in Terraform state; to approve subsequent upgrades later, toggle this flag or taint/replace the resource."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 ##############################################################################
@@ -753,6 +844,75 @@ variable "recoveries" {
         protection_group_id   = optional(string)
         protection_group_name = optional(string)
         recover_from_standby  = optional(bool, false)
+      }))
+
+      # Optional namespace recovery parameters including 7.3.13 restore_hooks
+      recover_namespace_params = optional(object({
+        target_environment = optional(string, "kKubernetes")
+        kubernetes_target_params = optional(object({
+          recover_pvcs_only                = optional(bool)
+          skip_cluster_compatibility_check = optional(bool)
+          recover_to_new_source            = optional(bool, false)
+          new_source_id                    = optional(number)
+          rename_recovered_namespaces_params = optional(object({
+            prefix = optional(string)
+            suffix = optional(string)
+          }))
+          recover_cluster_scoped_resources = optional(object({
+            snapshot_id = optional(string)
+            included_cluster_scoped_resources = optional(object({
+              selected_resources = optional(list(object({
+                api_group         = optional(string)
+                is_cluster_scoped = optional(bool)
+                kind              = optional(string)
+                name              = optional(string)
+                version           = optional(string)
+              })))
+            }))
+            excluded_cluster_scoped_resources = optional(object({
+              selected_resources = optional(list(object({
+                api_group         = optional(string)
+                is_cluster_scoped = optional(bool)
+                kind              = optional(string)
+                name              = optional(string)
+                version           = optional(string)
+              })))
+            }))
+          }))
+          objects = optional(list(object({
+            snapshot_id          = string
+            point_in_time_usecs  = optional(number)
+            protection_group_id  = optional(string)
+            recover_pvcs_only    = optional(bool)
+            unbind_pvcs          = optional(bool)
+            use_instant_recovery = optional(bool)
+            restore_hooks = optional(list(object({
+              name                           = optional(string)
+              post_hook_error_policy         = string # kFail, kContinue
+              pre_recovery_hook_timeout_secs = optional(number)
+              label_selector = list(object({
+                key   = string
+                value = optional(string)
+              }))
+              pre_recovery_hooks = optional(list(object({
+                command         = string
+                container_image = string
+                container_name  = optional(string)
+                volume_mounts = optional(list(object({
+                  name       = string
+                  mount_path = string
+                })))
+              })))
+              post_recovery_hooks = optional(list(object({
+                command              = string
+                command_timeout_secs = optional(number)
+                container_name       = optional(string)
+                wait_for_ready       = optional(bool)
+                wait_timeout_secs    = optional(number)
+              })))
+            })))
+          })))
+        }))
       }))
     }))
 
@@ -851,5 +1011,50 @@ variable "recoveries" {
       ], r.snapshot_environment)
     ])
     error_message = "snapshot_environment must be a valid environment type as per IBM Backup Recovery provider documentation."
+  }
+
+  validation {
+    condition = alltrue([
+      for r in var.recoveries :
+      try(r.kubernetes_params.recover_namespace_params.kubernetes_target_params, null) == null ? true : (
+        !r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_to_new_source ||
+        r.kubernetes_params.recover_namespace_params.kubernetes_target_params.new_source_id != null
+      )
+    ])
+    error_message = "`new_source_id` must be specified when `recover_to_new_source` is true."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for r in var.recoveries : [
+        for o in coalesce(try(r.kubernetes_params.recover_namespace_params.kubernetes_target_params.objects, null), []) : [
+          for h in coalesce(o.restore_hooks, []) : (
+            contains(["kFail", "kContinue"], h.post_hook_error_policy) &&
+            length(h.label_selector) >= 1 &&
+            (length(coalesce(h.pre_recovery_hooks, [])) + length(coalesce(h.post_recovery_hooks, []))) >= 1 &&
+            (h.pre_recovery_hook_timeout_secs == null || (h.pre_recovery_hook_timeout_secs >= 31 && h.pre_recovery_hook_timeout_secs <= 10800)) &&
+            alltrue([
+              for ph in coalesce(h.post_recovery_hooks, []) : (
+                !(ph.wait_for_ready == false && ph.wait_timeout_secs != null) &&
+                (ph.command_timeout_secs == null || (ph.command_timeout_secs >= 1 && ph.command_timeout_secs <= 10800)) &&
+                (ph.wait_timeout_secs == null || (ph.wait_timeout_secs >= 1 && ph.wait_timeout_secs <= 10800))
+              )
+            ])
+          )
+        ]
+      ]
+    ]))
+    error_message = "Invalid `restore_hooks`: `post_hook_error_policy` must be 'kFail' or 'kContinue', `label_selector` must have at least 1 entry, at least one of `pre_recovery_hooks` or `post_recovery_hooks` must be specified, `pre_recovery_hook_timeout_secs` must be 31..10800, `command_timeout_secs` and `wait_timeout_secs` must be 1..10800, and `wait_timeout_secs` must not be set when `wait_for_ready` is false."
+  }
+
+  validation {
+    condition = alltrue([
+      for r in var.recoveries :
+      try(r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources, null) == null ? true : !(
+        r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources.included_cluster_scoped_resources != null &&
+        r.kubernetes_params.recover_namespace_params.kubernetes_target_params.recover_cluster_scoped_resources.excluded_cluster_scoped_resources != null
+      )
+    ])
+    error_message = "`recover_cluster_scoped_resources.included_cluster_scoped_resources` and `excluded_cluster_scoped_resources` are mutually exclusive."
   }
 }

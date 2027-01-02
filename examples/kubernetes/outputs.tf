@@ -30,13 +30,13 @@ output "brs_instance_url" {
 
 output "brs_private_hostname" {
   description = "BRS private hostname that should resolve to the VPEG reserved IP inside the cluster VPC. Run 'getent hosts <value>' from inside a DSC pod to verify VPE routing. Only relevant when create_source_cluster_brs_vpe_gateway = true."
-  value       = var.create_source_cluster_brs_vpe_gateway && !var.classic_cluster ? "${module.backup_recover_protect_iks.brs_instance_guid}.private.${local.brs_region}.backup-recovery.cloud.ibm.com" : null
+  value       = var.create_source_cluster_brs_vpe_gateway && !var.classic_cluster ? nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"]) : null
 }
 
 output "brs_vpe_ips" {
   description = "Map of VPEG name → reserved IP list. Populated only when create_source_cluster_brs_vpe_gateway = true and cluster is VPC-based; empty map otherwise."
   value = local.brs_vpe_active ? {
-    (local.brs_vpe_name) = ibm_is_virtual_endpoint_gateway.brs_vpe[0].ips[*].address
+    (local.brs_vpe_name) = ibm_is_virtual_endpoint_gateway_ip.brs_vpe[*].address
   } : {}
 }
 

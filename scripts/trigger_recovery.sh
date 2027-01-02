@@ -42,8 +42,10 @@ URL=$1
 URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
+# shellcheck disable=SC2034  # Accepted for signature parity with other BRS scripts
 INSTANCE_ID=$4
-PG_ID=$5
+# Strip any composite "<tenant>::" prefix from Terraform resource IDs.
+PG_ID="${5#*::}"
 SNAPSHOT_ID=$6
 RECOVERY_NAME=$7
 NAMESPACE_PREFIX=$8
@@ -51,8 +53,22 @@ TARGET_SOURCE_ID=${9:-}
 BINARIES_PATH=${10:-/tmp}
 STORAGE_CLASS_MAPPING_JSON=${11:-}
 
-export PATH="${PATH}:${BINARIES_PATH}"
+if [[ ":${PATH}:" != *":${BINARIES_PATH}:"* ]]; then
+  export PATH="${PATH}:${BINARIES_PATH}"
+fi
 VERBOSE="${VERBOSE:-1}"
+
+if [ -n "${TARGET_SOURCE_ID}" ] && ! [[ "${TARGET_SOURCE_ID}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: TARGET_SOURCE_ID must be numeric, got '${TARGET_SOURCE_ID}'" >&2
+  exit 1
+fi
+
+if [ -n "${STORAGE_CLASS_MAPPING_JSON}" ] && [ "${STORAGE_CLASS_MAPPING_JSON}" != "[]" ]; then
+  if ! printf '%s' "${STORAGE_CLASS_MAPPING_JSON}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    echo "ERROR: STORAGE_CLASS_MAPPING_JSON must be a valid JSON array" >&2
+    exit 1
+  fi
+fi
 
 echo "=== trigger_recovery.sh ===" >&2
 echo "PG ID:           ${PG_ID}" >&2
@@ -70,56 +86,47 @@ fi
 
 IAM_TOKEN=$(get_iam_token "${IBMCLOUD_API_KEY}" "${ENDPOINT_TYPE}") # pragma: allowlist secret
 
-# Build the recovery payload. The structure is identical for same-cluster and
-# cross-cluster except for recoveryTargetConfig.
+# Build the recovery payload safely via jq (prevents JSON injection from special
+# characters in recovery names, prefixes, or IDs).
 if [ -n "${TARGET_SOURCE_ID}" ]; then
-  # Cross-cluster: recover to a new source (TARGET_SOURCE_ID)
-  RECOVERY_TARGET_CONFIG=$(cat <<EOF
-{
-  "recoverToNewSource": true,
-  "newSourceConfig": {
-    "source": { "id": ${TARGET_SOURCE_ID} }
-  }
-}
-EOF
-)
+  RECOVERY_TARGET_CONFIG=$(jq -cn --argjson sid "${TARGET_SOURCE_ID}" \
+    '{recoverToNewSource: true, newSourceConfig: {source: {id: $sid}}}')
 else
-  # Same-cluster: recover to original source
   RECOVERY_TARGET_CONFIG='{"recoverToNewSource": false}'
 fi
 
-# Build optional storageClass fragment for the payload.
-# API schema (KubernetesTargetParamsForRecoverKubernetesNamespace):
-#   storageClass: KubernetesStorageClassParams
-#     storageClassMapping: array of KubernetesLabel [{key: <source>, value: <target>}]
-#     useStorageClassMapping: boolean
-# Non-empty, non-trivial JSON array → include storageClass block; empty or '[]' → omit
-# the field entirely so the API does not reject a redundant empty object.
+STORAGE_CLASS_ARG="null"
 if [ -n "${STORAGE_CLASS_MAPPING_JSON}" ] && [ "${STORAGE_CLASS_MAPPING_JSON}" != "[]" ]; then
-  STORAGE_CLASS_FRAGMENT=",\"storageClass\": {\"useStorageClassMapping\": true, \"storageClassMapping\": ${STORAGE_CLASS_MAPPING_JSON}}"
-else
-  STORAGE_CLASS_FRAGMENT=""
+  STORAGE_CLASS_ARG="${STORAGE_CLASS_MAPPING_JSON}"
 fi
 
-RECOVERY_PAYLOAD=$(cat <<PAYLOAD
-{
-  "name": "${RECOVERY_NAME}",
-  "snapshotEnvironment": "kKubernetes",
-  "kubernetesParams": {
-    "recoveryAction": "RecoverNamespaces",
-    "objects": [{"snapshotId": "${SNAPSHOT_ID}", "protectionGroupId": "${PG_ID}"}],
-    "recoverNamespaceParams": {
-      "targetEnvironment": "kKubernetes",
-      "kubernetesTargetParams": {
-        "objects": [{"snapshotId": "${SNAPSHOT_ID}", "protectionGroupId": "${PG_ID}"}],
-        "recoveryTargetConfig": ${RECOVERY_TARGET_CONFIG},
-        "renameRecoveredNamespacesParams": {"prefix": "${NAMESPACE_PREFIX}"}${STORAGE_CLASS_FRAGMENT}
+RECOVERY_PAYLOAD=$(jq -cn \
+  --arg name "${RECOVERY_NAME}" \
+  --arg snapshotId "${SNAPSHOT_ID}" \
+  --arg pgId "${PG_ID}" \
+  --arg nsPrefix "${NAMESPACE_PREFIX}" \
+  --argjson targetCfg "${RECOVERY_TARGET_CONFIG}" \
+  --argjson scMapping "${STORAGE_CLASS_ARG}" '
+  {
+    name: $name,
+    snapshotEnvironment: "kKubernetes",
+    kubernetesParams: {
+      recoveryAction: "RecoverNamespaces",
+      objects: [{snapshotId: $snapshotId, protectionGroupId: $pgId}],
+      recoverNamespaceParams: {
+        targetEnvironment: "kKubernetes",
+        kubernetesTargetParams: (
+          {
+            objects: [{snapshotId: $snapshotId, protectionGroupId: $pgId}],
+            recoveryTargetConfig: $targetCfg,
+            renameRecoveredNamespacesParams: {prefix: $nsPrefix}
+          }
+          + (if $scMapping != null then {storageClass: {useStorageClassMapping: true, storageClassMapping: $scMapping}} else {} end)
+        )
       }
     }
   }
-}
-PAYLOAD
-)
+')
 
 echo "Triggering recovery..." >&2
 vlog "POST /v2/data-protect/recoveries payload" "${RECOVERY_PAYLOAD}"
@@ -154,9 +161,6 @@ fi
 
 echo "Recovery ID: ${recovery_id}" >&2
 echo "✓ Recovery triggered successfully!" >&2
-
-# Write recovery_id to a file keyed by INSTANCE_ID for reference
-echo "$recovery_id" > "/tmp/recovery_id_${INSTANCE_ID}.txt"
 
 # Print recovery_id to stdout — callers capture this
 echo "$recovery_id"

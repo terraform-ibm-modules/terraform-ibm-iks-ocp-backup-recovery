@@ -17,8 +17,8 @@ variable "prefix" {
   type        = string
   description = "Prefix for name of all resource created by this example"
   validation {
-    error_message = "Prefix must begin and end with a letter and contain only letters, numbers, and - characters."
-    condition     = can(regex("^([A-z]|[a-z][-a-z0-9]*[a-z0-9])$", var.prefix))
+    error_message = "Prefix must begin with a lowercase letter, end with a lowercase letter or digit, and contain only lowercase letters, numbers, and - characters."
+    condition     = can(regex("^([a-z]|[a-z][-a-z0-9]*[a-z0-9])$", var.prefix))
   }
 }
 

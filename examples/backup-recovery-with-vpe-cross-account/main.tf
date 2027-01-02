@@ -35,14 +35,17 @@
 locals {
   brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : (var.brs_region != null ? var.brs_region : var.region)
 
-  # cluster_id: existing cluster name/ID or newly created cluster ID.
-  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].name : ibm_container_vpc_cluster.vpc_cluster[0].id
+  # cluster_id: existing cluster ID or newly created cluster ID.
+  cluster_id = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].id : ibm_container_vpc_cluster.vpc_cluster[0].id
 
   # cluster_endpoint / cluster_crn: resolved from whichever source-account data
-  # source or resource is active. Passed into module.backup_recovery so the root
-  # module does not need to query the cluster API with the target-account provider.
-  cluster_endpoint = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
-  cluster_crn      = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
+  # source or resource is active. Falls back to the private endpoint when the
+  # public endpoint is empty (private-only cluster) or when private is requested.
+  cluster_public_endpoint       = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].public_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].public_service_endpoint_url
+  cluster_private_endpoint      = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].private_service_endpoint_url : ibm_container_vpc_cluster.vpc_cluster[0].private_service_endpoint_url
+  cluster_endpoint              = (var.cluster_config_endpoint_type != "default" || local.cluster_public_endpoint == "") ? local.cluster_private_endpoint : local.cluster_public_endpoint
+  cluster_registration_endpoint = try(coalesce(local.cluster_private_endpoint, local.cluster_public_endpoint), null)
+  cluster_crn                   = var.cluster_name_id != null ? data.ibm_container_vpc_cluster.vpc_cluster_data[0].crn : ibm_container_vpc_cluster.vpc_cluster[0].crn
 
   # vpc_id / vpc_subnets: used by ibm_is_virtual_endpoint_gateway.brs_vpe and
   # data.ibm_is_security_group.kube_vpeg_sg.
@@ -151,6 +154,12 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   public_gateway           = ibm_is_public_gateway.gateway[0].id
 }
 
+resource "time_sleep" "wait_for_subnet" {
+  count           = var.cluster_name_id == null ? 1 : 0
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "30s"
+}
+
 ##############################################################################
 # Source-account IKS cluster  (created when cluster_name_id = null)
 ##############################################################################
@@ -176,15 +185,18 @@ resource "ibm_container_vpc_cluster" "vpc_cluster" {
   lifecycle {
     ignore_changes = [tags]
   }
+
+  depends_on = [time_sleep.wait_for_subnet]
 }
 
 # Install / upgrade vpc-block-csi-driver to 5.2 immediately after the cluster
 # is created. Must complete before the backup module runs because DSC PVC
 # provisioning depends on the CSI driver.
 resource "ibm_container_addons" "vpc_cluster_addons" {
-  count    = var.cluster_name_id == null ? 1 : 0
-  provider = ibm.source
-  cluster  = ibm_container_vpc_cluster.vpc_cluster[0].name
+  count             = var.cluster_name_id == null ? 1 : 0
+  provider          = ibm.source
+  cluster           = ibm_container_vpc_cluster.vpc_cluster[0].name
+  manage_all_addons = false
 
   depends_on = [ibm_container_vpc_cluster.vpc_cluster]
 
@@ -214,38 +226,28 @@ data "ibm_is_subnet" "cluster_subnet" {
   identifier = local.cluster_subnet_ids[count.index]
 }
 
-# For existing clusters: fetch current addons then upgrade vpc-block-csi-driver
-# to 5.2 while preserving all other installed addons unchanged.
-data "ibm_container_addons" "existing_cluster_addons" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_vpc_cluster.vpc_cluster_data]
+# Drop the legacy full-addon state entry on upgrade without disabling other addons.
+removed {
+  from = ibm_container_addons.existing_cluster_addons_upgrade
+
+  lifecycle {
+    destroy = false
+  }
 }
 
-locals {
-  existing_addons_map = var.cluster_name_id != null ? {
-    for addon in try(data.ibm_container_addons.existing_cluster_addons[0].addons, []) :
-    addon.name => addon.version
-  } : {}
-  merged_addons = var.cluster_name_id != null ? merge(
-    local.existing_addons_map,
-    { "vpc-block-csi-driver" = "5.2" }
-  ) : {}
-}
+# For existing clusters: manage only vpc-block-csi-driver with
+# manage_all_addons = false so other addons (e.g. vpc-file-csi-driver, ODF) and
+# their parameters_json are never modified, drifted, or stripped.
+resource "ibm_container_addons" "existing_cluster_vpc_block_csi_addon" {
+  count             = var.cluster_name_id != null ? 1 : 0
+  provider          = ibm.source
+  cluster           = var.cluster_name_id
+  manage_all_addons = false
+  depends_on        = [data.ibm_container_vpc_cluster.vpc_cluster_data]
 
-resource "ibm_container_addons" "existing_cluster_addons_upgrade" {
-  count      = var.cluster_name_id != null ? 1 : 0
-  provider   = ibm.source
-  cluster    = var.cluster_name_id
-  depends_on = [data.ibm_container_addons.existing_cluster_addons]
-
-  dynamic "addons" {
-    for_each = local.merged_addons
-    content {
-      name    = addons.key
-      version = addons.value
-    }
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
   }
 
   lifecycle {
@@ -263,7 +265,17 @@ data "ibm_container_cluster_config" "cluster_config" {
   cluster_name_id   = local.cluster_id
   resource_group_id = module.source_resource_group.resource_group_id
   admin             = true
-  endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
+  config_dir        = "${path.module}/kubeconfig"
+  endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : (local.cluster_public_endpoint == "" ? "private" : null)
+}
+
+resource "time_sleep" "wait_operators" {
+  depends_on = [
+    data.ibm_container_cluster_config.cluster_config,
+    ibm_container_addons.vpc_cluster_addons,
+    ibm_container_addons.existing_cluster_vpc_block_csi_addon,
+  ]
+  create_duration = "60s"
 }
 
 ##############################################################################
@@ -282,7 +294,7 @@ module "brs_instance" {
   ibmcloud_api_key          = var.ibmcloud_api_key
   instance_name             = "${var.prefix}-brs"
   existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
-  create_new_instance       = var.existing_brs_instance_crn == null
+  create_new_instance       = var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == ""
   connection_name           = "${var.prefix}-brs-connection"
   service_type              = var.service_type
   create_new_connection     = true
@@ -344,11 +356,11 @@ module "source_cluster_prep" {
   brs_instance_guid      = module.brs_instance.brs_instance_guid
   brs_instance_crn       = module.brs_instance.brs_instance_crn
   brs_registration_token = module.brs_instance.registration_token
-  brs_connector_metadata = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? null : module.brs_instance.brs_connector_metadata
 
   depends_on = [
-    ibm_container_addons.vpc_cluster_addons,
-    ibm_container_addons.existing_cluster_addons_upgrade,
+    time_sleep.wait_operators,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
   ]
 }
 
@@ -378,8 +390,9 @@ module "backup_recovery" {
 
   # Supply cluster attributes directly so the root module does not attempt a
   # cross-account cluster lookup (which would 404 with the target-account provider).
-  cluster_endpoint = local.cluster_endpoint
-  cluster_crn      = local.cluster_crn
+  cluster_endpoint         = local.cluster_registration_endpoint
+  kubectl_cluster_endpoint = local.cluster_endpoint
+  cluster_crn              = local.cluster_crn
 
   # ---- BRS prerequisite inputs (from module.brs_instance — target account) ----
   # Use public endpoint so Terraform (CI/workstation) can reach the BRS API.
@@ -393,20 +406,178 @@ module "backup_recovery" {
   brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
   brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
   resolved_policy_ids      = module.brs_instance.resolved_policy_ids
-  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_connector_metadata   = (var.existing_brs_instance_crn == null || var.existing_brs_instance_crn == "") ? null : module.brs_instance.brs_connector_metadata
   brs_service_type         = var.service_type
 
   protection_groups = [
     {
-      name        = "${var.prefix}-pg"
+      name        = "${var.prefix}-advanced-pg"
       policy_name = "${var.prefix}-retention"
-      description = "Backs up the brs-testing-10g namespace (StatefulSet with 20Gi VPC Block PVC)"
-      objects     = [{ name = "brs-testing-10g" }]
+      description = "Advanced label-filtered protection group for ${var.workload_namespace} in Asia/Kolkata timezone"
+
+      priority         = "kHigh"
+      qos_policy       = "kBackupSSD"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 2
+        minute    = 30
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["app"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          included_resources = [
+            "deployments",
+            "statefulsets",
+            "secrets"
+          ]
+          include_params = null
+        }
+      ]
+
+      include_params = {
+        label_combination_method = "OR"
+        label_vector = [
+          {
+            key   = "backup-enabled"
+            value = "true"
+          },
+          {
+            key   = "environment"
+            value = "production"
+          }
+        ]
+      }
+
+      exclude_params = {
+        label_combination_method = "AND"
+        label_vector = [
+          {
+            key   = "backup-exclude"
+            value = "true"
+          }
+        ]
+      }
+
+      alert_policy = {
+        backup_run_status = [
+          "kFailure",
+          "kSlaViolation",
+          "kWarning"
+        ]
+        alert_targets = [
+          {
+            email_address  = "backup-admin@example.com"
+            language       = "en-us"
+            recipient_type = "kTo"
+          }
+        ]
+        raise_object_level_failure_alert                    = true
+        raise_object_level_failure_alert_after_last_attempt = true
+        raise_object_level_failure_alert_after_each_attempt = false
+      }
+
+      sla = [
+        {
+          backup_run_type = "kIncremental"
+          sla_minutes     = 60
+        },
+        {
+          backup_run_type = "kFull"
+          sla_minutes     = 120
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-pvc-only-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "PVC-only protection group targeting specific included PVC"
+
+      priority         = "kMedium"
+      is_paused        = false
+      delete_snapshots = true
+
+      start_time = {
+        hour      = 3
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["pvc"].metadata[0].name
+          backup_only_pvc             = true
+          fail_backup_on_hook_failure = false
+          include_pvcs = [
+            {
+              name = kubernetes_persistent_volume_claim_v1.test_pvcs["db-main"].metadata[0].name
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name        = "${var.prefix}-exclude-pvc-pg"
+      policy_name = "${var.prefix}-retention"
+      description = "Protection group excluding ephemeral PVC with delete_snapshots = false"
+
+      priority         = "kLow"
+      is_paused        = true
+      delete_snapshots = false
+
+      start_time = {
+        hour      = 4
+        minute    = 0
+        time_zone = "Asia/Kolkata"
+      }
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.test_namespaces["excl"].metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+          excluded_resources          = ["events", "replicasets"]
+          # Exclude ephemeral PVCs by label via per-object exclude_params
+          # (exclude_pvcs.{id,name} is Computed-only in ibm provider; tracked in
+          # https://github.com/IBM-Cloud/terraform-provider-ibm/issues/7163).
+          exclude_params = {
+            label_combination_method = "AND"
+            label_vector = [
+              {
+                key   = "data-class"
+                value = "ephemeral"
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 
   depends_on = [
-    module.source_cluster_prep
+    module.source_cluster_prep,
+    kubernetes_deployment_v1.test_workloads,
+    ibm_is_virtual_endpoint_gateway_ip.brs_vpe,
   ]
 }
 
@@ -427,14 +598,12 @@ module "brs_s2s_auth" {
       source_service_name         = "is"
       source_resource_type        = "endpoint-gateway"
       source_service_account_id   = local.source_account_id
-      target_service_name         = "backup-recovery"
+      target_service_name         = var.service_type
       target_resource_instance_id = module.brs_instance.brs_instance_guid
       roles                       = ["Viewer"]
       description                 = "Allow source-account VPC endpoint-gateway to target BRS instance ${module.brs_instance.brs_instance_guid}"
     }
   }
-
-  depends_on = [module.backup_recovery]
 }
 
 ##############################################################################

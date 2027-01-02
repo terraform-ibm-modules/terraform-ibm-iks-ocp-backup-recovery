@@ -50,8 +50,13 @@ call_api() {
   local path=$2
   shift 2
 
+  local -a retry_args=()
+  if [[ "$method" != "POST" ]]; then
+    retry_args=(--retry 3 --retry-delay 2 --retry-connrefused)
+  fi
+
   local response
-  response=$(curl --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-connrefused \
+  response=$(curl --connect-timeout 10 --max-time 60 ${retry_args[@]+"${retry_args[@]}"} \
     -s -w "\n%{http_code}" -X "$method" "${URL}${path}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \
@@ -65,6 +70,12 @@ call_api() {
   body=$(echo "$response" | sed '$d')
 
   vlog "${method} ${path} → HTTP ${http_code}" "${body}"
+
+  if [[ "$http_code" -eq 401 ]]; then
+    echo "API Error: Received HTTP 401 (Unauthorized) from $path — refreshing IAM token" >&2
+    echo "__HTTP_401__"
+    return 0
+  fi
 
   if [[ "$http_code" -eq 404 ]]; then
     echo "__HTTP_404__"
@@ -80,6 +91,19 @@ call_api() {
     return 0
   fi
 
+  # Treat transient server / gateway / rate-limit errors as retryable during polling.
+  if [[ "$http_code" -eq 429 || "$http_code" -eq 500 || "$http_code" -eq 502 || "$http_code" -eq 503 || "$http_code" -eq 504 ]]; then
+    echo "API Error: Received transient HTTP $http_code from $path — will retry" >&2
+    echo "__HTTP_RETRY__"
+    return 0
+  fi
+
+  if [[ "${ALLOW_HTTP_400:-0}" == "1" && "$http_code" -eq 400 ]]; then
+    echo "API Warning: Received HTTP 400 from $path: $body" >&2
+    echo "__HTTP_400__"
+    return 0
+  fi
+
   if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
     echo "API Error: Received HTTP $http_code from $path" >&2
     echo "Response Body: $body" >&2
@@ -91,38 +115,64 @@ call_api() {
 
 latest_snapshot_id() {
   local body=$1
-  # Find the first successful (Succeeded status) snapshot ID
-  # Only return snapshots from completed backups, not running ones
-  echo "$body" | jq -r '
+  # Inspect only the newest run (.runs[0]) so snapshot_id and run_id always come
+  # from the same run and we never fall back to an older run while a new run is
+  # active. Never return a snapshot from an active run (e.g. AutoProtectK8s where
+  # an unrelated namespace finishes archival before the rest of the run completes).
+  # When IGNORE_SNAPSHOT_ID is set (e.g. sequential backups in PIT/label tests),
+  # skip the entire run if any of its snapshots equals IGNORE_SNAPSHOT_ID so
+  # polling waits for a newly completed backup run rather than picking a sibling
+  # local/archival snapshot from the prior run.
+  echo "$body" | jq -r --arg ignore "${IGNORE_SNAPSHOT_ID:-}" '
+    .runs[0]? // empty |
+    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning|kSuccess|kWarning)$");
+    def is_active: (. // "") | test("^(Running|Accepted|Canceling|Finalizing|OnHold|kRunning|kAccepted|kCanceling|kFinalizing|kOnHold)$");
+    def run_is_active:
+      (.status | is_active) or
+      (.localBackupInfo?.status | is_active) or
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_active) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active))
+      ));
+    select(run_is_active | not) |
     [
-      .runs[]? |
-      (
-        # Object-level archival snapshots (most common for Kubernetes) - only if Succeeded
-        (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+      # Prioritize user/workload namespaces over system namespaces (e.g. AutoProtectK8s
+      # lists openshift-* / kube-* / brs-backup-agent-* alongside workload namespaces).
+      (.objects[]? | select((.object?.name // "") != "" and ((.object?.name // "") | test("^(kube-|openshift-|ibm-|calico-|brs-backup-agent-|default$)") | not)) | (
+        (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+        (.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
+        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
+      )),
 
-        # Object-level local snapshots - only if Succeeded
-        (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status == "Succeeded") | .snapshotInfo?.snapshotId),
+      # Object-level archival snapshots (most common for Kubernetes)
+      (.objects[]?.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Object-level replication snapshots - only if Succeeded
-        (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+      # Object-level local snapshots
+      (.objects[]?.localSnapshotInfo? | select(.snapshotInfo?.status | is_ok) | .snapshotInfo?.snapshotId),
 
-        # Run-level archival info - only if Succeeded
-        (.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+      # Object-level replication snapshots
+      (.objects[]?.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Run-level replication info - only if Succeeded
-        (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
+      # Run-level archival info
+      (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Direct snapshot locations (for local backups)
-        .localBackupInfo?.snapshotInfo?.snapshotId,
+      # Run-level replication info
+      (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId),
 
-        # Nested in run instances
-        (.localBackupInfo?.runInstances[]? | (
-          .snapshotInfo?.snapshotId,
-          (.archivalInfo?.archivalTargetResults[]? | select(.status == "Succeeded") | .snapshotId),
-          (.replicationInfo?.replicationTargetResults[]? | select(.status == "Succeeded") | .snapshotId)
-        ))
-      )
-    ] | map(select(. != null and . != "")) | .[0] // empty
+      # Direct snapshot locations (for local backups)
+      (.localBackupInfo? | select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+
+      # Nested in run instances
+      (.localBackupInfo?.runInstances[]? | (
+        (select((.status | is_ok) or (.snapshotInfo?.status | is_ok)) | .snapshotInfo?.snapshotId),
+        (.archivalInfo?.archivalTargetResults[]? | select(.status | is_ok) | .snapshotId),
+        (.replicationInfo?.replicationTargetResults[]? | select(.status | is_ok) | .snapshotId)
+      ))
+    ] | map(select(. != null and . != "")) |
+    if ($ignore != "" and any(. == $ignore)) then empty else (.[0] // empty) end
   '
 }
 
@@ -133,17 +183,47 @@ latest_run_id() {
 
 check_for_failed_run() {
   local body=$1
-  # Check if the latest run has failed
-  # Returns "FAILED" if any run has a failed status, empty otherwise
+  # Check if the latest run has terminally failed.
+  # Never abort while the run or any object/archival/replication task is active
+  # (AutoProtectK8s runs may report an individual failed namespace mid-run before
+  # completing SucceededWithWarning with valid snapshots for other namespaces).
   echo "$body" | jq -r '
     .runs[0]? |
-    if .localBackupInfo?.status == "kFailure" or
-       .localBackupInfo?.status == "kCanceled" or
-       (.objects[]?.localSnapshotInfo?.snapshotInfo?.status // "" | test("^(kFailure|kCanceled)$")) or
-       (.objects[]?.archivalInfo?.archivalTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.objects[]?.replicationInfo?.replicationTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.archivalInfo?.archivalTargetResults[]?.status // "" | test("^(Failed|Canceled)$")) or
-       (.replicationInfo?.replicationTargetResults[]?.status // "" | test("^(Failed|Canceled)$"))
+    def is_active: (. // "") | test("^(Running|Accepted|Canceling|Finalizing|OnHold|kRunning|kAccepted|kCanceling|kFinalizing|kOnHold)$");
+    def is_failed: (. // "") | test("^(Failed|Canceled|kFailure|kCanceled)$");
+    def is_ok: (. // "") | test("^(Succeeded|SucceededWithWarning|kSuccess|kWarning)$");
+    def run_is_active:
+      (.status | is_active) or
+      (.localBackupInfo?.status | is_active) or
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_active) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_active)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_active))
+      ));
+    if run_is_active
+    then empty
+    elif (.status | is_failed) or (.localBackupInfo?.status | is_failed)
+    then "FAILED"
+    elif (
+      ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_failed)) or
+      ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_failed)) or
+      ((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_failed) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_failed)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_failed))
+      ))
+    ) and (
+      (((.localBackupInfo?.status | is_ok) and ((.localBackupInfo?.snapshotInfo?.snapshotId // "") != "")) | not) and
+      (((.archivalInfo?.archivalTargetResults // []) | any(.status | is_ok)) | not) and
+      (((.replicationInfo?.replicationTargetResults // []) | any(.status | is_ok)) | not) and
+      (((.objects // []) | any(
+        (.localSnapshotInfo?.snapshotInfo?.status | is_ok) or
+        ((.archivalInfo?.archivalTargetResults // []) | any(.status | is_ok)) or
+        ((.replicationInfo?.replicationTargetResults // []) | any(.status | is_ok))
+      )) | not)
+    )
     then "FAILED"
     else empty
     end
@@ -153,15 +233,23 @@ check_for_failed_run() {
 get_run_status() {
   local body=$1
   # Get the status of the latest run for logging
-  echo "$body" | jq -r '.runs[0]?.localBackupInfo?.status // "Unknown"'
+  echo "$body" | jq -r '
+    .runs[0]?.localBackupInfo?.status
+    // .runs[0]?.status
+    // .runs[0]?.archivalInfo?.archivalTargetResults[0]?.status
+    // .runs[0]?.objects[0]?.localSnapshotInfo?.snapshotInfo?.status
+    // .runs[0]?.objects[0]?.archivalInfo?.archivalTargetResults[0]?.status
+    // "Unknown"
+  '
 }
 
 main() {
-  local debug_file="/tmp/backup_poll_debug_${PROTECTION_GROUP_ID##*:}.log"
-
-  # Create debug file immediately and make it writable (owner only for security)
-  touch "$debug_file" 2>/dev/null || debug_file="/tmp/backup_poll_debug_$$.log"
-  chmod 600 "$debug_file" 2>/dev/null || true
+  local debug_suffix="${PROTECTION_GROUP_ID##*:}"
+  debug_suffix="${debug_suffix:-${BRS_SOURCE_ID:-$$}}"
+  debug_suffix="${debug_suffix//[^A-Za-z0-9._-]/_}"
+  local debug_file
+  # Create debug file atomically with 0600 permissions to avoid /tmp TOCTOU races.
+  debug_file=$(mktemp "/tmp/backup_poll_debug_${debug_suffix}.XXXXXX" 2>/dev/null || mktemp "/tmp/backup_poll_debug.XXXXXX")
 
   echo "=== Script started at $(date) ===" | tee -a "$debug_file" >&2
   echo "Protection Group ID (full): ${PROTECTION_GROUP_ID}" | tee -a "$debug_file" >&2
@@ -170,7 +258,12 @@ main() {
   # Format: clusterid/::8009179080677672:1753125047518:126734
   # API expects: 8009179080677672:1753125047518:126734 (pattern: ^\d+:\d+:\d+$)
   local api_pg_id="${PROTECTION_GROUP_ID#*::}"
-  echo "Protection Group ID (for API): ${api_pg_id}" | tee -a "$debug_file" >&2
+  echo "Protection Group ID (for API): ${api_pg_id:-<pending discovery>}" | tee -a "$debug_file" >&2
+
+  if [[ -z "$api_pg_id" && -z "${BRS_SOURCE_ID:-}" ]]; then
+    echo "ERROR: PROTECTION_GROUP_ID is empty and BRS_SOURCE_ID is not set; cannot poll backup runs." >&2
+    exit 1
+  fi
 
   echo "Timeout: ${TIMEOUT_MINUTES} minutes" | tee -a "$debug_file" >&2
   echo "Debug log: ${debug_file}" | tee -a "$debug_file" >&2
@@ -197,6 +290,24 @@ main() {
   echo "Deadline: $deadline_str" | tee -a "$debug_file" >&2
   echo "Entering polling loop..." | tee -a "$debug_file" >&2
 
+  local poll_count=0
+  local seen_valid_poll=0
+  local retried_failed_run_id=""
+  local consecutive_401=0
+
+  refresh_iam_token() {
+    consecutive_401=$((consecutive_401 + 1))
+    if (( consecutive_401 >= 3 )); then
+      echo "ERROR: Received ${consecutive_401} consecutive HTTP 401 responses — aborting." | tee -a "$debug_file" >&2
+      exit 1
+    fi
+    echo "Refreshing IAM token after HTTP 401 (attempt ${consecutive_401}/3)..." | tee -a "$debug_file" >&2
+    unset IAM_TOKEN
+    IAM_TOKEN=$(get_iam_token "${API_KEY}" "${ENDPOINT_TYPE}")
+    export IAM_TOKEN
+    token_obtained_at=$(date +%s)
+  }
+
   while [ "$(date +%s)" -lt "$deadline" ]; do
     local now
     now=$(date +%s)
@@ -208,7 +319,57 @@ main() {
       token_obtained_at=$(date +%s)
       echo "IAM token refreshed" | tee -a "$debug_file" >&2
     fi
-    echo "=== Polling at $(date) ===" | tee -a "$debug_file" >&2
+
+    # When enable_auto_protect = true, BRS creates AutoProtectK8s-* asynchronously
+    # after registration so PROTECTION_GROUP_ID may be empty at apply time.
+    # Discover it from the registration or protection-groups list before polling runs.
+    if [[ -z "$api_pg_id" ]]; then
+      echo "Discovering auto-protect protection group for source ${BRS_SOURCE_ID}..." | tee -a "$debug_file" >&2
+      local reg_resp discovered_id=""
+      reg_resp=$(call_api "GET" "/v2/data-protect/sources/registrations/${BRS_SOURCE_ID}")
+      if [[ "$reg_resp" == "__HTTP_401__" ]]; then
+        refresh_iam_token
+        sleep 2
+        continue
+      fi
+      if [[ "$reg_resp" != "__HTTP_000__" && "$reg_resp" != "__HTTP_404__" && "$reg_resp" != "__HTTP_RETRY__" ]]; then
+        consecutive_401=0
+        discovered_id=$(echo "$reg_resp" | jq -r '.kubernetesParams.autoProtectConfig.protectionGroupId // empty' 2>/dev/null || true)
+      fi
+      if [[ -z "$discovered_id" ]]; then
+        local pg_list_resp
+        pg_list_resp=$(call_api "GET" "/v2/data-protect/protection-groups?environments=kKubernetes&isDeleted=false&isActive=true")
+        if [[ "$pg_list_resp" == "__HTTP_401__" ]]; then
+          refresh_iam_token
+          sleep 2
+          continue
+        fi
+        if [[ "$pg_list_resp" != "__HTTP_000__" && "$pg_list_resp" != "__HTTP_404__" && "$pg_list_resp" != "__HTTP_RETRY__" ]]; then
+          consecutive_401=0
+          discovered_id=$(echo "$pg_list_resp" | jq -r --arg sid "${BRS_SOURCE_ID}" '
+            (.protectionGroups // [])[]
+            | select((.name // "" | startswith("AutoProtectK8s"))
+              and (
+                ((.kubernetesParams.sourceId // "") | tostring) == $sid
+                or ((.kubernetesParams.objects // []) | any((.id | tostring) == $sid))
+              ))
+            | .id // empty
+          ' 2>/dev/null | head -n 1 || true)
+        fi
+      fi
+      if [[ -n "$discovered_id" ]]; then
+        api_pg_id="${discovered_id#*::}"
+        PROTECTION_GROUP_ID="${discovered_id}"
+        echo "Discovered auto-protect protection group ID: ${api_pg_id}" | tee -a "$debug_file" >&2
+      else
+        echo "Auto-protect protection group not created yet, waiting ${POLL_INTERVAL_SECONDS}s..." | tee -a "$debug_file" >&2
+        sleep "$POLL_INTERVAL_SECONDS"
+        continue
+      fi
+    fi
+
+    poll_count=$((poll_count + 1))
+    echo "=== Polling at $(date) (poll #${poll_count}) ===" | tee -a "$debug_file" >&2
     echo "Calling API: GET /v2/data-protect/protection-groups/${api_pg_id}/runs?includeObjectDetails=true" | tee -a "$debug_file" >&2
 
     local run_response
@@ -216,9 +377,14 @@ main() {
 
     echo "API call completed, response length: ${#run_response} chars" | tee -a "$debug_file" >&2
 
-    if [[ "$run_response" == "__HTTP_000__" ]]; then
-      echo "BRS endpoint unreachable (HTTP 000), waiting ${POLL_INTERVAL_SECONDS}s before retry..." | tee -a "$debug_file" >&2
+    if [[ "$run_response" == "__HTTP_401__" ]]; then
+      refresh_iam_token
+      sleep 2
+      continue
+    elif [[ "$run_response" == "__HTTP_000__" || "$run_response" == "__HTTP_RETRY__" ]]; then
+      echo "BRS endpoint transient error (${run_response}), waiting ${POLL_INTERVAL_SECONDS}s before retry..." | tee -a "$debug_file" >&2
     elif [[ "$run_response" != "__HTTP_404__" ]]; then
+      consecutive_401=0
       # Debug: Write full response to file
       echo "=== Poll at $(date) ===" | tee -a "$debug_file" >&2
       echo "$run_response" | jq '.' >> "$debug_file" 2>&1 || echo "$run_response" >> "$debug_file"
@@ -232,6 +398,37 @@ main() {
         run_status=$(get_run_status "$run_response")
         local run_id
         run_id=$(latest_run_id "$run_response")
+
+        # BRS auto-protect fires an initial run at t=0s upon source registration,
+        # which can fail before source discovery / datamover tolerations finish.
+        # When RETRY_PREEXISTING_FAILED_RUN=true and the first valid poll sees an
+        # already-failed run, trigger ONE fresh on-demand run now that cluster prep
+        # is complete.
+        if [[ "${RETRY_PREEXISTING_FAILED_RUN:-false}" == "true" && "$seen_valid_poll" -eq 0 && -z "$retried_failed_run_id" && -n "$run_id" ]]; then
+          echo "WARNING: Pre-existing backup run ${run_id} failed before polling started (status: ${run_status}); triggering one fresh kRegular run now that discovery/datamover setup is complete..." | tee -a "$debug_file" >&2
+          local retry_resp
+          retry_resp=$(ALLOW_HTTP_400=1 call_api "POST" "/v2/data-protect/protection-groups/${api_pg_id}/runs" --data-raw '{"runType":"kRegular"}')
+          if [[ "$retry_resp" == "__HTTP_401__" ]]; then
+            refresh_iam_token
+            sleep 2
+            continue
+          elif [[ "$retry_resp" == "__HTTP_000__" || "$retry_resp" == "__HTTP_RETRY__" || "$retry_resp" == "__HTTP_404__" || "$retry_resp" == "__HTTP_400__" ]]; then
+            echo "WARNING: Retry trigger returned transient/conflict response (${retry_resp}); will retry on next poll..." | tee -a "$debug_file" >&2
+          else
+            consecutive_401=0
+            retried_failed_run_id="${run_id}"
+            seen_valid_poll=1
+          fi
+          sleep "$POLL_INTERVAL_SECONDS"
+          continue
+        fi
+
+        if [[ -n "$retried_failed_run_id" && "$run_id" == "$retried_failed_run_id" ]]; then
+          echo "Waiting for newly triggered retry run to replace pre-existing failed run ${retried_failed_run_id}..." | tee -a "$debug_file" >&2
+          sleep "$POLL_INTERVAL_SECONDS"
+          continue
+        fi
+
         echo "✗ Backup run failed with status: ${run_status}" | tee -a "$debug_file" >&2
         echo "Run ID: ${run_id}" | tee -a "$debug_file" >&2
         echo "ERROR: Backup job failed for protection group ${PROTECTION_GROUP_ID}." >&2
@@ -241,6 +438,7 @@ main() {
         echo "Debug log: ${debug_file}" >&2
         exit 1
       fi
+      seen_valid_poll=1
 
       local snapshot_id
       snapshot_id=$(latest_snapshot_id "$run_response")

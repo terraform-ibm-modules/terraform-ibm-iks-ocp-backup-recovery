@@ -62,13 +62,20 @@ BRS_ENDPOINT=$(brs_endpoint_host "${BRS_ENDPOINT}")
 API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 
 # ---------------------------------------------------------------------------
-# Login
+# Login (isolated IBMCLOUD_HOME avoids parallel CLI config races)
 # ---------------------------------------------------------------------------
 ibmcloud_login() {
-  local api_endpoint
+  init_isolated_ibmcloud_home
+
+  local api_endpoint login_region
   api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
-  echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2
-  retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${api_endpoint}" -r "${REGION}" -q >&2  # pragma: allowlist secret
+  login_region="${REGION}"
+  if [[ "${api_endpoint}" == private.* ]]; then
+    login_region=$(private_accounts_region "${REGION}")
+  fi
+  echo "Logging in to IBM Cloud (region: ${login_region}, endpoint: ${api_endpoint})..." >&2
+  export IBMCLOUD_API_KEY
+  retry_cmd 3 10 ibmcloud login -a "${api_endpoint}" -r "${login_region}" -q >&2
 
   # Set the BRS service URL so all backup-recovery CLI commands reach the
   # correct instance. Without this step every 'ibmcloud backup-recovery'
@@ -90,22 +97,45 @@ ibmcloud_login() {
 # 'kKubernetes'"). We GET the group first, extract all required fields,
 # then pass them verbatim back in the update.
 # ---------------------------------------------------------------------------
+PG_NOT_FOUND=0
+
 pg_pause() {
-  local pg_json
-  pg_json=$(ibmcloud backup-recovery protection-group get \
+  local pg_json err_file pg_err
+  err_file=$(mktemp)
+  if ! pg_json=$(ibmcloud backup-recovery protection-group get \
     --id "${API_PG_ID}" \
     --xibm-tenant-id "${TENANT}" \
-    --output json -q 2>&1) || {
+    --output json -q 2>"${err_file}"); then
+    pg_err=$(cat "${err_file}" 2>/dev/null || true)
+    rm -f "${err_file}"
+    if echo "${pg_err} ${pg_json}" | grep -qEi 'not found|does not exist|(^|[^0-9a-fA-F])404([^0-9a-fA-F]|$)'; then
+      echo "Protection group ${API_PG_ID} not found (404) — skipping pause and cancellation." >&2
+      PG_NOT_FOUND=1
+      return 0
+    fi
     echo "Could not fetch protection group details; skipping pause." >&2
-    vlog "protection-group get (error)" "${pg_json}"
+    vlog "protection-group get (error)" "${pg_err} ${pg_json}"
     return 0
-  }
+  fi
+  rm -f "${err_file}"
   vlog "protection-group get" "${pg_json}"
 
+  # Guard against a 404 JSON payload returned with exit code 0.
+  if echo "${pg_json}" | jq -e '.statusCode == 404' >/dev/null 2>&1; then
+    echo "Protection group ${API_PG_ID} not found (404) — skipping pause and cancellation." >&2
+    PG_NOT_FOUND=1
+    return 0
+  fi
+
+  if ! echo "$pg_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    echo "Non-JSON response from protection-group get; skipping pause." >&2
+    return 0
+  fi
+
   local pg_name pg_policy_id pg_env
-  pg_name=$(echo       "$pg_json" | jq -r '.name        // empty')
-  pg_policy_id=$(echo  "$pg_json" | jq -r '.policyId    // empty')
-  pg_env=$(echo        "$pg_json" | jq -r '.environment // empty')
+  pg_name=$(echo       "$pg_json" | jq -r '.name        // empty' 2>/dev/null || true)
+  pg_policy_id=$(echo  "$pg_json" | jq -r '.policyId    // empty' 2>/dev/null || true)
+  pg_env=$(echo        "$pg_json" | jq -r '.environment // empty' 2>/dev/null || true)
 
   if [[ -z "$pg_name" || -z "$pg_policy_id" || -z "$pg_env" ]]; then
     echo "Could not extract required PG fields (name/policyId/environment); skipping pause." >&2
@@ -174,13 +204,10 @@ pg_active_backup_runs() {
     --local-backup-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (backup)" "${out}"
   echo "${out}"
 }
@@ -195,13 +222,10 @@ pg_active_archival_runs() {
     --archival-run-status "${ACTIVE_STATUSES}" \
     --num-runs 10 \
     --include-object-details=false \
-    --output json -q 2>&1) \
+    --output json -q 2>/dev/null) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
-  # 200 with no matching runs. Strip all whitespace before checking for '{' so
-  # that a response consisting only of spaces/newlines is also caught.
-  out="${out//[$' \t\n\r']/}"
-  [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
+  # Guard: CLI may return empty or non-JSON output on a valid 200 with no matching runs.
+  echo "${out}" | jq -e 'type == "object"' >/dev/null 2>&1 || out='{"runs":[]}'
   vlog "protection-group-run list (archival)" "${out}"
   echo "${out}"
 }
@@ -251,16 +275,16 @@ check_and_cancel() {
     # local_task_id will be empty — that's correct, we just won't set it in cancelParams.
     local local_task_id run_status
     local_task_id=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
+      '(.runs // [])[] | select(.id == $id) | .localBackupInfo.localTaskId // empty')
     run_status=$(echo "$backup_data" | jq -r --arg id "$run_id" \
-      '.runs[] | select(.id == $id) | .status // empty')
+      '(.runs // [])[] | select(.id == $id) | .status // empty')
 
     # --- extract archival tasks that are NOT yet Canceling ---
     # Once a task is Canceling, BRS rejects further cancel requests.
     # Only send cancel for tasks still in a pre-cancel active state.
     local archival_task_ids
     archival_task_ids=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(
           .archivalTaskId != null and .archivalTaskId != "" and
@@ -272,7 +296,7 @@ check_and_cancel() {
 
     local a_statuses
     a_statuses=$(echo "$archival_data" | jq -r --arg id "$run_id" '
-      [ .runs[] | select(.id == $id) |
+      [ (.runs // [])[] | select(.id == $id) |
         (.archivalInfo.archivalTargetResults // [])[] |
         select(.archivalTaskId != null and .archivalTaskId != "") |
         "\(.archivalTaskId)=\(.status // "unknown")"
@@ -369,6 +393,11 @@ main() {
   echo "Pausing protection group ${API_PG_ID} to block new runs..." >&2
   pg_pause
 
+  if [[ "${PG_NOT_FOUND}" -eq 1 ]]; then
+    echo "Protection group ${API_PG_ID} already deleted — exiting cleanly." >&2
+    exit 0
+  fi
+
   # Wait briefly so any run BRS had already internally queued (but not yet
   # visible via /runs) has time to surface before we check.
   echo "Waiting 30s for in-flight run state to surface..." >&2
@@ -404,11 +433,11 @@ main() {
 
   while [[ "$(date +%s)" -lt "$timeout_at" ]]; do
     sleep 15
-    echo "Re-checking run states..."
+    echo "Re-checking run states..." >&2
     if ! has_active_work; then
-      echo "All runs stopped. Sleeping 60s for BRS backend state propagation..."
+      echo "All runs stopped. Sleeping 60s for BRS backend state propagation..." >&2
       sleep 60
-      echo "Protection group is ready for deletion."
+      echo "Protection group is ready for deletion." >&2
       exit 0
     fi
     # Re-issue cancel each iteration: a run may have transitioned from a
